@@ -17,6 +17,11 @@ double file_gb( const std::string& path ) {
 	return stat( path.c_str(), &st ) == 0 ? static_cast<double>( st.st_size ) / 1e9 : 0.0;
 }
 
+bool is_dir( const std::string& path ) {
+	struct stat st;
+	return stat( path.c_str(), &st ) == 0 && S_ISDIR( st.st_mode );
+}
+
 std::string fmt( const char* f, double a, double b = 0, double c = 0 ) {
 	char buf[512];
 	std::snprintf( buf, sizeof( buf ), f, a, b, c );
@@ -24,6 +29,11 @@ std::string fmt( const char* f, double a, double b = 0, double c = 0 ) {
 }
 
 } // namespace
+
+std::string h3_vision_dir( const H3Paths& paths ) {
+	const std::string bf16 = paths.root + "/text_encoder";
+	return is_dir( bf16 ) || paths.text_encoder.empty() ? bf16 : paths.text_encoder;
+}
 
 bool h3_check_paths( const H3Paths& paths, std::string* error, std::vector<std::string>* warnings ) {
 	auto fail = [&]( const std::string& msg ) { if ( error ) { *error = msg; } return false; };
@@ -40,6 +50,10 @@ bool h3_check_paths( const H3Paths& paths, std::string* error, std::vector<std::
 	const int n = static_cast<int>( devices.size() );
 	const bool tp = paths.tensor_parallel && n > 1;
 	if ( paths.captioner && paths.text_encoder.empty() ) { return fail( "captioner needs text_encoder (the resident EXL3 text tower)" ); }
+	const bool bf16_text = is_dir( paths.root + "/text_encoder" );
+	if ( !bf16_text && paths.text_encoder.empty() ) {
+		return fail( paths.root + " has no text_encoder: set text_encoder to an EXL3 or NVFP4 conversion of Qwen3-VL-32B-Instruct (e.g. turboderp/Qwen3-VL-32B-Instruct-exl3)" );
+	}
 	if ( paths.tensor_parallel && n == 1 ) { warn( "tensor_parallel with one GPU has nothing to shard; sequence parallelism (a single GPU) is used" ); }
 	if ( tp ) {
 		// the transformer's shards: 56 heads of 128; the ConvRot rotation works in 256-groups along K, and K is sharded in the attention output (7168) and the MLP down projection (14336)
@@ -62,6 +76,10 @@ bool h3_check_paths( const H3Paths& paths, std::string* error, std::vector<std::
 		}
 		const pod::SafeTensorMeta* emb = repo.find( "model.language_model.embed_tokens.weight" );
 		if ( !emb || emb->ndim != 2 || emb->shape[1] != 5120 ) { return fail( "text_encoder " + dir + " is not the 5120-wide Qwen3-VL-32B language model MiniMax-H3 uses" ); }
+		if ( !bf16_text && !repo.find( "model.visual.merger.linear_fc1.weight" ) ) {
+			if ( paths.captioner ) { return fail( "captioner needs the vision tower: neither " + paths.root + "/text_encoder nor text_encoder " + dir + " holds it" ); }
+			warn( "neither " + paths.root + "/text_encoder nor text_encoder " + dir + " holds the vision tower: keyframe and reference jobs fail" );
+		}
 		if ( paths.captioner ) {
 			if ( !exl3 || !repo.find( "model.language_model.layers.63.mlp.down_proj.trellis" ) || !repo.find( "lm_head.trellis" ) ) {
 				return fail( "captioner needs an EXL3 text_encoder with all 64 decoder layers and the lm_head (turboderp/Qwen3-VL-32B-Instruct-exl3)" );

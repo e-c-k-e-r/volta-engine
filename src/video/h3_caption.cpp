@@ -53,7 +53,7 @@ bool h3_caption( const H3Paths& paths, H3Components& comp, const std::string& im
 	feat.grid_w = prep.grid_w;
 	{ // the vision tower is freed before the text tower takes its room
 		H3VisionTower tower;
-		if ( !tower.load( ( paths.root + "/text_encoder" ).c_str(), paths.device, prep.grid_h * prep.grid_w ) ) { return false; }
+		if ( !tower.load( h3_vision_dir( paths ).c_str(), paths.device, prep.grid_h * prep.grid_w ) ) { return false; }
 		if ( !tower.encode( prep.patches, prep.grid_h, prep.grid_w, &feat.merged, feat.deepstack ) ) { LOG_ERROR( "H3 caption: vision tower failed" ); return false; }
 	}
 	const int image_pad = tok.get_special_token( "<|image_pad|>" );

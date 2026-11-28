@@ -43,14 +43,14 @@ int h3_video_latent_t( int frames );
 int h3_audio_latent_t( double seconds );
 
 struct H3Paths {
-	std::string root; // FL2VA / Ref2VA component directory (text_encoder, video_vae, audio_vae, tokenizer)
+	std::string root; // FL2VA / Ref2VA component directory (video_vae, audio_vae, tokenizer, and optionally the BF16 text_encoder)
 	std::string dit;  // Comfy INT8 ConvRot transformer checkpoint (FL2VA: text-to-video and keyframes)
 	std::string dit_ref2va; // the Ref2VA transformer checkpoint (reference images / audio); empty = use `dit`
 	int device = 0;               // GPU for the encoders and decoders
 	bool trim_scratch = true;     // H3Engine with a resident transformer: free its activation scratch while the text and decode stages run
 	int resident_rows = 0;        // H3Engine with resident models: packed rows the resident transformer has room for (0 = what the first job needs)
 	std::vector<int> devices;     // GPUs for the DiT (sequence parallel); empty = {device}
-	std::string text_encoder;     // optional: an EXL3 conversion of the Qwen3-VL language model; kept resident and sharded over `devices` instead of streaming the BF16 layers from root/text_encoder for every job
+	std::string text_encoder;     // an EXL3 / NVFP4 conversion of Qwen3-VL-32B-Instruct, kept resident and sharded over `devices` instead of streaming the BF16 layers from root/text_encoder for every job; required when root has no text_encoder (the vision tower then loads from here too)
 	bool resident_decoders = false; // H3Engine with resident models: keep the video decoders and the audio VAE loaded between jobs too (about 6 GB per GPU; needs the room tensor parallelism leaves)
 	bool captioner = false;       // the resident text tower also writes text (picture captions): loads its last 14 layers, the LM head and a KV cache, about 2 GB more per GPU; needs text_encoder
 	bool tensor_parallel = false; // shard the DiT over `devices` by heads / MLP width instead of by rows (needs NCCL; less VRAM per GPU, a little slower)
@@ -60,6 +60,9 @@ struct H3Paths {
 // `error` for a configuration that cannot work (the server refuses to start with it, h3_generate exits), and appends advice for ones that merely waste something to
 // `warnings` (may be null). CUDA only.
 bool h3_check_paths( const H3Paths& paths, std::string* error, std::vector<std::string>* warnings );
+
+// The directory the vision tower loads from: root/text_encoder when it exists, else text_encoder (conversions keep the vision tower in BF16).
+std::string h3_vision_dir( const H3Paths& paths );
 
 struct H3Lora {
 	std::string path;

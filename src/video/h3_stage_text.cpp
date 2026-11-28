@@ -25,7 +25,7 @@ bool H3Run::encode_prompt() {
 		int max_patches = 8192;
 		for ( const H3CanvasImage& ci : canvas ) { max_patches = std::max( max_patches, ( ci.h / 16 ) * ( ci.w / 16 ) ); }
 		for ( const H3SampledVideo& v : vids ) { max_patches = std::max( max_patches, v.vb.grid_h * v.vb.grid_w ); }
-		if ( !tower.load( ( paths.root + "/text_encoder" ).c_str(), paths.device, max_patches ) ) { return false; }
+		if ( !tower.load( h3_vision_dir( paths ).c_str(), paths.device, max_patches ) ) { return false; }
 		engine::loader::VisionParams vparams;
 		vparams.min_pixels = 65536;
 		vparams.max_pixels = 16777216;

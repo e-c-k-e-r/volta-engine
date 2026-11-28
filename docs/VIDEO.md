@@ -30,11 +30,11 @@ At 1280x736 and 124 frames the sequence is about 34,500 rows (80x46 latent per f
 ## Files you need
 
 * `MiniMax-H3/FL2VA` and `MiniMax-H3/Ref2VA`: the diffusers layout
-  * `text_encoder` (BF16, 14 shards, shared), `video_vae`, `audio_vae`, `tokenizer`, `processor`
+  * `video_vae`, `audio_vae`, `tokenizer`, `processor`, and optionally `text_encoder` (BF16, 14 shards, shared)
   * `model_index.json` of class `MiniMaxH3Pipeline`, which is how `volta_server` recognizes it
 * `Comfy-H3/diffusion_models/minimax_h3_{fl2va,ref2va}_pruned_int8_convrot.safetensors`: the transformer, 21 GB each. This is the only transformer weights the engine reads.
 * `h3-turbo/*.safetensors` and `h3-loras/*.safetensors`: the turbo LoRAs (LightX2V, rank 128) and community LoRAs
-* optional: an EXL3 or NVFP4 conversion of Qwen3-VL-32B-Instruct, for the resident text tower
+* an EXL3 or NVFP4 conversion of Qwen3-VL-32B-Instruct, for the resident text tower: required without the BF16 `text_encoder`, and the vision tower then loads from its BF16 `model.visual` weights
 
 The transformer is INT8 with ConvRot:
 * `qkv_proj`, `out_proj`, `fc1`, and `fc2` of every block are INT8 with a per-output-row FP32 scale and a `.comfy_quant` blob
@@ -192,7 +192,7 @@ The same tower can write text, so the page can turn a picture into a detailed vi
 * `h3_generate --caption IMAGE [--prompt GUIDANCE] --text-encoder DIR --captioner` runs it from the command line
 * the image and prompt tokens are limited to the tower's 8192 rows; `test_h3_caption` checks that greedy decoding gives the same continuation whether the first half of an answer is decoded or prefilled
 
-The vision tower is the engine's `Qwen3VisionTower` (`src/models/qwen3_vision.cpp`), loaded from the BF16 `text_encoder` directory as a dense tower (fused qkv, DeepStack taps after blocks 8 / 16 / 24). `h3_vision.cu` only adapts it to the H3 interface (arena sizing, FP32 rows).
+The vision tower is the engine's `Qwen3VisionTower` (`src/models/qwen3_vision.cpp`), loaded as a dense tower from the BF16 `text_encoder` directory, or from the conversion's `model.visual` weights when there is none (fused qkv, DeepStack taps after blocks 8 / 16 / 24). `h3_vision.cu` only adapts it to the H3 interface (arena sizing, FP32 rows).
 
 ## `h3_vae.cu`, `h3_vae_enc.cu`, `h3_audio.cu`, `h3_refs.cpp`, `h3_image.cpp`
 

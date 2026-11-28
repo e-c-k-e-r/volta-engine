@@ -224,8 +224,8 @@ base64 WAV (bare or a `data:` URL) instead of a named `voice`, and `response_for
 
 ## MiniMax-H3 (video and audio generation)
 
-A `model_dir` that is a MiniMax-H3 pipeline directory (it holds `model_index.json`; the FL2VA or Ref2VA component directory with `text_encoder`, `video_vae`,
-`audio_vae`, `tokenizer`) starts the generation service instead of the language-model runtime: a job queue with one worker that owns the GPUs, the job API
+A `model_dir` that is a MiniMax-H3 pipeline directory (it holds `model_index.json`; the FL2VA or Ref2VA component directory with `video_vae`,
+`audio_vae`, `tokenizer` and optionally the BF16 `text_encoder`) starts the generation service instead of the language-model runtime: a job queue with one worker that owns the GPUs, the job API
 (`/api/jobs`, `/api/info`) and a web page at `/`. `tp_size` is the number of GPUs the transformer is split over unless `devices` is given.
 
 | `video` key | CLI flag | Default | Description |
@@ -239,7 +239,7 @@ A `model_dir` that is a MiniMax-H3 pipeline directory (it holds `model_index.jso
 | `resident` | `--resident` / `--no-resident` | true | keep the transformer (weights and adapters, on every GPU) loaded between jobs; off loads it for each job and frees it after (about 10 to 15 s slower per job, for machines that share the GPUs). The VAEs, the image encoder and the language-model stack are always loaded per stage: next to the transformer the first GPU has room for one at a time |
 | `resident_idle_s` | `--resident-idle-s` | 0 | with `resident`: free the transformer after this many idle seconds (0 = never) |
 | `resident_decoders` | `--resident-decoders` / `--no-resident-decoders` | true | with `resident` and `tensor_parallel`: keep the video decoders and the audio VAE loaded between jobs too (about 6 GB per GPU; saves the 3.6 s decoder load of every job). Ignored with sequence parallelism, where the full-weight transformer leaves no room |
-| `text_encoder` | `--text-encoder` | none | directory of an EXL3 conversion of the Qwen3-VL-32B-Instruct language model (e.g. `turboderp/Qwen3-VL-32B-Instruct-exl3`): its 50 layers stay resident, sharded over `devices` (about 4.6 GB per GPU at 6 bpw on four), instead of streaming 49 GB of BF16 per job; the text stage of a short prompt drops from about 7 s to under a second. The vision tower still loads from the model directory. Use it with `tensor_parallel`: next to the full-weight sequence-parallel transformer it does not fit in 32 GB |
+| `text_encoder` | `--text-encoder` | none | directory of an EXL3 conversion of the Qwen3-VL-32B-Instruct language model (e.g. `turboderp/Qwen3-VL-32B-Instruct-exl3`): its 50 layers stay resident, sharded over `devices` (about 4.6 GB per GPU at 6 bpw on four), instead of streaming 49 GB of BF16 per job; the text stage of a short prompt drops from about 7 s to under a second. Required when the model directory has no `text_encoder`; the vision tower then loads from this directory too (conversions keep it in BF16). Use it with `tensor_parallel`: next to the full-weight sequence-parallel transformer it does not fit in 32 GB |
 | `captioner` | `--captioner` / `--no-captioner` | false | the resident text tower also writes text: the page's Caption button has the Qwen3-VL language model describe a reference image as a video prompt (the prompt box, if filled, steers it). Loads the last 14 layers, the LM head and a KV cache: about 1.3 GB more per GPU on four (1.9 GB on the first, which holds the head); needs `text_encoder` with all 64 layers (an EXL3 conversion) |
 | `tensor_parallel` | `--tensor-parallel` / `--no-tensor-parallel` | false | shard the transformer over `devices` by attention heads and MLP width (a quarter of the weights and of the activations per GPU, so the VAEs and the language model fit next to it) instead of by rows; about 1 s slower per step, needs a build with NCCL; text prompts up to about 8.6K tokens |
 
