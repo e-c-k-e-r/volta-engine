@@ -1,7 +1,8 @@
 # Performance
 
 Serving speed, step latency and prefill for each model and weight format on the target machine, and how they were measured. The tables come
-from one session on 2026-11-28 (master ac4de36, step latency of Gemma 4 at beea09c) for the checkpoints on the machine then. The configurations
+from one session on 2026-11-28 (master ac4de36, step latency of Gemma 4 31B at beea09c, Gemma 4 E4B with its assistant drafter's commit) for
+the checkpoints on the machine then. The configurations
 whose checkpoints are no longer on it are under [Earlier session](#earlier-session-2026-11-12-to-14) with their dates; that session's chat,
 GSM8K and MBPP sets were different ones, so compare its numbers on those sets only among themselves. Speed depends on the power cap and clocks,
 so rerun the whole set rather than one table when either changes.
@@ -9,7 +10,8 @@ so rerun the whole set rather than one table when either changes.
 ## Setup
 
 * 4x Tesla V100-SXM2-32GB, NVLink between every pair, water-cooled, power limit 250 W, SM clocks free up to 1530 MHz
-* CUDA 12.8, tensor parallel over all four GPUs (`tp=4`), CUDA graphs on, the server bound to node 0 (`numactl -m 0 --physcpubind=0-9`)
+* CUDA 12.8, tensor parallel over all four GPUs (`tp=4`; Gemma 4 E4B on one, `tp=1`, also with the Vulkan build), CUDA graphs on, the server
+  bound to node 0 (`numactl -m 0 --physcpubind=0-9`)
 * host: 2x Xeon Gold 6132, turbo on, no frequency cap; prefill and the host side of a speculative round slow down with a capped CPU
 * every expert resident on the GPUs (`expert_cache` 1); GLM with `vram_reserve_mib=256`, which the routed experts need beside its drafter
   (27.44 GiB of them a GPU, 0.04 GiB of the arena left)
@@ -22,6 +24,7 @@ so rerun the whole set rather than one table when either changes.
 | Flash-Next | NVFP4 experts as shipped, every dense group in NVFP4 calibrated (`nvfp4_dense=all`, `nvfp4_dense_dir`) | `Qwen3.8-Flash-Next-NVFP4`, `Qwen3.8-Flash-Next-NVFP4-dense` |
 | GLM-5.3-Flash | EXL3 3.05 bpw (head 6), Volta tile order, extended trellis (tile start states) | `GLM-5.3-Flash-exl3-3.05bpw-volta-cal` |
 | Gemma 4 31B | EXL3 4.0 bpw (head 6), stock tile order | `gemma-4-31b-it-exl3` |
+| Gemma 4 E4B | GGUF Q4_0 (QAT), per-layer input table on the host | `gemma-4-E4B-it-Q4_0` (ggml-org's `gemma-4-E4B-it-GGUF`) |
 
 * speculators:
   * MTP (Flash-Next): the checkpoint's own head, `mtp_depth` 7. The head stops chaining earlier when its recent accuracy is low, so the depth is
@@ -31,6 +34,8 @@ so rerun the whole set rather than one table when either changes.
     * Flash-Next: EXL3 5.0 bpw in the Volta order (`Qwen3.8-Flash-Next-DFlash2-EXL3-5.0bpw-volta-cal`);
     * GLM: EXL3, 4.39 bpw mean (`GLM-5.3-Flash-DFlash2-exl3-volta-cal`).
   * DFlash (Gemma 4): the first-generation drafter, EXL3 4.0 bpw (`gemma4-31b-it-DFlash-exl3-4.00bpw`).
+  * MTP (Gemma 4 E4B): Google's assistant drafter, the conversion of the one trained beside the QAT Q4_0 model (`mtp-gemma-4-E4B-it-Q4_0.gguf`
+    beside the model), `mtp_depth` 7, the draft steps chained on the device.
 
 ## Methodology
 
@@ -67,6 +72,10 @@ Decode tok/s, tokens per round in parentheses.
 | | NVFP4 | DFlash2 | 172 (3.83) | 156 (3.05) | 300 (5.81) | 275 (5.39) |
 | GLM-5.3-Flash | EXL3 3.05 bpw, Volta order | DFlash2 | 92 (3.96) | 73 (2.82) | 137 (5.33) | 135 (5.44) |
 | Gemma 4 31B | EXL3 4.0 bpw, stock order | DFlash | 70 (2.87) | 79 (2.87) | 157 (5.64) | 104 (4.70) |
+| Gemma 4 E4B | GGUF Q4_0, one GPU | none | 92 | 109 | 107 | 105 |
+| | | MTP | 149 (2.61) | 154 (2.06) | 237 (4.65) | 216 (3.99) |
+| | GGUF Q4_0, one GPU, Vulkan build | none | 100 | 110 | 109 | 109 |
+| | | MTP | 114 (2.62) | 116 (2.09) | 166 (4.73) | 154 (4.08) |
 
 * which speculator wins depends on the text: on Flash-Next, MTP is ahead on agent turns, which copy much of their input (file contents, tool
   arguments), and on chat; DFlash2 on math and code.
@@ -78,6 +87,10 @@ Decode tok/s, tokens per round in parentheses.
     in the stock order, earlier session);
   * its full-attention layers cost more as the context grows: at a 16K-token context its one row takes 17.4 ms and its 8-row block 34.0,
     2.6 and 3.4 ms more than at 8 tokens, where the 27B's take 0.9 and 1.0 ms more (its linear-attention layers cost the same at any length).
+* Gemma 4 E4B's assistant drafter writes the same tokens per round on both builds; the Vulkan build gains less from it because its verify blocks
+  cost more against one row. Over a 300-token answer a round's verify block (6.3 rows on average) took 14.5 ms on CUDA and 20.6 ms on Vulkan,
+  against about 9.1 ms for one row on either, and its draft steps 3.1 and 4.8 ms. On the agent set's long contexts the Vulkan build decodes
+  faster without a speculator (100 against 92 tok/s).
 
 ## Step latency
 
@@ -89,6 +102,7 @@ Decode tok/s, tokens per round in parentheses.
 | Flash-Next | NVFP4, every dense group in NVFP4 | 9.0 | 10.3 | 12.5 | 15.6 | 19.5 | 21.3 |
 | GLM-5.3-Flash | EXL3 3.05 bpw, Volta order | 15.8 | 18.6 | 24.1 | 31.0 | 38.0 | 42.7 |
 | Gemma 4 31B | EXL3 4.0 bpw, stock order | 14.8 | 21.2 | 27.0 | 30.6 | 35.6 | 37.7 |
+| Gemma 4 E4B | GGUF Q4_0, one GPU | 8.8 | 9.6 | 11.5 | 16.3 | 17.8 | 18.8 |
 
 Flash-Next's one-row time includes the n-gram embedding lookups on the host, which vary from run to run by up to 2 ms; its run needs
 `vram_reserve_mib=1536` for the verify graphs of up to 16 rows (and `max_image_tokens=0`).
@@ -103,6 +117,8 @@ Cold prompts of 11-13K new tokens, tok/s:
 | Flash-Next | NVFP4 | 2040-2200 |
 | GLM-5.3-Flash | EXL3 3.05 bpw, Volta order | 1330-1340 |
 | Gemma 4 31B | EXL3 4.0 bpw, stock order | 1630-1840 |
+| Gemma 4 E4B | GGUF Q4_0, one GPU | 6050-6190 |
+| | GGUF Q4_0, one GPU, Vulkan build | 5460-5930 |
 
 ## Earlier session (2026-11-12 to 14)
 
@@ -204,7 +220,7 @@ The Qwen3.8-27B EXL3 row is the gate benchmark's (one row and the 8-row block on
 tests/tools/agent_replay_build.py <session.jsonl> agent_turns.json            # the agent replay from a recorded Claude Code session
 tests/tools/bench_sets.py                                                     # tests/data/bench_{chat20,gsm8k24,mbpp24}.json
 build/volta_server --model-dir <checkpoint> --use-speculation --set speculator=<mtp|dflash|dspark|suffix> [--draft-model-dir <drafter>] \
-    --set tp=4 --set max_slots=1 --set max_seq=32768 --set max_image_tokens=0
+    --set tp=4 --set max_slots=1 --set max_seq=32768 --set max_image_tokens=0      # Gemma 4 E4B: tp=1 (build_vk/volta_server for Vulkan)
 tests/tools/agent_replay_run.py <turns.json> <out.json> --max-tokens 300      # the agent replay and the chat set; 768 for GSM8K and MBPP
 curl -s localhost:8000/api/stats                                             # before and after a set: rounds and accepted drafts
 BENCH_VL=2,4,8,12,16 build/bench_decode [--model glm5_next | qwen4_exp | gemma4 | DIR]   # step latency

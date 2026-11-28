@@ -554,6 +554,22 @@ TileLayout exl3_tile_layout( const char* dir ) {
 
 } // namespace
 
+bool SafeTensorsRepo::open_gguf( const char* path ) {
+	close();
+	const char* slash = std::strrchr( path, '/' );
+	const size_t dir_len = slash != nullptr ? std::min( static_cast<size_t>( slash - path ), sizeof( dir_path_ ) - 1 ) : 0;
+	std::memcpy( dir_path_, path, dir_len );
+	dir_path_[dir_len] = '\0';
+	volta_tiles_ = false;
+	stock_names_.clear();
+	if ( !engine::loader::gguf_open( shards_[0], path, nullptr ) ) return false;
+	std::strncpy( shard_names_[0], slash != nullptr ? slash + 1 : path, sizeof( shard_names_[0] ) - 1 );
+	num_shards_ = 1;
+	for ( int t = 0; t < shards_[0].tensor_count; ++t ) tensor_map_[shards_[0].tensors[t].name] = { 0, &shards_[0].tensors[t] };
+	LOG_INFO( "[SafeTensorsRepo] GGUF %s, mapped %zu tensors\n", path, tensor_map_.size() );
+	return true;
+}
+
 bool SafeTensorsRepo::open( const char* dir_path, bool mmproj ) {
 	close();
 	std::strncpy( dir_path_, dir_path, sizeof( dir_path_ ) - 1 );
@@ -628,7 +644,8 @@ bool SafeTensorsRepo::open( const char* dir_path, bool mmproj ) {
 		if ( DIR* dir = opendir( dir_path ) ) {
 			while ( struct dirent* entry = readdir( dir ) ) {
 				const size_t len = std::strlen( entry->d_name );
-				if ( len > 5 && std::strcmp( entry->d_name + len - 5, ".gguf" ) == 0 && ( std::strstr( entry->d_name, "mmproj" ) != nullptr ) == mmproj ) ggufs.push_back( entry->d_name );
+				if ( len > 5 && std::strcmp( entry->d_name + len - 5, ".gguf" ) == 0 && ( std::strstr( entry->d_name, "mmproj" ) != nullptr ) == mmproj &&
+					( mmproj || std::strncmp( entry->d_name, "mtp-", 4 ) != 0 ) ) ggufs.push_back( entry->d_name );
 			}
 			closedir( dir );
 		}

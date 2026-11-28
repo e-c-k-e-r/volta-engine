@@ -91,7 +91,7 @@ void bench_model( const char* type, const char* dir, int steps ) {
 		}
 	}
 
-	std::printf( "\n=== %s decode benchmark (TP=4) ===\n", type );
+	std::printf( "\n=== %s decode benchmark (TP=%d) ===\n", type, meta.tp_size );
 	std::printf( "   M=1 decode        : %.2f ms/token (%.2f tok/s)\n", m1_ms, 1000.0 / m1_ms );
 	std::printf( "   Mode A M=8 verify : %.2f ms/block (%.2fx M=1)\n", m8_ms, m8_ms / m1_ms );
 

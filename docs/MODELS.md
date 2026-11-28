@@ -12,7 +12,7 @@ and the features shared by every model (prefix cache, expert tier, speculation, 
 | Qwen3.8-27B | `qwen3_5` | EXL3, NVFP4, GGUF | 1, 2, 4 | DFlash2, MTP | images, video | CUDA, CPU, Vulkan |
 | GLM-5.3-Flash | `glm5_next` | EXL3 (stock or Volta tile order), NVFP4 dense groups and expert layers, GGUF | 1, 2, 4 | DFlash2, MTP | images, video | CUDA, CPU, Vulkan |
 | Qwen3.8-Flash-Next | `qwen4_exp` | EXL3, NVFP4, GGUF | 1, 2, 4 | MTP, DFlash2 | images, video | CUDA, CPU, Vulkan |
-| Gemma 4 31B, E4B | `gemma4` | EXL3, NVFP4, GGUF | 1, 2, 4 (E4B: 1, 2) | DFlash (31B), suffix | images, video; audio (E4B) | CUDA, CPU, Vulkan |
+| Gemma 4 31B, E4B | `gemma4` | EXL3, NVFP4, GGUF | 1, 2, 4 (E4B: 1, 2) | DFlash (31B), the assistant drafter (`tp` 1), suffix | images, video; audio (E4B) | CUDA, CPU, Vulkan |
 | DeepSeek-V4.1-Flash | `deepseek_v41` | EXL3, GGUF | 1, 2, 4 | DSpark, suffix | images | CUDA |
 
 * Speculators (`speculator`, with `--speculative` / `use_speculation`): `dflash` (the default: a DFlash2 or DFlash drafter in `draft_model_dir`), `mtp`
@@ -199,6 +199,13 @@ build/volta_server --model-dir <Flash-Next EXL3> --speculative --set speculator=
 * Speculation (31B): the DFlash drafter `z-lab/gemma-4-31B-it-DFlash` (a DFlash v1 `DFlashDraftModel`, also as an EXL3 conversion) through
   `draft_model_dir`: a 16-row block of which the first 8 rows are verified, taps of layers 1, 12, 23, 35, 46 and 57, one full-attention layer over every
   position (the drafter takes each prefill chunk's taps as they are written). `speculator=suffix` with `spec_suffix` needs no model.
+* Speculation with Google's assistant drafter (`speculator=mtp`, `tp` 1): `google/gemma-4-*-it-assistant` or llama.cpp's `mtp-*.gguf` conversions of
+  it (the `gemma4-assistant` architecture), found beside a GGUF model or named by `mtp_head_dir`. Of several `mtp-*.gguf` files the one with the model
+  file's type tag is taken: the Q4_0 conversions are of the assistant Google trained for the QAT Q4_0 model, the others of the plain one. Four layers
+  of width 256 without K / V of their own: a draft step projects [the token's scaled embedding | a 2560-wide state] down, attends with the model's
+  K / V (its sliding layers with layer 22's, its full layer with layer 23's on E4B) at the position of the round's first draft token for every step,
+  and scores the vocabulary with its own tied head; the state is the model's final-norm row of the last committed position, then the projection of
+  the step's output. The centroid head of the checkpoint is not used.
 * Images: the checkpoint's vision tower (ViT blocks with a 2-D rotary, 3 x 3 pooling into at most 280 soft tokens, `max_image_tokens` caps that)
   from the BF16 `model.vision_tower.*` tensors, on CUDA, CPU and Vulkan; E4B's projections clamp to the checkpoint's ranges. The 31B's image tokens
   attend to the whole image on the sliding-window layers and causally on the full-attention ones, and a prefill forward never splits an image. A GGUF
@@ -210,6 +217,7 @@ build/volta_server --model-dir <Flash-Next EXL3> --speculative --set speculator=
 
 ```
 build/volta_server --model-dir <gemma-4-31B-it-exl3> --speculative --draft-model-dir <gemma-4-31B-it-DFlash>
+build/volta_server --model-dir <gemma-4-E4B-it-Q4_0> --speculative --set tp=1 --set speculator=mtp     # mtp-gemma-4-E4B-it-*.gguf beside the model
 ```
 
 ## DeepSeek-V4.1-Flash (`deepseek_v41`)

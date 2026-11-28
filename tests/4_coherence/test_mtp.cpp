@@ -35,11 +35,11 @@ static bool one_ulp_tie( ModelCluster& mc, const std::vector<int>& prompt, const
 }
 
 int main( int argc, char** argv ) {
-	// --model qwen3_5 (the default), qwen4_exp, glm5_next or a checkpoint directory (GLM: the head comes from the NVFP4 checkpoint named by
-	// ENGINE_NVFP4_DENSE_SRC)
+	// --model qwen3_5 (the default), qwen4_exp, glm5_next, gemma4 or a checkpoint directory (GLM: the head comes from the NVFP4 checkpoint named by
+	// ENGINE_NVFP4_DENSE_SRC; Gemma 4: the assistant drafter beside the model, or mtp_head_dir)
 	const test::TestModel tm = test::model_arg( argc, argv, "qwen3_5" );
-	ENGINE_ASSERT( tm.is( "qwen3_5" ) || tm.is( "qwen4_exp" ) || tm.is( "glm5_next" ), "test_mtp: --model qwen3_5, qwen4_exp or glm5_next" );
-	const bool flash = tm.is( "qwen4_exp" ), glm = tm.is( "glm5_next" );
+	ENGINE_ASSERT( tm.is( "qwen3_5" ) || tm.is( "qwen4_exp" ) || tm.is( "glm5_next" ) || tm.is( "gemma4" ), "test_mtp: --model qwen3_5, qwen4_exp, glm5_next or gemma4" );
+	const bool flash = tm.is( "qwen4_exp" ), glm = tm.is( "glm5_next" ), gemma = tm.is( "gemma4" );
 	auto has = [&]( const char* f ) { for ( int a = 1; a < argc; ++a ) if ( std::string( argv[a] ) == f ) return true; return false; };
 	// --joint (Flash-Next): two prompts speculate together, their blocks verified in one forward (joint rounds), each held to its own plain greedy run
 	const bool joint = flash && has( "--joint" );
@@ -48,12 +48,23 @@ int main( int argc, char** argv ) {
 	const bool interleave = has( "--interleave" );
 	// --short: only the short prompt (the CPU and Vulkan builds, where the long one takes long to prefill)
 	const bool short_only = has( "--short" );
+	// --tokens N: generate N tokens per prompt instead of 96 (a steadier acceptance rate)
+	int new_tokens = 96;
+	for ( int a = 1; a + 1 < argc; ++a ) if ( std::string( argv[a] ) == "--tokens" ) new_tokens = std::max( 8, std::atoi( argv[a + 1] ) );
 	const char* dir = tm.dir.c_str();
 	setvbuf( stdout, nullptr, _IOLBF, 0 );
 	setenv( "ENGINE_SPECULATOR", "mtp", 1 );
 	engine::loader::Tokenizer tok;
 	ENGINE_ASSERT( tok.load( dir ), "tokenizer load failed" );
 	auto prompt_ids = [&]( const std::string& user ) {
+		if ( gemma ) {   // <bos><|turn>user\n{user}<turn|>\n<|turn>model\n
+			std::vector<int> ids = { 2, 105 };
+			const std::vector<int> body = tok.encode( "user\n" + user, false ), head = tok.encode( "model\n", false );
+			ids.insert( ids.end(), body.begin(), body.end() );
+			ids.insert( ids.end(), { 106, 107, 105 } );
+			ids.insert( ids.end(), head.begin(), head.end() );
+			return ids;
+		}
 		std::vector<int> ids = glm ? tok.encode( "[gMASK]<sop><|user|>", false ) : std::vector<int>{ 248045, 846, 198 };   // <|im_start|>user\n
 		const std::vector<int> body = tok.encode( user, false );
 		ids.insert( ids.end(), body.begin(), body.end() );
@@ -146,8 +157,8 @@ int main( int argc, char** argv ) {
 		return failures ? 1 : 0;
 	}
 	for ( size_t p = 0; p < ( short_only ? 1 : prompts.size() ); ++p ) {
-		const test::GenStats plain = test::generate( mc, prompts[p], 96, false );
-		const test::GenStats spec = test::generate( mc, prompts[p], 96, true );
+		const test::GenStats plain = test::generate( mc, prompts[p], new_tokens, false );
+		const test::GenStats spec = test::generate( mc, prompts[p], new_tokens, true );
 		size_t d = 0;
 		while ( d < plain.tokens.size() && d < spec.tokens.size() && plain.tokens[d] == spec.tokens[d] ) ++d;
 		// Qwen3.8-27B reproduces plain greedy decoding token for token. Flash-Next's router flips make near-ties sensitive to the rounding of

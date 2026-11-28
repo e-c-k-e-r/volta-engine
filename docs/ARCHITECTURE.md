@@ -59,7 +59,7 @@ backend.
   tokens, so the host reads the block only once the verify is done.
 - **Speculation sources**: the cluster holds one `Speculator`: `DFlash2Runner` (DFlash2 drafters, and Gemma 4's DFlash v1 drafter), `MtpRunner`
   (`speculator=mtp`: the checkpoint's own one-layer MTP head on Qwen, Flash-Next and GLM; it chains on its own output and keeps a KV layer per slot
-  next to the model's), `DSparkRunner` (`speculator=dspark`: DeepSeek-V4.1's block drafter, entered through the trunk's stream means) and `SuffixRunner`
+  next to the model's; Gemma 4's assistant drafter reads the model's K / V instead), `DSparkRunner` (`speculator=dspark`: DeepSeek-V4.1's block drafter, entered through the trunk's stream means) and `SuffixRunner`
   (`speculator=suffix`: the request's own earlier text, no model). All verify through the same batched forward.
 - **Images**: each model's vision tower ([FEATURES.md](FEATURES.md#multimodal)) runs on rank 0 and loads last, into what the arena has left, or on the host
   CPU (`vision_cpu`); the server decodes and resizes the picture per model, the generator caches the embeddings by content hash, and the cluster

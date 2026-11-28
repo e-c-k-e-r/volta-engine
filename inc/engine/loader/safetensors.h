@@ -66,8 +66,11 @@ public:
 	SafeTensorsRepo( const SafeTensorsRepo& ) = delete;
 	SafeTensorsRepo& operator=( const SafeTensorsRepo& ) = delete;
 
-	// mmproj: the directory's vision projector GGUF (a file named *mmproj*.gguf) instead of the model
+	// mmproj: the directory's vision projector GGUF (a file named *mmproj*.gguf) instead of the model. A model's GGUF scan skips the
+	// projector and the speculative heads beside it (mtp-*.gguf, opened with open_gguf)
 	bool open( const char* dir_path, bool mmproj = false );
+	// One GGUF file (a speculative head beside the model)
+	bool open_gguf( const char* path );
 	void close();
 
 	const pod::SafeTensorMeta* find( const char* name, int* out_shard_idx = nullptr ) const;

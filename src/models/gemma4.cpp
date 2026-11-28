@@ -18,6 +18,8 @@
 #include "trellis_context.h"
 #endif
 #include <nlohmann/json.hpp>
+#include <dirent.h>
+#include <sys/stat.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -315,6 +317,17 @@ bool Gemma4Pipeline::init( const Gemma4Config& config, int rank, pod::MemoryAren
 		tap_shift_ = runtime::options().dflash_tap_shift;
 	}
 
+	// The assistant drafter's kept rows and position descriptors (its weights and buffers load with it)
+	mtp_on_ = runtime::options().speculator == "mtp";
+	if ( mtp_on_ ) {
+		int hist_shape[2] = { S * 2 * ( kDraftM + 1 ), H };
+		mtp_hist_ = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, hist_shape, 2 );
+		d_mtp_rope_ = static_cast<pod::BatchRows*>( engine::core::arena_alloc( arena, sizeof( pod::BatchRows ) ) );
+		d_mtp_keys_ = static_cast<pod::BatchRows*>( engine::core::arena_alloc( arena, sizeof( pod::BatchRows ) ) );
+		d_mtp_chain_ = static_cast<int*>( engine::core::arena_alloc( arena, pod::MAX_BATCH * sizeof( int ) ) );
+		mtp_anchor_.assign( S, 1 );
+	}
+
 #if ENGINE_BACKEND_CUDA
 	engine::modules::trellis_get_workspace( rank_, 16 * 1024 * 1024 );
 	engine::modules::trellis_get_locks( rank_ );
@@ -479,8 +492,316 @@ bool Gemma4Pipeline::load_weights( const char* model_dir, backend::stream_t stre
 	if ( config_.ple_dim > 0 && !load_ple_table( repo, model_dir, stream ) ) return false;
 	if ( stream ) backend::stream_sync( stream );
 	repo.close();
+	if ( mtp_on_ && !load_mtp_head( model_dir, stream ) ) return false;
 	weights_loaded_ = true;
 	return true;
+}
+
+namespace {
+
+// The assistant drafter's file: mtp_head_dir (a .gguf file, or a directory holding the Hugging Face checkpoint or mtp-*.gguf files), else
+// the model directory's mtp-*.gguf files. Of several, the one with the model file's type tag (llama.cpp's conversions pair a QAT Q4_0 model
+// with the assistant Google trained beside it, the other types with the plain one), then Q8_0, F16, BF16. Empty: none found (*gguf says
+// whether the path is a GGUF file or a checkpoint directory)
+std::string find_mtp_head( const char* model_dir, bool* gguf ) {
+	const std::string opt = runtime::options().mtp_head_dir;
+	auto ends_with = []( const std::string& s, const char* tail ) {
+		const size_t n = std::strlen( tail );
+		return s.size() >= n && s.compare( s.size() - n, n, tail ) == 0;
+	};
+	*gguf = true;
+	if ( ends_with( opt, ".gguf" ) ) return opt;
+	const std::string dir = opt.empty() ? std::string( model_dir ) : opt;
+	struct stat st;
+	if ( !opt.empty() && stat( ( dir + "/model.safetensors" ).c_str(), &st ) == 0 ) {
+		*gguf = false;
+		return dir;
+	}
+	std::vector<std::string> files;
+	std::string model_tag;   // the model file's type tag (name-Q4_0.gguf: Q4_0)
+	auto scan = [&]( const std::string& d, bool heads ) {
+		if ( DIR* h = opendir( d.c_str() ) ) {
+			while ( struct dirent* e = readdir( h ) ) {
+				const std::string name = e->d_name;
+				if ( !ends_with( name, ".gguf" ) ) continue;
+				if ( name.compare( 0, 4, "mtp-" ) == 0 ) { if ( heads ) files.push_back( name ); }
+				else if ( name.find( "mmproj" ) == std::string::npos && name.rfind( '-' ) != std::string::npos ) {
+					model_tag = name.substr( name.rfind( '-' ) + 1, name.size() - name.rfind( '-' ) - 6 );
+				}
+			}
+			closedir( h );
+		}
+	};
+	scan( dir, true );
+	if ( dir != model_dir ) scan( model_dir, false );
+	if ( files.empty() ) return std::string();
+	std::sort( files.begin(), files.end() );
+	for ( const std::string& pref : { model_tag, std::string( "Q8_0" ), std::string( "F16" ), std::string( "BF16" ) } ) {
+		for ( const std::string& f : files ) {
+			if ( !pref.empty() && ends_with( f, ( "-" + pref + ".gguf" ).c_str() ) ) return dir + "/" + f;
+		}
+	}
+	return dir + "/" + files[0];
+}
+
+} // namespace
+
+// The assistant drafter (google/gemma-4-*-it-assistant, or llama.cpp's mtp-*.gguf conversion of it). Its layer kinds are told apart by
+// their head sizes, which must be the model's: the queries meet the model's keys, rotated the model's way
+bool Gemma4Pipeline::load_mtp_head( const char* model_dir, backend::stream_t stream ) {
+	if ( tp_size_ != 1 ) {
+		LOG_ERROR( "[gemma4] speculator=mtp: the assistant drafter runs on one rank (its queries read every K / V head of the caches); use tp 1\n" );
+		return false;
+	}
+	bool gguf = true;
+	const std::string path = find_mtp_head( model_dir, &gguf );
+	if ( path.empty() ) {
+		LOG_ERROR( "[gemma4] speculator=mtp: no assistant drafter (an mtp-*.gguf beside the model, or mtp_head_dir)\n" );
+		return false;
+	}
+	engine::loader::SafeTensorsRepo repo;
+	if ( !( gguf ? repo.open_gguf( path.c_str() ) : repo.open( path.c_str() ) ) ) {
+		LOG_ERROR( "[gemma4] cannot open the assistant drafter %s\n", path.c_str() );
+		return false;
+	}
+	const int H = config_.hidden_size;
+	const pod::SafeTensorMeta* norm = repo.find( "model.norm.weight" );
+	const pod::SafeTensorMeta* pre = repo.find( "pre_projection.weight" );
+	const pod::SafeTensorMeta* post = repo.find( "post_projection.weight" );
+	if ( norm == nullptr || pre == nullptr || post == nullptr || repo.find( "model.embed_tokens.weight" ) == nullptr ) {
+		LOG_ERROR( "[gemma4] %s is not a Gemma 4 assistant drafter\n", path.c_str() );
+		return false;
+	}
+	const int h = static_cast<int>( norm->shape[0] );
+	if ( pre->shape[0] != h || pre->shape[1] != 2 * H || post->shape[0] != H || post->shape[1] != h ) {
+		LOG_ERROR( "[gemma4] the assistant drafter %s is for a model %d wide, this one is %d\n", path.c_str(), static_cast<int>( post->shape[0] ), H );
+		return false;
+	}
+	if ( config_.swa_head_dim == config_.full_head_dim ) {
+		LOG_ERROR( "[gemma4] the assistant drafter's layer kinds are told apart by head size, and this model's are the same\n" );
+		return false;
+	}
+	char name[256];
+	mtp_layers_.clear();
+	mtp_hidden_ = h;
+	mtp_inter_ = 0;
+	mtp_q_heads_ = 0;
+	for ( int L = 0;; ++L ) {
+		std::snprintf( name, sizeof( name ), "model.layers.%d.input_layernorm.weight", L );
+		if ( repo.find( name ) == nullptr ) break;
+		Gemma4AssistantLayer lw;
+		auto norm_w = [&]( const char* n ) {
+			std::snprintf( name, sizeof( name ), "model.layers.%d.%s.weight", L, n );
+			return repo.load( name, *arena_, stream, pod::DType::FP16 );
+		};
+		auto lin = [&]( const char* n ) {
+			std::snprintf( name, sizeof( name ), "model.layers.%d.%s", L, n );
+			return repo.load_linear( name, *arena_, 4, stream );
+		};
+		std::snprintf( name, sizeof( name ), "model.layers.%d.self_attn.q_norm.weight", L );
+		const pod::SafeTensorMeta* qn = repo.find( name );
+		std::snprintf( name, sizeof( name ), "model.layers.%d.self_attn.q_proj.weight", L );
+		const pod::SafeTensorMeta* qp = repo.find( name );
+		std::snprintf( name, sizeof( name ), "model.layers.%d.mlp.gate_proj.weight", L );
+		const pod::SafeTensorMeta* gp = repo.find( name );
+		const int hd = qn != nullptr ? static_cast<int>( qn->shape[0] ) : 0;
+		if ( qp == nullptr || gp == nullptr || ( hd != config_.swa_head_dim && hd != config_.full_head_dim ) || qp->shape[0] % hd != 0 ) {
+			LOG_ERROR( "[gemma4] the assistant drafter's layer %d does not match this model's heads (%d or %d wide)\n", L, config_.swa_head_dim, config_.full_head_dim );
+			return false;
+		}
+		lw.is_full = hd == config_.full_head_dim;
+		const int qh = static_cast<int>( qp->shape[0] ) / hd;
+		const int kvh = lw.is_full ? full_kv_heads_ : swa_kv_heads_;
+		if ( ( mtp_q_heads_ != 0 && qh != mtp_q_heads_ ) || qh % kvh != 0 ) {
+			LOG_ERROR( "[gemma4] the assistant drafter's %d query heads do not group over this model's %d K / V heads\n", qh, kvh );
+			return false;
+		}
+		mtp_q_heads_ = qh;
+		lw.inter = static_cast<int>( gp->shape[0] );
+		mtp_inter_ = std::max( mtp_inter_, lw.inter );
+		lw.input_norm = norm_w( "input_layernorm" );
+		lw.post_attn_norm = norm_w( "post_attention_layernorm" );
+		lw.pre_ffn_norm = norm_w( "pre_feedforward_layernorm" );
+		lw.post_ffn_norm = norm_w( "post_feedforward_layernorm" );
+		lw.q_norm = norm_w( "self_attn.q_norm" );
+		std::snprintf( name, sizeof( name ), "model.layers.%d.layer_scalar", L );
+		lw.layer_scalar = host_scalar( repo, name );
+		lw.q_proj = lin( "self_attn.q_proj" );
+		lw.o_proj = lin( "self_attn.o_proj" );
+		lw.gate_proj = lin( "mlp.gate_proj" );
+		lw.up_proj = lin( "mlp.up_proj" );
+		lw.down_proj = lin( "mlp.down_proj" );
+		mtp_layers_.push_back( lw );
+	}
+	if ( mtp_layers_.empty() ) {
+		LOG_ERROR( "[gemma4] the assistant drafter %s has no layers\n", path.c_str() );
+		return false;
+	}
+	mtp_norm_ = repo.load( "model.norm.weight", *arena_, stream, pod::DType::FP16 );
+	mtp_pre_proj_ = repo.load_linear( "pre_projection", *arena_, 4, stream );
+	mtp_post_proj_ = repo.load_linear( "post_projection", *arena_, 4, stream );
+	mtp_head_ = repo.load_linear( "model.embed_tokens", *arena_, 6, stream );
+	// the K / V it reads: the model's last full and last sliding layer with K / V of their own
+	for ( int L = 0; L < config_.first_shared(); ++L ) ( layers_[L].is_full ? mtp_full_kv_ : mtp_swa_kv_ ) = layers_[L].kv_layer;
+
+	auto alloc = [&]( pod::DType t, int cols ) {
+		int shape[2] = { 1, cols };
+		return engine::core::arena_alloc_tensor( *arena_, t, shape, 2 );
+	};
+	const int q_cols = mtp_q_heads_ * std::max( config_.swa_head_dim, config_.full_head_dim );
+	mtp_state_ = alloc( pod::DType::FP16, H );
+	mtp_xh_ = alloc( pod::DType::FP16, 2 * H );
+	mtp_emb_ = alloc( pod::DType::FP16, H );
+	mtp_emb32_ = alloc( pod::DType::FP32, H );
+	mtp_resid_ = alloc( pod::DType::FP32, h );
+	mtp_normed_ = alloc( pod::DType::FP16, h );
+	mtp_y_ = alloc( pod::DType::FP16, h );
+	mtp_q_ = alloc( pod::DType::FP16, q_cols );
+	mtp_o_ = alloc( pod::DType::FP16, q_cols );
+	mtp_gate_ = alloc( pod::DType::FP16, mtp_inter_ );
+	mtp_up_ = alloc( pod::DType::FP16, mtp_inter_ );
+	mtp_act_ = alloc( pod::DType::FP16, mtp_inter_ );
+	if ( stream ) backend::stream_sync( stream );
+	repo.close();
+	if ( rank_ == 0 ) {
+		LOG_INFO( "[gemma4] assistant drafter %s: %zu layers, width %d, MLP %d, %d query heads\n", path.c_str(), mtp_layers_.size(), h, mtp_inter_, mtp_q_heads_ );
+	}
+	return true;
+}
+
+// A round's first step (hidden_mode 0 to 2): the queries' position is that of tokens[m - 1], which follows the last row, for this and every
+// chained step; the state is the kept final-norm row of the last row's position, copied where the chained steps keep theirs (mtp_state_)
+void Gemma4Pipeline::mtp_begin( const pod::BatchRows& rows, int hidden_mode, int hist_row0, backend::stream_t stream ) {
+	const int m = rows.count, H = config_.hidden_size, slot = rows.slot[m - 1];
+	ENGINE_ASSERT( m >= 1 && m <= pod::MAX_ROWS && slot >= 0 && slot < config_.max_slots, "Gemma4Pipeline::mtp_step: rows out of range" );
+	if ( hidden_mode == 3 ) {
+		ENGINE_ASSERT( mtp_rope_host_.slot[0] == slot && mtp_rope_host_.pos[0] == mtp_anchor_[slot], "Gemma4Pipeline::mtp_step: a chained step of another round" );
+		return;
+	}
+	const backend::half_t* state = nullptr;
+	switch ( hidden_mode ) {
+		case 0: state = norm_hidden_.ptr<const backend::half_t>() + static_cast<size_t>( m - 1 ) * H; break;
+		case 1: state = m == 1 ? mtp_hist_.ptr<const backend::half_t>() + static_cast<size_t>( hist_row0 ) * H
+			: norm_hidden_.ptr<const backend::half_t>() + static_cast<size_t>( m - 2 ) * H; break;
+		default: state = mtp_hist_.ptr<const backend::half_t>() + static_cast<size_t>( hist_row0 + m - 1 ) * H; break;
+	}
+	backend::memcpy_async( mtp_state_.data, state, static_cast<size_t>( H ) * sizeof( backend::half_t ), backend::Copy::D2D, stream );
+	const int P = rows.pos[m - 1] + 1;
+	ENGINE_ASSERT( P >= 1 && P < config_.max_seq, "Gemma4Pipeline::mtp_step: position out of range" );
+	mtp_anchor_[slot] = P;
+	mtp_rope_host_ = pod::BatchRows::causal( 1, P, slot );
+	mtp_keys_host_ = pod::BatchRows::causal( 1, P - 1, slot );
+	backend::memcpy_async( d_mtp_rope_, &mtp_rope_host_, mtp_rope_host_.upload_bytes(), backend::Copy::H2D, stream );
+	backend::memcpy_async( d_mtp_keys_, &mtp_keys_host_, mtp_keys_host_.upload_bytes(), backend::Copy::H2D, stream );
+}
+
+// One draft step on device state only (a graph on CUDA): [the scaled embedding of d_token_ids_[0] | mtp_state_] -> the drafter's layers -> its
+// head's logits (logits row 0), their argmax (d_argmax_idx_[0], also the next step's token) and the next step's state
+void Gemma4Pipeline::mtp_body( backend::stream_t stream ) {
+	using namespace engine::modules;
+	const int H = config_.hidden_size, h = mtp_hidden_;
+	const float eps = config_.rms_norm_eps;
+	pod::TensorView emb = pod::make_tensor_2d( mtp_emb_.data, pod::DType::FP16, 1, H );
+	pod::TensorView emb32 = pod::make_tensor_2d( mtp_emb32_.data, pod::DType::FP32, 1, H );
+	Embedding::forward( embed_tokens_, d_token_ids_, 1, emb, stream );
+	Elementwise::scale_to_f32( emb, emb32, embed_scale_, stream );
+	Vision::f32_to_f16( mtp_emb32_.ptr<const float>(), mtp_xh_.ptr<backend::half_t>(), static_cast<size_t>( H ), stream );
+	backend::memcpy_async( mtp_xh_.ptr<backend::half_t>() + H, mtp_state_.data, static_cast<size_t>( H ) * sizeof( backend::half_t ), backend::Copy::D2D, stream );
+	pod::TensorView xh = pod::make_tensor_2d( mtp_xh_.data, pod::DType::FP16, 1, 2 * H );
+	pod::TensorView y = pod::make_tensor_2d( mtp_y_.data, pod::DType::FP16, 1, h );
+	pod::TensorView resid = pod::make_tensor_2d( mtp_resid_.data, pod::DType::FP32, 1, h );
+	pod::TensorView normed = pod::make_tensor_2d( mtp_normed_.data, pod::DType::FP16, 1, h );
+	Linear::forward( xh, mtp_pre_proj_, y, stream );
+	Elementwise::scale_to_f32( y, resid, 1.0f, stream );
+	RMSNorm::forward( resid, mtp_layers_[0].input_norm, normed, eps, 0.0f, stream );
+
+	const int n = static_cast<int>( mtp_layers_.size() );
+	for ( int i = 0; i < n; ++i ) {
+		const Gemma4AssistantLayer& lw = mtp_layers_[i];
+		const engine::runtime::KVCachePool& pool = lw.is_full ? full_pool_ : swa_pool_;
+		const pod::KVRef kv = pool.ref();
+		const int hd = lw.is_full ? config_.full_head_dim : config_.swa_head_dim;
+		const int kvh = lw.is_full ? full_kv_heads_ : swa_kv_heads_;
+		const int kv_layer = lw.is_full ? mtp_full_kv_ : mtp_swa_kv_;
+		pod::TensorView q = pod::make_tensor_2d( mtp_q_.data, pod::DType::FP16, 1, mtp_q_heads_ * hd );
+		pod::TensorView o = pod::make_tensor_2d( mtp_o_.data, pod::DType::FP16, 1, mtp_q_heads_ * hd );
+		pod::TensorView k = pod::make_tensor_2d( k_buf_.data, pod::DType::FP16, 1, kvh * hd );   // not read: no K / V of its own
+		pod::TensorView v = pod::make_tensor_2d( v_buf_.data, pod::DType::FP16, 1, kvh * hd );
+		Linear::forward( normed, lw.q_proj, q, stream );
+		Attention::norm_rope_store( kv, q, k, v, lw.q_norm, pod::TensorView{}, eps, mtp_q_heads_, 0, hd, hd, lw.is_full ? config_.full_rot_pairs : 0,
+			lw.is_full ? config_.full_rope_theta : config_.swa_rope_theta, pool.slot_stride_elems, kv_layer, d_mtp_rope_, 1, pool.max_seq_len, stream );
+		// the keys before the queries' position; a sliding layer's window counts the (absent) query position as the model's own row would
+		Attention::forward_prefill( kv, q, pod::TensorView{}, o, pool.slot_stride_elems, kv_layer, d_mtp_keys_, 1, mtp_q_heads_, kvh, hd, pool.max_seq_len, stream, 0, false, 1.0f,
+			lw.is_full ? 0 : config_.swa_window - 1 );
+		Linear::forward( o, lw.o_proj, y, stream );
+		Elementwise::add_normed( resid, y, lw.post_attn_norm, eps, 0.0f, 1.0f, stream, &normed, &lw.pre_ffn_norm );
+		pod::TensorView gate = pod::make_tensor_2d( mtp_gate_.data, pod::DType::FP16, 1, lw.inter );
+		pod::TensorView up = pod::make_tensor_2d( mtp_up_.data, pod::DType::FP16, 1, lw.inter );
+		pod::TensorView act = pod::make_tensor_2d( mtp_act_.data, pod::DType::FP16, 1, lw.inter );
+		Linear::forward( normed, lw.gate_proj, gate, stream );
+		Linear::forward( normed, lw.up_proj, up, stream );
+		SwiGLU::forward( gate, up, act, stream, 0.0f, true );   // gelu_tanh( gate ) * up
+		Linear::forward( act, lw.down_proj, y, stream );
+		// the next layer's input norm, after the last the final one
+		Elementwise::add_normed( resid, y, lw.post_ffn_norm, eps, 0.0f, lw.layer_scalar, stream, &normed, i + 1 < n ? &mtp_layers_[i + 1].input_norm : &mtp_norm_ );
+	}
+
+	pod::TensorView next = pod::make_tensor_2d( mtp_state_.data, pod::DType::FP16, 1, H );
+	Linear::forward( normed, mtp_post_proj_, next, stream );
+	pod::TensorView l1 = pod::make_tensor_2d( logits_.ptr<backend::half_t>(), pod::DType::FP16, 1, lm_shard_cols_ );
+	Linear::forward( normed, mtp_head_, l1, stream );
+	Elementwise::batched_argmax( l1, d_argmax_idx_, lm_shard_cols_, 1, stream );
+	backend::memcpy_async( d_token_ids_, d_argmax_idx_, sizeof( int ), backend::Copy::D2D, stream );
+}
+
+// One draft step from the last row (see mtp_begin): its logits are left in logits row 0. The drafter keeps no cache, so a step whose logits
+// nobody reads (a catch-up over a prompt or a plain step) has nothing to do
+void Gemma4Pipeline::mtp_step( const pod::BatchRows& rows, const int* tokens, int hidden_mode, int hist_row0, bool logits_last, backend::stream_t stream ) {
+	ENGINE_ASSERT( has_mtp() && weights_loaded_, "Gemma4Pipeline::mtp_step: no assistant drafter" );
+	if ( !logits_last ) return;
+	backend::set_device( rank_ );
+	mtp_begin( rows, hidden_mode, hist_row0, stream );
+	backend::memcpy_async( d_token_ids_, tokens + rows.count - 1, sizeof( int ), backend::Copy::H2D, stream );
+	mtp_graphs_.run( 1, stream, [&]( backend::stream_t s ) { mtp_body( s ); } );
+	logits_.shape[0] = 1;
+	last_rows_ = 1;
+}
+
+bool Gemma4Pipeline::mtp_chain( const pod::BatchRows* rows, const int* catch_tokens, int hist_row0, int steps, backend::stream_t stream ) {
+	ENGINE_ASSERT( has_mtp() && weights_loaded_, "Gemma4Pipeline::mtp_chain: no assistant drafter" );
+	ENGINE_ASSERT( steps >= 1 && steps <= pod::MAX_BATCH, "Gemma4Pipeline::mtp_chain: steps out of range" );
+	backend::set_device( rank_ );
+	mtp_begin( rows[0], 2, hist_row0, stream );
+	backend::memcpy_async( d_token_ids_, catch_tokens + rows[0].count - 1, sizeof( int ), backend::Copy::H2D, stream );
+	for ( int k = 0; k < steps; ++k ) {
+		mtp_graphs_.run( 1, stream, [&]( backend::stream_t s ) { mtp_body( s ); } );
+		backend::memcpy_async( d_mtp_chain_ + k, d_argmax_idx_, sizeof( int ), backend::Copy::D2D, stream );
+	}
+	logits_.shape[0] = 1;
+	last_rows_ = 1;
+	return true;
+}
+
+void Gemma4Pipeline::mtp_chain_read( int* out, int steps, backend::stream_t stream ) {
+	backend::set_device( rank_ );
+	backend::memcpy_async( h_argmax_idx_, d_mtp_chain_, steps * sizeof( int ), backend::Copy::D2H, stream );
+	backend::stream_sync( stream );
+	std::memcpy( out, h_argmax_idx_, steps * sizeof( int ) );
+}
+
+// Keeps rows [src_row, src_row + rows) of the last forward's final-norm hidden (a prefill chunk that kept one row's logits normed only its
+// last row, into row 0)
+void Gemma4Pipeline::mtp_save_hist( int src_row, int rows, int dst_row, backend::stream_t stream ) {
+	ENGINE_ASSERT( mtp_on_ && rows >= 1 && src_row >= 0 && dst_row >= 0 && dst_row + rows <= config_.max_slots * 2 * ( kDraftM + 1 ),
+		"Gemma4Pipeline::mtp_save_hist: rows out of range" );
+	if ( lm_mode_ == pod::BatchRows::LOGITS_LAST ) {
+		ENGINE_ASSERT( rows == 1, "Gemma4Pipeline::mtp_save_hist: a prefill chunk keeps its last row only" );
+		src_row = 0;
+	}
+	backend::set_device( rank_ );
+	const size_t row_bytes = static_cast<size_t>( config_.hidden_size ) * sizeof( backend::half_t );
+	backend::memcpy_async( mtp_hist_.ptr<char>() + static_cast<size_t>( dst_row ) * row_bytes, norm_hidden_.ptr<const char>() + static_cast<size_t>( src_row ) * row_bytes,
+		static_cast<size_t>( rows ) * row_bytes, backend::Copy::D2D, stream );
 }
 
 // The per-layer input table stays where the checkpoint maps it (a repo of its own, open as long as the pipeline): a forward copies its rows'
@@ -905,6 +1226,7 @@ void Gemma4Pipeline::destroy() {
 	if ( arena_ != nullptr ) {
 		backend::set_device( rank_ );
 		graphs_.reset();
+		mtp_graphs_.reset();
 	}
 	if ( h_argmax_idx_ != nullptr ) {
 		engine::core::host_free_pinned( h_argmax_idx_ );

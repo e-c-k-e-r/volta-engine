@@ -1,6 +1,8 @@
 // GGUF architecture gemma4 (Gemma 4 dense text models: llama.cpp's Gemma4Model converter) -> the Hugging Face names Gemma4Pipeline loads.
 // Every tensor is stored as it is in the checkpoint (the RMSNorm weights without an offset); the tied head is the token embedding, so
 // token_embd also maps to lm_head. rope_freqs (the proportional RoPE's frequency mask) is not used: the pipeline rotates the first pairs only.
+// gemma4-assistant (the assistant drafters, mtp-*.gguf) -> the names of google/gemma-4-*-it-assistant; its centroid head is not converted
+// (the drafter's own tied head scores the whole vocabulary).
 #include "gguf_arch.h"
 #include <cstdio>
 
@@ -65,10 +67,33 @@ void map_gemma4( const GgufArch&, const GgufKv&, const std::string& g, std::vect
 	}
 }
 
+void map_gemma4_assistant( const GgufArch&, const GgufKv&, const std::string& g, std::vector<GgufMapped>* out ) {
+	auto emit = [&]( const std::string& name ) {
+		GgufMapped m;
+		m.name = name;
+		out->push_back( std::move( m ) );
+	};
+	if ( g == "token_embd.weight" ) { emit( "model.embed_tokens.weight" ); return; }
+	if ( g == "output_norm.weight" ) { emit( "model.norm.weight" ); return; }
+	if ( g == "nextn.pre_projection.weight" ) { emit( "pre_projection.weight" ); return; }
+	if ( g == "nextn.post_projection.weight" ) { emit( "post_projection.weight" ); return; }
+	int layer = -1, used = 0;
+	if ( std::sscanf( g.c_str(), "blk.%d.%n", &layer, &used ) != 1 || used == 0 ) return;
+	const std::string rest = g.substr( static_cast<size_t>( used ) );
+	for ( const Name& n : kLayer ) {
+		if ( rest == n.gguf ) { emit( "model.layers." + std::to_string( layer ) + "." + n.hf ); return; }
+	}
+}
+
 } // namespace
 
 bool gguf_arch_gemma4( const GgufKv&, GgufArch* out ) {
 	out->map = map_gemma4;
+	return true;
+}
+
+bool gguf_arch_gemma4_assistant( const GgufKv&, GgufArch* out ) {
+	out->map = map_gemma4_assistant;
 	return true;
 }
 

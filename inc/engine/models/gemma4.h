@@ -97,6 +97,23 @@ struct Gemma4LayerWeights {
 	pod::TensorView post_ple_norm;
 };
 
+// A layer of the assistant drafter (google/gemma-4-*-it-assistant): queries only, attending with the model's K / V
+struct Gemma4AssistantLayer {
+	bool is_full = false;
+	int inter = 0;   // MLP width
+	float layer_scalar = 1.0f;
+	pod::TensorView input_norm;
+	pod::TensorView post_attn_norm;
+	pod::TensorView pre_ffn_norm;
+	pod::TensorView post_ffn_norm;
+	pod::TensorView q_norm;
+	pod::LinearWeight q_proj;
+	pod::LinearWeight o_proj;
+	pod::LinearWeight gate_proj;
+	pod::LinearWeight up_proj;
+	pod::LinearWeight down_proj;
+};
+
 class Gemma4Pipeline : public ModelPipeline {
 public:
 	Gemma4Pipeline();
@@ -129,6 +146,15 @@ public:
 	void commit_spec_rows( int, int, int, backend::stream_t = nullptr ) override {}
 	bool spec_commit_always() const override { return true; }   // nothing to commit: joint verify rounds need no journal
 	bool free_rollback() const override { return true; }
+
+	// speculator=mtp: the assistant drafter (see load_mtp_head). A step drafts from its last row only: the drafter keeps no cache, so the rows
+	// before it (a catch-up) and steps whose logits nobody reads have nothing to do
+	bool has_mtp() const override { return mtp_on_ && !mtp_layers_.empty(); }
+	void mtp_step( const pod::BatchRows& rows, const int* tokens, int hidden_mode, int hist_row0, bool logits_last, backend::stream_t stream = nullptr ) override;
+	void mtp_save_hist( int src_row, int rows, int dst_row, backend::stream_t stream = nullptr ) override;
+	// The draft chain on the device: each step's argmax is the next step's token, the drafted tokens read once at the end (mtp_chain option)
+	bool mtp_chain( const pod::BatchRows* rows, const int* catch_tokens, int hist_row0, int steps, backend::stream_t stream = nullptr ) override;
+	void mtp_chain_read( int* out, int steps, backend::stream_t stream = nullptr ) override;
 
 	const DraftHooks& draft_hooks() const override { return draft_hooks_; }
 	void draft_head_topk( int rows, backend::stream_t stream = nullptr ) override;
@@ -163,6 +189,9 @@ private:
 	void set_rows( int m );
 	bool layer_forward( const Gemma4LayerWeights& lw, int layer, int m, backend::stream_t stream, bool input_normed = false, const pod::TensorView* next_norm = nullptr );
 	bool load_ple_table( engine::loader::SafeTensorsRepo& repo, const char* model_dir, backend::stream_t stream );
+	bool load_mtp_head( const char* model_dir, backend::stream_t stream );
+	void mtp_begin( const pod::BatchRows& rows, int hidden_mode, int hist_row0, backend::stream_t stream );
+	void mtp_body( backend::stream_t stream );
 	void ple_rows( const int* token_ids, int count, backend::stream_t stream );
 	void ple_mix( int m, backend::stream_t stream );
 	void forward_body( int m, backend::stream_t stream );
@@ -247,6 +276,37 @@ private:
 	pod::TensorView logits_;
 	pod::TensorView full_logits_;
 	float embed_scale_ = 1.0f;
+
+	// The assistant drafter (speculator=mtp, one rank): a step's input is [the token's scaled embedding | a model-width state] (the model's
+	// final-norm row of the last committed position, then the drafter's own projection of its output), its layers' queries attend with the
+	// K / V of the model's last full and last sliding layer that store any, at the position of the round's first draft input for every step
+	bool mtp_on_ = false;
+	int mtp_hidden_ = 0, mtp_inter_ = 0, mtp_q_heads_ = 0;
+	int mtp_swa_kv_ = 0, mtp_full_kv_ = 0;   // the pools' layers its sliding and full layers read
+	std::vector<Gemma4AssistantLayer> mtp_layers_;
+	pod::LinearWeight mtp_pre_proj_;    // [2 * hidden] -> its width
+	pod::LinearWeight mtp_post_proj_;   // its width -> [hidden], the next step's state
+	pod::LinearWeight mtp_head_;        // its own tied head
+	pod::TensorView mtp_norm_;
+	pod::TensorView mtp_hist_;          // [max_slots * 2 * (kDraftM + 1), hidden] final-norm rows kept for the next round
+	pod::TensorView mtp_state_;         // [1, hidden] the previous step's projection
+	pod::TensorView mtp_xh_;            // [1, 2 * hidden] the input row
+	pod::TensorView mtp_emb_;           // [1, hidden] the token's embedding, FP16 and scaled in FP32
+	pod::TensorView mtp_emb32_;
+	pod::TensorView mtp_resid_;         // [1, width] FP32
+	pod::TensorView mtp_normed_;
+	pod::TensorView mtp_y_;
+	pod::TensorView mtp_q_;
+	pod::TensorView mtp_o_;
+	pod::TensorView mtp_gate_;
+	pod::TensorView mtp_up_;
+	pod::TensorView mtp_act_;
+	pod::BatchRows* d_mtp_rope_ = nullptr;   // the queries' position
+	pod::BatchRows* d_mtp_keys_ = nullptr;   // the last key they read (the position before)
+	pod::BatchRows mtp_rope_host_, mtp_keys_host_;
+	std::vector<int> mtp_anchor_;            // per slot: the query position of its current round
+	int* d_mtp_chain_ = nullptr;             // [MAX_BATCH] the drafted tokens of a chain
+	engine::core::GraphCache mtp_graphs_;    // the step body (device state only: token, positions, state)
 
 	int tp_size_ = 1;     // ranks of the group; above 1 the head is vocabulary-parallel
 	int lm_shard_cols_ = 0;
