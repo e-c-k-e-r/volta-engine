@@ -62,7 +62,16 @@ int main( int argc, char** argv ) {
 				backend::memset_async( w[s].data, 0x11, bytes, stream );
 				held = engine::modules::LinearGguf::repack( w[s].data, type, N, K, stream );
 			}
-			for ( int m : { 1, 2, 4, 8, 12, 16 } ) {
+			std::vector<int> row_counts = { 1, 2, 4, 8, 12, 16 };
+			if ( const char* r = std::getenv( "BENCH_ROWS" ) ) {   // BENCH_ROWS=a,b,..: other row counts
+				row_counts.clear();
+				for ( const char* q = r; *q; ) {
+					row_counts.push_back( std::atoi( q ) );
+					while ( *q && *q != ',' ) ++q;
+					if ( *q == ',' ) ++q;
+				}
+			}
+			for ( int m : row_counts ) {
 				int xs[2] = { m, K }, os[2] = { m, N };
 				pod::TensorView x = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, xs, 2 );
 				pod::TensorView o = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, os, 2 );

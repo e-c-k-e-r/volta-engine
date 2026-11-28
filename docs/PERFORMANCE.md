@@ -74,8 +74,8 @@ Decode tok/s, tokens per round in parentheses.
 | Gemma 4 31B | EXL3 4.0 bpw, stock order | DFlash | 70 (2.87) | 79 (2.87) | 157 (5.64) | 104 (4.70) |
 | Gemma 4 E4B | GGUF Q4_0, one GPU | none | 92 | 109 | 107 | 105 |
 | | | MTP | 149 (2.61) | 154 (2.06) | 237 (4.65) | 216 (3.99) |
-| | GGUF Q4_0, one GPU, Vulkan build | none | 100 | 110 | 109 | 109 |
-| | | MTP | 114 (2.62) | 116 (2.09) | 166 (4.73) | 154 (4.08) |
+| | GGUF Q4_0, one GPU, Vulkan build | none | 100 | 110 | 110 | 110 |
+| | | MTP | 126 (2.63) | 128 (2.05) | 189 (4.73) | 173 (4.02) |
 
 * which speculator wins depends on the text: on Flash-Next, MTP is ahead on agent turns, which copy much of their input (file contents, tool
   arguments), and on chat; DFlash2 on math and code.
@@ -88,8 +88,8 @@ Decode tok/s, tokens per round in parentheses.
   * its full-attention layers cost more as the context grows: at a 16K-token context its one row takes 17.4 ms and its 8-row block 34.0,
     2.6 and 3.4 ms more than at 8 tokens, where the 27B's take 0.9 and 1.0 ms more (its linear-attention layers cost the same at any length).
 * Gemma 4 E4B's assistant drafter writes the same tokens per round on both builds; the Vulkan build gains less from it because its verify blocks
-  cost more against one row. Over a 300-token answer a round's verify block (6.3 rows on average) took 14.5 ms on CUDA and 20.6 ms on Vulkan,
-  against about 9.1 ms for one row on either, and its draft steps 3.1 and 4.8 ms. On the agent set's long contexts the Vulkan build decodes
+  cost more against one row. Over a 300-token answer a round's verify block (6.3 rows on average) took 14.5 ms on CUDA and 16.9 ms on Vulkan,
+  against about 9.1 ms for one row on either, and its draft steps 3.1 and 5.1 ms. On the agent set's long contexts the Vulkan build decodes
   faster without a speculator (100 against 92 tok/s).
 
 ## Step latency

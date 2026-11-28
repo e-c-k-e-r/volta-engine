@@ -25,7 +25,7 @@ kernels     src/kernels/cuda    hand-tuned SM70 kernels with their launchers: tr
                                 gemm (the FP16 tensor-core GEMM), h3 (MiniMax-H3 attention), train (training primitives)
             src/kernels/rocm    RDNA forms that the CUDA sources include under USE_ROCM
             src/kernels/cpu     host kernels: AVX2 EXL3 and NVFP4 linears, GGUF on llama.cpp's and ik_llama.cpp's vendored CPU code
-            src/kernels/vulkan  llama.cpp's vendored GGUF mat-vec and matmul shaders
+            src/kernels/vulkan  llama.cpp's vendored GGUF mat-vec and matmul shaders, the block mat-vec on their headers
             src/kernels/slang   portable Slang kernels (CUDA, SPIR-V and host C++ outputs) and the ref_* reference kernels
 core/loader src/core, src/loader  arena, logger, safetensors and GGUF readers, NVFP4 packing, tokenizer, Jinja chat templates, DeepSeek-V4.1 prompt
                                 encoding, image preprocessing, n-gram table, unicode tables

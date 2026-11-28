@@ -103,7 +103,7 @@ int main( int argc, char** argv ) {
 		}
 		const pod::LinearWeight lw = pod::LinearWeight::make_gguf( w, static_cast<uint32_t>( held ), f.k, f.n );
 		double worst_gemv = 0.0, worst_tile = 0.0, worst_gemm = 0.0;
-		std::vector<half_t> one_row;   // the 1-row product, which the first row of 2 to 8 rows must equal bit for bit on CPU
+		std::vector<half_t> one_row;   // the 1-row product, which the first row of 2 to 8 rows must equal bit for bit on CPU and Vulkan
 		int row_mismatch = 0;
 		for ( int rows : { 1, 2, 3, 5, 8, 9, 13, 16, 20, 64 } ) {
 			if ( rows > f.m ) continue;
@@ -148,8 +148,8 @@ int main( int argc, char** argv ) {
 #else
 		const double full_bound = 5e-3, gemm_bound = full_bound;
 #endif
-		// On CPU a speculative verify (2 to 8 rows) must give a row exactly what the 1-row decode gives it
-#if defined(ENGINE_BACKEND_CPU)
+		// On CPU and Vulkan a speculative verify (2 to 8 rows) must give a row exactly what the 1-row decode gives it
+#if defined(ENGINE_BACKEND_CPU) || defined(ENGINE_BACKEND_VULKAN)
 		const bool rows_agree = row_mismatch == 0;
 #else
 		const bool rows_agree = layout == 0 || row_mismatch == 0;   // the repacked GEMV takes every row the same way at 1 to 16 rows

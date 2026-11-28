@@ -133,6 +133,16 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
 
   llama.cpp's Vulkan flash attention keeps its split-K reduce as a separate dispatch too.
 
+* **Other forms of the multi-row GGUF mat-vec (E4B's Q4_0 projections at 8 rows on a V100).** Each of these stayed at 95 to 130 us for the
+  2560 x 10240 and 10240 x 2560 weights at 8 rows (CUDA's int8 GEMV: 78 and 61 us), against which the block mat-vec takes 86 and 83 us in
+  isolation and more inside the model:
+  - llama.cpp's FP16-activation mat-vec as vendored, with each weight block dequantized once for all activation rows instead of per row
+    (bit-identical): faster at 8 rows on the down projection only, slower at 2 and 4 rows.
+  - 4 or 8 weight rows per workgroup, or workgroups of 64 or 128 threads splitting K.
+  - llama.cpp's integer mat-vec (`mul_mat_vecq.comp`, q8_1 activations, 8 values per step), also with each weight block unpacked once.
+
+  What they share: converting an int8 or FP16 sum to FP32 once per 8 values and activation row, which Volta runs at a quarter of its FP32 rate.
+
 ## Steering
 
 * **Static clamp files on GLM-5.3-Flash and DeepSeek-V4.1-Flash:** only the 27B responds; see [STEERING.md](STEERING.md).

@@ -3,7 +3,14 @@
 //   Mode A M=8   : causal verify block latency
 //   Mode B       : one token per slot across `slots` independent requests
 #include "engine/runtime/test_driver.h"
+#if ENGINE_BACKEND_CUDA
 #include <cuda_profiler_api.h>
+#define PROFILER_START() CUDA_CHECK( cudaProfilerStart() )
+#define PROFILER_STOP() CUDA_CHECK( cudaProfilerStop() )
+#else
+#define PROFILER_START() ( void ) 0
+#define PROFILER_STOP() ( void ) 0
+#endif
 #include <cstring>
 #include <cstdlib>
 
@@ -21,6 +28,28 @@ void bench_model( const char* type, const char* dir, int steps ) {
 	const auto& meta = mc.metadata();
 	const std::vector<int> prompt = { 15, 16, 17, 18, 19, 20, 21, 22 };
 	mc.warm_graphs( std::getenv( "BENCH_VL" ) ? pod::MAX_BATCH : 8 );
+	// BENCH_ONLY=L: only verify blocks of L rows (1: plain steps), BENCH_ITERS of them, after the prompt (a per-kernel profile of one width)
+	if ( const char* only = std::getenv( "BENCH_ONLY" ) ) {
+		const int L = std::atoi( only ), n = std::getenv( "BENCH_ITERS" ) ? std::atoi( std::getenv( "BENCH_ITERS" ) ) : 100;
+		ENGINE_ASSERT( L >= 1 && L <= pod::MAX_BATCH, "bench_decode: BENCH_ONLY out of range" );
+		mc.reset_slot( 0 );
+		std::vector<int> ctx( std::getenv( "BENCH_CTX" ) ? std::atoi( std::getenv( "BENCH_CTX" ) ) : 8 );
+		for ( size_t i = 0; i < ctx.size(); ++i ) ctx[i] = 1000 + static_cast<int>( i * 7919 % 20000 );
+		mc.prefill( ctx.data(), static_cast<int>( ctx.size() ), 0 );
+		const int pos = static_cast<int>( ctx.size() );
+		int block[pod::MAX_BATCH], preds[pod::MAX_BATCH];
+		for ( int i = 0; i < L; ++i ) block[i] = prompt[i % 8] + i / 8;
+		auto t0 = std::chrono::steady_clock::now();
+		for ( int i = 0; i < n; ++i ) {
+			mc.checkpoint( 0 );
+			mc.forward( block, L, pos, 0 );
+			mc.sample( preds, L );
+			mc.rollback( 0 );
+		}
+		std::printf( "   %d-row forward : %.3f ms (%d iterations)\n", L, test::ms_since( t0 ) / n, n );
+		mc.shutdown();
+		return;
+	}
 
 	// M=1 decode
 	mc.reset_slot( 0 );
@@ -36,21 +65,21 @@ void bench_model( const char* type, const char* dir, int steps ) {
 	// Profiler window (nvprof --profile-from-start off) covers steady-state M=1 decode only
 	const bool prof_a = std::getenv( "BENCH_PROF_A" ) != nullptr; // profile the M=8 block instead of M=1
 	const bool prof_b = std::getenv( "BENCH_PROF_B" ) != nullptr; // profile the multi-slot steps (Mode B) instead
-	if ( !prof_a && !prof_b ) CUDA_CHECK( cudaProfilerStart() );
+	if ( !prof_a && !prof_b ) PROFILER_START();
 	auto t0 = std::chrono::steady_clock::now();
 	for ( int i = 0; i < steps; ++i ) {
 		mc.forward( &tok, 1, pos++, 0 );
 		tok = mc.sample_one();
 	}
 	const double m1_ms = test::ms_since( t0 ) / steps;
-	if ( !prof_a && !prof_b ) CUDA_CHECK( cudaProfilerStop() );
+	if ( !prof_a && !prof_b ) PROFILER_STOP();
 
 	// Mode A: M=8 causal block (state rolled back each iteration)
 	const int iters = 16;
 	int block[pod::MAX_BATCH];
 	for ( int i = 0; i < pod::MAX_BATCH; ++i ) block[i] = prompt[i % 8] + i / 8;
 	int preds[pod::MAX_BATCH];
-	if ( prof_a && !prof_b ) CUDA_CHECK( cudaProfilerStart() );
+	if ( prof_a && !prof_b ) PROFILER_START();
 	t0 = std::chrono::steady_clock::now();
 	// BENCH_SNAP=1 runs the block the way a speculative round does (per-row state snapshots on, a commit after).
 	const bool snap = std::getenv( "BENCH_SNAP" ) != nullptr;
@@ -70,7 +99,7 @@ void bench_model( const char* type, const char* dir, int steps ) {
 		}
 	}
 	const double m8_ms = test::ms_since( t0 ) / iters;
-	if ( prof_a && !prof_b ) CUDA_CHECK( cudaProfilerStop() );
+	if ( prof_a && !prof_b ) PROFILER_STOP();
 
 	// BENCH_VL=2,3,4 (up to MAX_BATCH rows) times causal verify blocks of those widths (checkpoint, forward, sample, rollback) after the M=8 block
 	if ( const char* vl = std::getenv( "BENCH_VL" ) ) {
@@ -105,7 +134,7 @@ void bench_model( const char* type, const char* dir, int steps ) {
 			ids[s] = s;
 			positions[s] = static_cast<int>( ctx_prompt.size() );
 		}
-		if ( prof_b ) CUDA_CHECK( cudaProfilerStart() );
+		if ( prof_b ) PROFILER_START();
 		t0 = std::chrono::steady_clock::now();
 		const int b_steps = steps / 2;
 		for ( int i = 0; i < b_steps; ++i ) {
@@ -114,7 +143,7 @@ void bench_model( const char* type, const char* dir, int steps ) {
 			for ( int s = 0; s < slots; ++s ) positions[s]++;
 		}
 		const double b_ms = test::ms_since( t0 ) / b_steps;
-		if ( prof_b ) CUDA_CHECK( cudaProfilerStop() );
+		if ( prof_b ) PROFILER_STOP();
 		std::printf( "   Mode B x%d slots   : %.2f ms/step (%.1f aggregate tok/s)\n", slots, b_ms, slots * 1000.0 / b_ms );
 	}
 	mc.shutdown();

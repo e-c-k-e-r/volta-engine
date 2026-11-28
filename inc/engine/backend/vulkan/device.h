@@ -75,6 +75,10 @@ void dispatch( stream_t s, Pipeline* p, const void* push, uint32_t gx, uint32_t 
 // An op takes a shared scratch buffer: in a run of independent ops a second op doing so is ordered after everything before it (the two would
 // share the buffer)
 void scratch_use( stream_t s );
+// The run of independent ops s is recording (concurrent_begin .. concurrent_end): a number no other run had, 0 outside one (and under
+// vulkan_profile, which runs none). An op of a run may read what an earlier op of the same run wrote before its own barrier was paid, i.e.
+// anything but the earlier op's last command
+uint64_t concurrent_run( stream_t s );
 // dispatch for a pipeline_create_bound pipeline: buffers[i] (device pointers, 16-byte aligned) bound at binding i, each up to the end of
 // its allocation
 void dispatch_bound( stream_t s, Pipeline* p, const void* push, const void* const* buffers, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1 );

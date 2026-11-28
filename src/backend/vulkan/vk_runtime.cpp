@@ -9,6 +9,7 @@
 
 #include "engine/runtime/options.h"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -151,6 +152,7 @@ struct vk_stream {
 	std::vector<GraphSync> cap_syncs;
 	bool capture_failed = false;             // a command the capture cannot hold ran it (capture_abort): graph_capture_end returns no graph
 	bool concurrent = false;   // inside concurrent_begin / concurrent_end: a command's barrier is owed (held) until the next command or the end
+	uint64_t run = 0;          // the run's number (concurrent_run), 0 outside one
 	bool held = false;
 	bool run_scratch = false;  // an op of the run took a scratch buffer since its last full barrier
 	std::vector<VkCommandBuffer> inflight;
@@ -978,6 +980,8 @@ void concurrent_begin( stream_t st ) {
 	vk_stream* s = resolve_stream( st );
 	ENGINE_ASSERT( !s->concurrent, "Vulkan backend: nested concurrent_begin" );
 	s->concurrent = !profiling();
+	static std::atomic<uint64_t> runs{ 0 };
+	s->run = s->concurrent ? ++runs : 0;
 }
 void concurrent_next( stream_t st ) {
 	vk_stream* s = resolve_stream( st );
@@ -989,6 +993,7 @@ void concurrent_end( stream_t st ) {
 	s->held = false;
 	s->concurrent = false;
 	s->run_scratch = false;
+	s->run = 0;
 }
 
 bool memcpy_async_try( void* dst, const void* src, size_t bytes, Copy dir, stream_t st ) {
@@ -1600,6 +1605,12 @@ void cuda_launch( stream_t st, CudaFunction* fn, uint32_t gx, uint32_t gy, uint3
 	after_command( s, cb );
 	if ( timed ) prof_end( cb, &fn->prof );
 	if ( s->capture ) ++s->capture_nodes;
+}
+
+uint64_t concurrent_run( stream_t st ) {
+	ctx();
+	if ( !cur().default_stream ) cur().default_stream = make_stream();
+	return resolve_stream( st )->run;
 }
 
 void scratch_use( stream_t st ) {

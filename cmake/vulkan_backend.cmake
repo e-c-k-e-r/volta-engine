@@ -236,6 +236,20 @@ if(ENGINE_BACKEND STREQUAL "VULKAN")
 				COMMENT "glslc ggml mul_mat_vec_id ${tname} -> spirv")
 			list(APPEND VK_FLASH_SPV ${sout})
 		endforeach()
+		# the block mat-vec (src/kernels/vulkan/gguf_mmv_block.comp, on llama.cpp's mat-vec headers): Q4_0 and Q8_0 weights, q8_1 x4 activations
+		foreach(pair 2:q4_0 8:q8_0)
+			string(REPLACE ":" ";" pl ${pair})
+			list(GET pl 0 id)
+			list(GET pl 1 tname)
+			string(TOUPPER ${tname} TU)
+			set(sout ${SLANG_OUT}/gguf_mmv_block_${id}.spv)
+			add_custom_command(OUTPUT ${sout}
+				COMMAND ${GLSLC} -fshader-stage=compute --target-env=vulkan1.2 -O -DDATA_A_${TU}=1 -DD_TYPE=float16_t -DFLOAT_TYPE=float -DFLOAT_TYPEV2=vec2
+					-DACC_TYPE=float -DUSE_SUBGROUP_ADD_NO_SHMEM=1 -I ${GGML_VK_DIR} ${PROJECT_SOURCE_DIR}/src/kernels/vulkan/gguf_mmv_block.comp -o ${sout}
+				DEPENDS ${GGML_VK_DEPS} ${PROJECT_SOURCE_DIR}/src/kernels/vulkan/gguf_mmv_block.comp
+				COMMENT "glslc gguf_mmv_block ${tname} -> spirv")
+			list(APPEND VK_FLASH_SPV ${sout})
+		endforeach()
 		# and its int8 matmul (q8_1 activations) for the types that have one, as llama.cpp's FP16 build of it, FP16 output
 		foreach(pair 2:q4_0 3:q4_1 6:q5_0 7:q5_1 8:q8_0 10:q2_k 11:q3_k 12:q4_k 13:q5_k 14:q6_k 21:iq3_s 23:iq4_xs)
 			string(REPLACE ":" ";" pl ${pair})
@@ -449,6 +463,14 @@ if(ENGINE_BACKEND STREQUAL "VULKAN")
 	set_target_properties(test_gemma4_audio PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
 
 	# Op-level goldens through the module API (--check against the CUDA --dump)
+	add_executable(test_ppl tests/4_coherence/test_ppl.cpp ${ENGINE_VK_OBJECTS})
+	target_link_libraries(test_ppl PRIVATE engine_backend_vulkan pthread)
+	add_dependencies(test_ppl slang_kernels)
+	set_target_properties(test_ppl PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
+	add_executable(bench_decode tests/3_bench/bench_decode.cpp ${ENGINE_VK_OBJECTS})
+	target_link_libraries(bench_decode PRIVATE engine_backend_vulkan pthread)
+	add_dependencies(bench_decode slang_kernels)
+	set_target_properties(bench_decode PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
 	add_executable(bench_vk_matmul tests/3_bench/bench_vk_matmul.cpp ${ENGINE_VK_OBJECTS})
 	target_link_libraries(bench_vk_matmul PRIVATE engine_backend_vulkan pthread)
 	set_target_properties(bench_vk_matmul PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")

@@ -1,0 +1,130 @@
+#version 450
+
+// The block mat-vec: up to 8 activation rows (NUM_COLS) times NUM_ROWS rows of a Q4_0 or Q8_0 weight per 32-thread workgroup, the activations as
+// llama.cpp's q8_1 x4 blocks (gguf_quantize_q8_1x4). A thread takes one whole 32-value weight block per step: the integer sum of its products
+// with each activation row's q8_1 block (eight packed dot products), then one conversion and one scaling per block. Each activation block is
+// read once for all the workgroup's weight rows, each weight block unpacked once for all activation rows. A row's sum does not depend on how
+// many activation rows or weight rows a dispatch takes, so one row and a verify block of eight round alike.
+// Built on llama.cpp's mat-vec interface (src/kernels/vulkan/ggml: mul_mat_vec_base.glsl, types.glsl; the loop of its mul_mat_vecq.comp).
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_integer_dot_product : require
+
+#define MMQ
+#define B_TYPE block_q8_1_x4
+
+#include "mul_mat_vec_base.glsl"
+#include "types.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+#define K_PER_ITER 32
+
+uint a_offset, b_offset, d_offset;
+
+void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const uint num_rows, const uint col) {
+    int32_t bq[NUM_COLS][8];
+    vec2 bds[NUM_COLS];
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        const uint b_block_idx = (j*p.batch_stride_b + col) / QUANT_K_Q8_1 + b_offset;
+        const uint outer = b_block_idx / 4;
+        const uint inner = b_block_idx % 4;
+        bds[j] = vec2(data_b[outer].ds[inner]);
+        [[unroll]] for (uint q = 0; q < 8; ++q) {
+            bq[j][q] = data_b[outer].qs[inner * 8 + q];
+        }
+    }
+    uint ibi = first_row*p.ncols;
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        const uint ib = (ibi + col)/QUANT_K_Q8_1 + a_offset;
+        ibi += p.ncols;
+        const float da = float(data_a[ib].d);
+#if defined(DATA_A_Q4_0)
+        // value i of the block is the low nibble of byte i, value i + 16 its high one; stored as q + 8
+        int32_t lo[4], hi[4];
+        [[unroll]] for (uint q = 0; q < 4; ++q) {
+            const uint32_t v = pack32(u16vec2(data_a_packed16[ib].qs[q * 2], data_a_packed16[ib].qs[q * 2 + 1]));
+            lo[q] = int32_t(v & 0x0F0F0F0Fu);
+            hi[q] = int32_t((v >> 4) & 0x0F0F0F0Fu);
+        }
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            int32_t s = 0;
+            [[unroll]] for (uint q = 0; q < 4; ++q) {
+                s += dotPacked4x8EXT(lo[q], bq[j][q]);
+                s += dotPacked4x8EXT(hi[q], bq[j][q + 4]);
+            }
+            // sum (q - 8) d_a * q_b d_b = d_a * (d_b * sum q q_b - 8 * d_b * sum q_b), the latter the q8_1 block's second half
+            temp[j][n] += da * (float(s) * bds[j].x - 8.0 * bds[j].y);
+        }
+#elif defined(DATA_A_Q8_0)
+        int32_t a[8];
+        [[unroll]] for (uint q = 0; q < 8; ++q) {
+            a[q] = pack32(i16vec2(data_a_packed16[ib].qs[q * 2], data_a_packed16[ib].qs[q * 2 + 1]));
+        }
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            int32_t s = 0;
+            [[unroll]] for (uint q = 0; q < 8; ++q) {
+                s += dotPacked4x8EXT(a[q], bq[j][q]);
+            }
+            temp[j][n] += float(s) * da * bds[j].x;
+        }
+#else
+#error "gguf_mmv_block: Q4_0 or Q8_0"
+#endif
+    }
+}
+
+void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+    const uint tid = gl_LocalInvocationID.x;
+
+    get_offsets(a_offset, b_offset, d_offset);
+    a_offset *= QUANT_K / QUANT_K_Q8_1;
+    b_offset /= QUANT_K_Q8_1;
+
+    FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            temp[j][n] = FLOAT_TYPE(0.0f);
+        }
+    }
+
+    // thread tid takes blocks tid, tid + BLOCK_SIZE, ... of the row
+    const uint col_stride = K_PER_ITER * BLOCK_SIZE;
+    uint num_iters = p.ncols / col_stride;
+    if (num_iters * col_stride + K_PER_ITER * tid < p.ncols) {
+        num_iters++;
+    }
+    uint col = tid * K_PER_ITER;
+    while (num_iters >= 4) {
+        [[unroll]] for (uint k = 0; k < 4; ++k) {
+            iter(temp, first_row, num_rows, col);
+            col += col_stride;
+        }
+        num_iters -= 4;
+    }
+    if (num_iters >= 2) {
+        iter(temp, first_row, num_rows, col);
+        col += col_stride;
+        iter(temp, first_row, num_rows, col);
+        col += col_stride;
+        num_iters -= 2;
+    }
+    if (num_iters > 0) {
+        iter(temp, first_row, num_rows, col);
+    }
+
+    reduce_result(temp, d_offset, first_row, num_rows, tid);
+}
+
+void main() {
+    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+    if (first_row + NUM_ROWS <= p.stride_d) {
+        compute_outputs(first_row, NUM_ROWS);
+    } else {
+        if (first_row >= p.stride_d) {
+            return;
+        }
+        compute_outputs(first_row, p.stride_d - first_row);
+    }
+}

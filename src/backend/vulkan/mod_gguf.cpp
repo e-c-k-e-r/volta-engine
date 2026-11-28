@@ -8,6 +8,7 @@
 #include "mod_common.h"
 #include "engine/backend/runtime.h"
 #include "engine/core/batch.h"
+#include "engine/runtime/options.h"
 #include "engine/modules/gguf.h"
 #include "engine/modules/moe.h"
 #include "engine/modules/swiglu.h"
@@ -15,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <tuple>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -129,6 +131,44 @@ backend::vk::Pipeline* mmv_pipeline( GgmlType type, int m ) {
 	c[key] = p;
 	return p;
 }
+// The block mat-vec (src/kernels/vulkan/gguf_mmv_block.comp) for Q4_0 and Q8_0 weights on devices with packed int8 dot products: up to 8 rows
+// quantized to q8_1 x4 blocks (gguf_quantize_q8_1x4, k a multiple of 128). Its sums are the same at any row count, so like the mat-vec below a
+// speculative verify accepts exactly what plain decoding emits. The rows of one quantization (up to 8 of kDotMaxK values), sized at prepare so a
+// captured decode graph never sees the buffer move
+constexpr size_t kBlockQ81Bytes = static_cast<size_t>( kMmvMaxRows ) * ( kDotMaxK / 128 ) * 144;
+void* block_q81_scratch( backend::stream_t stream ) { return vki::scratch( 44, kBlockQ81Bytes, stream ); }
+bool block_type( GgmlType t ) { return t == GgmlType::Q4_0 || t == GgmlType::Q8_0; }
+// Weight rows per 32-thread workgroup, as measured on the V100 inside E4B's forwards: two, and four for a very wide weight (the head) under three
+// or more activation rows
+int block_rows( int m, int n ) {
+	static const int forced = engine::runtime::options != nullptr ? engine::runtime::options().gguf_block_rows : 0;
+	if ( forced > 0 ) return forced;
+	return n >= 65536 && m >= 3 ? 4 : 2;
+}
+backend::vk::Pipeline* block_pipeline( GgmlType type, int m, int rows ) {
+	static std::mutex mu;
+	static std::map<std::tuple<int, int, int>, backend::vk::Pipeline*> cache[64];
+	std::lock_guard<std::mutex> lk( mu );
+	auto& c = cache[backend::get_device()];
+	const auto key = std::make_tuple( static_cast<int>( type ), m, rows );
+	auto it = c.find( key );
+	if ( it != c.end() ) return it->second;
+	backend::vk::Pipeline* p = nullptr;
+	if ( backend::vk::bound_pipelines() && backend::vk::int_dot() && block_type( type ) ) {
+		const char* dir = std::getenv( "ENGINE_SPV_DIR" );
+		const std::string path = std::string( dir ? dir : SLANG_SPV_DIR ) + "/gguf_mmv_block_" + std::to_string( static_cast<int>( type ) ) + ".spv";
+		const uint32_t spec[3] = { 32u, static_cast<uint32_t>( rows ), static_cast<uint32_t>( m ) };
+		p = backend::vk::pipeline_create_bound( path.c_str(), sizeof( MmvParams ), 5, spec, 3 );   // A, B (q8_1 x4), D and the two (unused) fusion inputs
+	}
+	c[key] = p;
+	return p;
+}
+// The input quantized last within a run of independent ops (backend::vk::concurrent_run): the run's later projections of the same rows (q / k / v,
+// gate / up) read its q8_1 blocks instead of quantizing them again. They are recorded after the quantization's barrier, and no op of a run
+// writes another's input
+struct BlockInput { uint64_t run = 0; const void* x = nullptr; int m = 0, k = 0, heads = 0, dim = 0; void* xq = nullptr; };
+BlockInput block_input[64];
+
 // llama.cpp's int8 matmul (mul_mmq.comp, one SPIR-V per type) and its tiles on a device without matrix cores, as llama.cpp sets them for a
 // 32-wide subgroup: {BLOCK_SIZE, BM, BN, BK, WM, WN, WMITER, TM, TN, TK, WARP}, the K-quants with WMITER 1 (their register use)
 bool mmq_type( GgmlType t ) {
@@ -285,6 +325,7 @@ bool gguf_linear_supported( GgmlType type ) {
 void LinearGguf::prepare() {
 	(void) tables();
 	if ( backend::vk::int_dot() ) (void) dot_scratch( nullptr );
+	if ( backend::vk::int_dot() && backend::vk::bound_pipelines() ) (void) block_q81_scratch( nullptr );
 	if ( backend::vk::bound_pipelines() ) (void) perm_scratch( nullptr );
 }
 
@@ -304,6 +345,31 @@ void LinearGguf::forward( const pod::TensorView& x, const void* w, GgmlType type
 		tiling.heads, tiling.dim };
 	ENGINE_ASSERT( k % 8 == 0 && ( tiling.heads == 0 || tiling.dim % 8 == 0 ) && reinterpret_cast<uintptr_t>( x.data ) % 16 == 0,
 		"LinearGguf::forward (Vulkan): the activations are read in runs of 8 halves" );
+	// Up to 8 rows of a Q4_0 or Q8_0 weight the block mat-vec (int8 dot products)
+	static const bool block_on = engine::runtime::options == nullptr || engine::runtime::options().gguf_block_mmv;
+	backend::vk::Pipeline* block = block_on && m <= kMmvMaxRows && k % 128 == 0 && k <= kDotMaxK && block_type( type ) ? block_pipeline( type, m, block_rows( m, n ) ) : nullptr;
+	if ( block != nullptr ) {
+		BlockInput& last = block_input[backend::get_device()];
+		const uint64_t run = backend::vk::concurrent_run( stream );
+		void* xq = nullptr;
+		if ( run != 0 && last.run == run && last.x == x.data && last.m == m && last.k == k && last.heads == tiling.heads && last.dim == tiling.dim ) {
+			xq = last.xq;   // (not another user of the scratch in the run: the earlier quantization's own)
+		}
+		else {
+			xq = block_q81_scratch( stream );
+			GgufQ81Params q{ vki::dp( x.data ), vki::dp( xq ), m, k, tiling.heads, tiling.dim };
+			vki::launch( "gguf_quantize_q8_1x4", q, stream, static_cast<uint32_t>( ( k / 32 + 3 ) / 4 ), static_cast<uint32_t>( m ) );
+			last = BlockInput{ run, x.data, m, k, tiling.heads, tiling.dim, xq };
+		}
+		const uint32_t uk = static_cast<uint32_t>( k ), un = static_cast<uint32_t>( n );
+		MmvParams mp{ uk, uk, uk, un, uk * un, uk, un, 0u, 0u, 1u, 1u, 1u, 1u };
+		const void* bufs[5] = { w, xq, out.data, out.data, out.data };
+		const uint32_t rows = static_cast<uint32_t>( block_rows( m, n ) );
+		const uint32_t groups = ( un + rows - 1 ) / rows;
+		const uint32_t gx = std::min<uint32_t>( groups, 65535u ), gz = ( groups + gx - 1 ) / gx;
+		backend::vk::dispatch_bound( stream, block, &mp, bufs, gx, 1, gz );
+		return;
+	}
 	// Up to 8 rows llama.cpp's mat-vec; 9 to 16 on a device with int8 dot products the q8 rows against the integer weights (gguf.slang, a
 	// subgroup per column); more llama.cpp's int8 matmul (the types that have one) or its dequantizing matmul (the lookup-table types);
 	// otherwise the Slang kernels: up to 8 rows a subgroup per column with FP16 activations, more a workgroup per 64 x 64 tile
@@ -350,7 +416,7 @@ void LinearGguf::forward( const pod::TensorView& x, const void* w, GgmlType type
 		// the rows as q8_1 x4 blocks (36 words per 128 values), then the matmul in BM x BN tiles of output rows x activation rows
 		void* xq = vki::scratch( 18, static_cast<size_t>( m ) * ( k / 128 ) * 144, stream );
 		GgufQ81Params q{ vki::dp( x.data ), vki::dp( xq ), m, k, tiling.heads, tiling.dim };
-		vki::launch( "gguf_quantize_q8_1x4", q, stream, static_cast<uint32_t>( ( k / 32 + 127 ) / 128 ), static_cast<uint32_t>( m ) );
+		vki::launch( "gguf_quantize_q8_1x4", q, stream, static_cast<uint32_t>( ( k / 32 + 3 ) / 4 ), static_cast<uint32_t>( m ) );
 		const uint32_t uk = static_cast<uint32_t>( k ), un = static_cast<uint32_t>( n ), um = static_cast<uint32_t>( m );
 		MmqParams mp{ un, um, uk, uk, uk, un, un * uk, um * uk, um * un, 0u, 1u, uk, 1u, 1u, 1u, 1u };
 		const void* bufs[3] = { w, xq, out.data };
@@ -440,7 +506,7 @@ bool moe_gguf_rows( const pod::TensorView& x, const pod::MoELayerWeights& w, con
 	auto q81 = [&]( const void* src, int rows, int k, int slot ) {
 		void* q = vki::scratch( slot, static_cast<size_t>( rows ) * ( k / 128 ) * 144, stream );
 		GgufQ81Params qp{ vki::dp( src ), vki::dp( q ), rows, k, 0, 0 };
-		vki::launch( "gguf_quantize_q8_1x4", qp, stream, static_cast<uint32_t>( ( k / 32 + 127 ) / 128 ), static_cast<uint32_t>( rows ) );
+		vki::launch( "gguf_quantize_q8_1x4", qp, stream, static_cast<uint32_t>( ( k / 32 + 3 ) / 4 ), static_cast<uint32_t>( rows ) );
 		return q;
 	};
 	const void* xq = ( q8[0] || q8[1] ) ? q81( x.data, m, H, 31 ) : nullptr;
