@@ -181,6 +181,20 @@ void Generator::admit_pending() {
 	}
 }
 
+int Generator::next_prefill_slot() const {
+	int best = -1;
+	for ( int s = 0; s < num_slots_; ++s ) {
+		const Slot& sl = slots_[s];
+		if ( !sl.active || sl.prefill_done ) continue;
+		if ( best >= 0 ) {
+			const GenerationRequest &a = sl.req, &b = slots_[best].req;
+			if ( a.priority != b.priority ? a.priority > b.priority : a.submit_time != b.submit_time ? a.submit_time > b.submit_time : a.req_id > b.req_id ) continue;
+		}
+		best = s;
+	}
+	return best;
+}
+
 void Generator::run_tasks() {
 	std::deque<std::function<void()>> run;
 	{
@@ -1012,8 +1026,9 @@ void Generator::step_batch() {
 		if ( ad_ms > 50.0 ) LOG_DEBUG( "[gen] expert rebalance took %.0f ms%s\n", ad_ms, moved ? "" : " (nothing moved)" );
 	}
 
-	// New prompts: while other requests are decoding (and the speculator has no single shared context that a decode step could disturb),
-	// one prompt is fed a piece per step and the decode steps run in between; otherwise every pending prompt is fed in full
+	// New prompts, in queue order (next_prefill_slot): while other requests are decoding (and the speculator has no single shared context
+	// that a decode step could disturb), the first prompt in line is fed a piece per step and the decode steps run in between; otherwise
+	// the pending prompts are fed in full, one after the other
 	bool decoding = false;
 	for ( int s = 0; s < num_slots_; ++s ) decoding = decoding || ( slots_[s].active && slots_[s].prefill_done );
 	const int chunk_max = runtime::options().prefill_chunk;
@@ -1022,29 +1037,26 @@ void Generator::step_batch() {
 	const int chunk = ( decoding && ( !cluster_.has_speculator() || cluster_.speculator().per_slot() ) ) ? ( budget_ms > 0.0 ? static_cast<int>( pf_rows_ ) : chunk_max ) : 0;
 	if ( chunk > 0 && pf_cooldown_left_ > 0 ) --pf_cooldown_left_;   // the decoding requests take this step on their own
 	else if ( chunk > 0 ) {
-		for ( int i = 1; i <= num_slots_; ++i ) {
-			const int s = ( pf_rr_ + i ) % num_slots_;
-			if ( slots_[s].active && !slots_[s].prefill_done ) {
-				pf_rr_ = s;
-				const auto t0 = std::chrono::steady_clock::now();
-				const int pos0 = slots_[s].pf_pos;
-				prefill_slot( s, chunk );
-				const double ms = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - t0 ).count();
-				// A full piece tells how long this many rows take: steer the next one toward the budget (a short piece, cut at a checkpoint or the end
-				// of a prompt, says nothing)
-				if ( budget_ms > 0.0 && slots_[s].pf_pos - pos0 >= chunk && ms > 1.0 ) {
-					const double step = std::min( 1.3, std::max( 0.7, budget_ms / ms ) );
-					pf_rows_ = std::min( static_cast<double>( chunk_max ), std::max( 64.0, pf_rows_ * step ) );
-				}
-				if ( ms > 300.0 ) LOG_DEBUG( "[gen] slot %d prefill piece at %d (%d rows) took %.0f ms\n", s, pos0, slots_[s].pf_pos - pos0, ms );
-				pf_cooldown_left_ = runtime::options().prefill_cooldown;
-				break;
+		// The first prompt in line takes every piece until it is done: the next ones wait no longer than with pieces taken in turn (the last prompt
+		// is done at the same time either way), and every earlier one gets its first token sooner
+		if ( const int s = next_prefill_slot(); s >= 0 ) {
+			const auto t0 = std::chrono::steady_clock::now();
+			const int pos0 = slots_[s].pf_pos;
+			prefill_slot( s, chunk );
+			const double ms = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - t0 ).count();
+			// A full piece tells how long this many rows take: steer the next one toward the budget (a short piece, cut at a checkpoint or the end
+			// of a prompt, says nothing)
+			if ( budget_ms > 0.0 && slots_[s].pf_pos - pos0 >= chunk && ms > 1.0 ) {
+				const double step = std::min( 1.3, std::max( 0.7, budget_ms / ms ) );
+				pf_rows_ = std::min( static_cast<double>( chunk_max ), std::max( 64.0, pf_rows_ * step ) );
 			}
+			if ( ms > 300.0 ) LOG_DEBUG( "[gen] slot %d prefill piece at %d (%d rows) took %.0f ms\n", s, pos0, slots_[s].pf_pos - pos0, ms );
+			pf_cooldown_left_ = runtime::options().prefill_cooldown;
 		}
 	}
 	else {
 		pf_cooldown_left_ = 0;
-		for ( int s = 0; s < num_slots_; ++s ) {
+		for ( int s = next_prefill_slot(); s >= 0; s = next_prefill_slot() ) {
 			// bounded pieces (a multiple of the 512-row chunk, so the chunking and any prefill window are unchanged), so a client that goes away
 			// cancels a long prompt between them and a streaming client gets its keepalives
 			constexpr int kPiece = 8192;

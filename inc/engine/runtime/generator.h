@@ -322,7 +322,8 @@ private:
 	bool prefill_slot( int s, int budget );
 	double pf_rows_ = 0.0;   // prefill_budget_ms: the piece size (rows) the next piece starts with
 	int pf_cooldown_left_ = 0;   // prefill_cooldown: the steps still to run without a prompt piece
-	int pf_rr_ = 0;   // the slot after which the next prefilling slot is looked for
+	// The prompt to feed next: lowest priority value, then earliest arrival; -1 when no admitted prompt is left to prefill
+	int next_prefill_slot() const;
 	PrefixCache::Entry* store_prefix( int s, int tokens, bool pinned, bool with_taps );
 	// Commits `tok` to slot s's output; returns true when the request finished.
 	static int loop_detect_mode();
