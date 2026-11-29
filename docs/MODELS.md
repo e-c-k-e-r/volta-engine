@@ -163,7 +163,8 @@ The final mixer is the same without `post` and gives the head's input.
   * calibrated NVFP4 dense tensors come from `volta_nvfp4 --model flash|glm` over the Hessians that
     `ENGINE_HESSIAN_DIR=<dir> test_ppl --model qwen4_exp|glm5_next --calibrate --file <text>` writes (GLM: `ENGINE_HESSIAN_LAYERS=lo-hi`, a third of the layers per pass).
 * Speculation: `--speculative --set speculator=mtp` drafts with the checkpoint's head (state per slot; `mtp_depth`, default 7, is the most draft
-  tokens per round). The DFlash2 drafter (`draft_model_dir` = `Qwen3.8-Flash-Next-DFlash2`, `configs/flash_next_dflash2.json`) drafts a block per round
+  tokens per round). Concurrent requests speculate together: a round runs one draft chain for every speculating slot and verifies their blocks
+  in one forward of up to 16 rows (`spec_joint`; with 4 slots the blocks are 4 rows). The DFlash2 drafter (`draft_model_dir` = `Qwen3.8-Flash-Next-DFlash2`, `configs/flash_next_dflash2.json`) drafts a block per round
   from the outputs of layers 5, 15, 25, 35 and 45 (each the mean of the four streams), kept in a per-slot ring of the last 2048 positions that
   prefix-cache snapshots carry; it is tensor-parallel like the target. Greedy output equals plain decoding with either.
 * Context: decode attends the QSA selection through a sparse kernel, so it stays nearly flat in context; the 256K window with 2 slots fits.

@@ -86,7 +86,7 @@ The model type is read from the checkpoint, never configured. Anything else is a
 | DeepSeek-V4.1 DSpark block drafter (an EXL3 conversion of the checkpoint's `mtp.*` blocks in `draft_model_dir`): 5-token drafts from the trunk's stream means, confidence-cut, one verify forward | opt-in | `speculator=dspark`, `dspark_conf` | |
 | Suffix speculation: the block is the continuation of the last earlier occurrence of the current suffix of the request's own text (copied code, tool arguments), no draft pass; inside DFlash2 rounds, or as the only source (`speculator=suffix`, DeepSeek) | opt-in | `spec_suffix`, `spec_suffix_min`, `speculator=suffix` | |
 | Adaptive controller that falls back to plain decode when speculation loses | default | `spec_ctrl` | `bench_accept`, `bench_spec` |
-| One verify forward for the blocks of all speculating slots (DFlash2: drafted in turn; MTP: off by default, one draft chain too) | default (DFlash2) | `spec_joint` (debug) | `test_api.sh` |
+| One verify forward for the blocks of all speculating slots (DFlash2: drafted in turn; MTP on Flash-Next: one draft chain too) | default | `spec_joint` (debug) | `test_api.sh`, `test_mtp --model qwen4_exp --joint` |
 
 After a prefix restore the MTP head does one plain step first, because it does not hold the hidden state of the last restored position.
 
