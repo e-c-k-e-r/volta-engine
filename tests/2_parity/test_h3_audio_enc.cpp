@@ -33,6 +33,14 @@ int main( int argc, char** argv ) {
 	}
 	const double cos = dot / std::sqrt( na * nb + 1e-30 );
 	std::printf( "audio encode %d samples -> %d frames in %.2f s: cosine %.6f rel %.4g max abs %.4g\n", samples, frames, secs, cos, std::sqrt( nd / ( nb + 1e-30 ) ), mx );
-	std::printf( cos > 0.999 ? "ok\n" : "FAIL\n" );
-	return cos > 0.999 ? 0 : 1;
+	// a resident decoder frees the encoder after the reference stage: the next encode loads it again and must give the same rows
+	vae.release_encoder();
+	std::vector<float> again;
+	int frames2 = 0;
+	ENGINE_ASSERT( vae.encode( std::vector<float>( w, w + static_cast<size_t>( 2 ) * samples ), samples, &again, &frames2 ), "encode after release" );
+	const bool same = frames2 == frames && again == got;
+	std::printf( "encode after release_encoder: %s\n", same ? "identical" : "DIFFERENT" );
+	const bool ok = cos > 0.999 && same;
+	std::printf( ok ? "ok\n" : "FAIL\n" );
+	return ok ? 0 : 1;
 }

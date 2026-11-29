@@ -105,6 +105,25 @@ Optional `video_shift` / `audio_shift` (0 or absent = the defaults: video 6 with
 
 Settings live in the launch config's `video` object, documented in [CONFIG.md](CONFIG.md): `dit`, `dit_ref2va`, `lora_dirs`, `out_dir`, `devices`, `max_rows`, `resident`, `resident_idle_s`, `tensor_parallel`, `text_encoder`, and `resident_decoders`, `captioner`.
 
+A launch file for four GPUs with everything resident (`volta_server --config h3.json`):
+
+```json
+{
+    "model_dir": "/path/to/MiniMax-H3/FL2VA",
+    "tp_size": 4,
+    "video": {
+        "dit": "/path/to/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "dit_ref2va": "/path/to/minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+        "lora_dirs": [ "/path/to/h3-turbo" ],
+        "text_encoder": "/path/to/Qwen3-VL-32B-Instruct-exl3-6bpw",
+        "tensor_parallel": true,
+        "captioner": true
+    }
+}
+```
+
+Text and keyframe jobs use the FL2VA transformer and reference jobs the Ref2VA one: only one fits, so a job of the other kind loads its transformer in place of the resident one.
+
 There is no authentication, and the default `host` is `0.0.0.0`: pass `--host 127.0.0.1` unless the server should be reachable from the network. The page has had very little browser testing.
 
 ## `h3_pipeline.cu`, `h3_engine.cpp`, `h3_stage_*`, `h3_check.cpp`
@@ -117,6 +136,7 @@ The orchestration.
   * with `resident` + `tensor_parallel`, the resident text tower (if `text_encoder` is set) and the video decoders + audio VAE (`resident_decoders`) stay loaded too
   * the transformer's activation scratch is released while the text and decode stages run (`trim`), and taken back for the next job
 * the reference encoders load for the stage that needs them
+  * the audio VAE's encoder too: a resident audio VAE (`resident_decoders`) frees its encoder weights when the reference stage ends
 
 `h3_check_paths` is run by the server at startup and by `h3_generate` before it loads anything. It refuses configurations that cannot work, and says why:
 * a device that does not exist or is listed twice, or a first device that is not the primary one

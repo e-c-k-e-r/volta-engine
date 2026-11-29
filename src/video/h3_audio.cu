@@ -481,12 +481,37 @@ bool H3AudioVAE::decode( const float* d_rows, int T, std::vector<float>& pcm ) {
 	return true;
 }
 
+void H3AudioVAE::release_encoder() {
+	Impl& s = *p_;
+	if ( !s.enc_ready && !s.earena.base_ptr ) { return; }
+	CUDA_CHECK( cudaSetDevice( s.device ) );
+	CUDA_CHECK( cudaStreamSynchronize( s.stream ) );
+	if ( s.earena.base_ptr ) { engine::core::arena_destroy( s.earena ); }
+	if ( s.blas ) {
+		cublasDestroy( s.blas );
+		s.blas = nullptr;
+	}
+	s.enc_ready = false;
+}
+
 bool H3AudioVAE::encode( const std::vector<float>& wave, int samples, std::vector<float>* rows, int* frames ) {
 	Impl& s = *p_;
 	if ( samples <= 0 || wave.size() < static_cast<size_t>( 2 ) * samples ) { return false; }
 	CUDA_CHECK( cudaSetDevice( s.device ) );
 	if ( !s.enc_ready ) {
-		if ( !engine::core::arena_create( s.earena, s.device, 3ULL << 30 ) ) { return false; }
+		// the encoder's tensors, a folded copy of each weight-normalized conv (the size of its weight_v), the qkv bias and the per-allocation alignment
+		size_t need = 3 * 2048 * sizeof( float ) + ( 4ULL << 20 );
+		for ( int i = 0; i < s.st.tensor_count; ++i ) {
+			const pod::SafeTensorMeta& m = s.st.tensors[i];
+			const std::string n = m.name;
+			if ( n.rfind( "encoder.", 0 ) && n.rfind( "pre_block.", 0 ) && n.rfind( "mean_proj.", 0 ) ) { continue; }
+			need += m.size_bytes + 256;
+			if ( n.size() > 9 && !n.compare( n.size() - 9, 9, ".weight_v" ) ) { need += m.size_bytes + 256; }
+		}
+		if ( !engine::core::arena_create( s.earena, s.device, need ) ) {
+			LOG_ERROR( "H3 audio: no room for the reference-audio encoder (%.0f MiB) on GPU %d", need / 1048576.0, s.device );
+			return false;
+		}
 		pod::MemoryArena saved = s.warena;
 		s.warena = s.earena; // raw() / wn() allocate from warena: point it at the encoder arena for the duration
 		auto ld = [&]( const char* n ) { return s.raw( n ); };

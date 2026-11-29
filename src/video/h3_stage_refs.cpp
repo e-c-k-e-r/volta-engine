@@ -31,6 +31,13 @@ bool H3Run::encode_references() {
 		canvas.push_back( std::move( ci ) );
 	}
 	H3Lease<H3AudioVAE> avae;
+	// a resident audio VAE (resident_decoders) keeps its decoder between jobs but gives the encoder's room back when the stage ends, on every path
+	struct EncoderRelease {
+		H3Lease<H3AudioVAE>& lease;
+		~EncoderRelease() {
+			if ( lease && !lease.owned() ) { lease->release_encoder(); }
+		}
+	} encoder_release{ avae };
 	double audio_budget = 15.0; // seconds of reference audio left
 	// audio: encodes `path`'s sound (cut to `max_seconds`, 0 = whole) and appends its latent rows; returns the latent frame count or 0
 	auto encode_audio = [&]( const std::string& path, double max_seconds, bool standalone ) -> int {
@@ -112,7 +119,6 @@ bool H3Run::encode_references() {
 		blocks.push_back( { H3RefBlock::Audio, fr, 1, 0, 0 } );
 	}
 	if ( !req.ref_audios.empty() ) { LOG_INFO( "H3: %zu reference audio clip(s) encoded in %.1f s", req.ref_audios.size(), seconds_since( t0 ) ); }
-	avae = {};
 	return true;
 }
 

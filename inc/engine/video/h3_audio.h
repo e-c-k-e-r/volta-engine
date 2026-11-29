@@ -24,6 +24,8 @@ public:
 	// Reference-audio encoder: wave = stereo samples [2][samples] at 32 kHz (host). rows: normalized latent rows [2 * frames, 32] in the DiT's packed order
 	// (channel-major); frames = ceil(samples / 800). Loads the encoder weights on first use.
 	bool encode( const std::vector<float>& wave, int samples, std::vector<float>* rows, int* frames );
+	// Frees the encoder weights (a resident decoder gives their room back after the reference stage); the next encode loads them again.
+	void release_encoder();
 
 private:
 	struct Impl;

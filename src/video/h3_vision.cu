@@ -41,7 +41,13 @@ bool H3VisionTower::load( const char* dir, int device, int max_patches ) {
 		weight_bytes = repo.bytes_with_prefix( "model.visual." );
 	}
 	// weights as FP16 plus the scratch of max_patches rows (about 40 KB per patch)
-	if ( !engine::core::arena_create( s.arena, device, weight_bytes + static_cast<size_t>( max_patches ) * 48 * 1024 + ( 64ULL << 20 ) ) ) { return false; }
+	const size_t need = weight_bytes + static_cast<size_t>( max_patches ) * 48 * 1024 + ( 64ULL << 20 );
+	if ( !engine::core::arena_create( s.arena, device, need ) ) {
+		size_t free_b = 0, total_b = 0;
+		(void) cudaMemGetInfo( &free_b, &total_b );
+		LOG_ERROR( "H3: no room for the vision tower on GPU %d: %d patches need %.0f MiB, %.0f MiB free", device, max_patches, need / 1048576.0, free_b / 1048576.0 );
+		return false;
+	}
 	if ( !s.tower.load( dir, s.arena, max_patches, s.stream, true ) ) { return false; }
 	CUDA_CHECK( cudaStreamSynchronize( s.stream ) );
 	return true;
