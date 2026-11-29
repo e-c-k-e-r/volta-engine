@@ -1,10 +1,11 @@
 #version 450
 
-// The block mat-vec: up to 8 activation rows (NUM_COLS) times NUM_ROWS rows of a Q4_0 or Q8_0 weight per 32-thread workgroup, the activations as
+// The block mat-vec: up to 8 activation rows (NUM_COLS) times NUM_ROWS rows of a Q4_0, Q8_0 or Q8_0R weight per 32-thread workgroup, the activations as
 // llama.cpp's q8_1 x4 blocks (gguf_quantize_q8_1x4). A thread takes one whole 32-value weight block per step: the integer sum of its products
 // with each activation row's q8_1 block (eight packed dot products), then one conversion and one scaling per block. Each activation block is
 // read once for all the workgroup's weight rows, each weight block unpacked once for all activation rows. A row's sum does not depend on how
-// many activation rows or weight rows a dispatch takes, so one row and a verify block of eight round alike.
+// many activation rows or weight rows a dispatch takes, so one row and a verify block of eight round alike. Q8_0R (Q8_0R=1 with DATA_A_Q8_0, the
+// engine's repacked Q8_0: each row its k int8 values, then its k / 32 FP16 scales) reads a block's values in two 16-byte loads.
 // Built on llama.cpp's mat-vec interface (src/kernels/vulkan/ggml: mul_mat_vec_base.glsl, types.glsl; the loop of its mul_mat_vecq.comp).
 
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
@@ -16,6 +17,11 @@
 
 #include "mul_mat_vec_base.glsl"
 #include "types.glsl"
+
+#if Q8_0R
+layout (binding = 0) readonly buffer A_U4 { uvec4 data_a_u4[]; };
+layout (binding = 0) readonly buffer A_H { float16_t data_a_h[]; };
+#endif
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
@@ -35,6 +41,23 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
             bq[j][q] = data_b[outer].qs[inner * 8 + q];
         }
     }
+#if Q8_0R
+    const uint row_bytes = p.ncols / 32 * 34;
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        const uint rb = (first_row + n) * row_bytes;
+        const float da = float(data_a_h[(rb + p.ncols) / 2 + col / 32]);
+        const uvec4 v0 = data_a_u4[(rb + col) / 16];
+        const uvec4 v1 = data_a_u4[(rb + col) / 16 + 1];
+        const int32_t a[8] = int32_t[8](int32_t(v0.x), int32_t(v0.y), int32_t(v0.z), int32_t(v0.w), int32_t(v1.x), int32_t(v1.y), int32_t(v1.z), int32_t(v1.w));
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            int32_t s = 0;
+            [[unroll]] for (uint q = 0; q < 8; ++q) {
+                s += dotPacked4x8EXT(a[q], bq[j][q]);
+            }
+            temp[j][n] += float(s) * da * bds[j].x;
+        }
+    }
+#else
     uint ibi = first_row*p.ncols;
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
         const uint ib = (ibi + col)/QUANT_K_Q8_1 + a_offset;
@@ -73,6 +96,7 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
 #error "gguf_mmv_block: Q4_0 or Q8_0"
 #endif
     }
+#endif
 }
 
 void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {

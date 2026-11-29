@@ -886,6 +886,54 @@ void gguf_quantize_q8_1x4(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, 
 	if (lane == 0) p.xq[o + inner] = f32tof16(d) | (f32tof16(float(sum) * d) << 16);
 }
 
+// Q8_0R (LinearGguf::repack): the rows of a dense Q8_0 weight rearranged, each its k int8 values then its k / 32 FP16 scales (the same bytes; for k
+// a multiple of 256 the values start 16-byte aligned). The repack copies src's rows (the file layout) into dst's, a thread per 32-bit word
+struct GgufQ8rParams { uint* src; uint* dst; int rows; int k; };
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void gguf_q8r_repack(uint3 gid : SV_DispatchThreadID, uniform GgufQ8rParams p) {
+	let row_bytes = int64_t(p.k / 32) * 34;
+	let words = row_bytes / 4;
+	let w = int64_t(gid.x) + int64_t(gid.y) * 65535 * 256;
+	if (w >= int64_t(p.rows) * words) return;
+	let row = w / words;
+	let off = int(w % words) * 4;
+	let base = row * row_bytes;
+	uint v;
+	if (off < p.k) v = rd32(p.src, base + (off / 32) * 34 + 2 + off % 32);   // four values of a block (blocks of 32: never across two)
+	else {
+		let s = (off - p.k) / 2;   // two scales
+		v = rd16(p.src, base + int64_t(s) * 34) | (rd16(p.src, base + int64_t(s + 1) * 34) << 16u);
+	}
+	p.dst[base / 4 + int64_t(off / 4)] = v;
+}
+
+// Q8_0R rows to FP16, 8 values a thread (the GEMM path of more than 16 activation rows)
+struct GgufQ8rDequantParams { uint* w; half* out_; int rows; int k; };
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void gguf_q8r_dequant(uint3 gid : SV_DispatchThreadID, uniform GgufQ8rDequantParams p) {
+	let c = int64_t(gid.x) + int64_t(gid.y) * 65535 * 256;
+	let per_row = p.k / 8;
+	if (c >= int64_t(p.rows) * per_row) return;
+	let row = c / per_row;
+	let i = int(c % per_row) * 8;
+	let base = row * (int64_t(p.k / 32) * 34);
+	let d = rdh(p.w, base + p.k + (i / 32) * 2);
+	let lo = p.w[(base + i) / 4];
+	let hi = p.w[(base + i) / 4 + 1];
+	half v[8];
+	[ForceUnroll]
+	for (int j = 0; j < 4; ++j) {
+		v[j] = half(d * float(s8((lo >> (8u * uint(j))) & 255u)));
+		v[j + 4] = half(d * float(s8((hi >> (8u * uint(j))) & 255u)));
+	}
+	storeAligned<16>((uint4*)(p.out_ + row * p.k + i), uint4(bit_cast<uint>(half2(v[0], v[1])), bit_cast<uint>(half2(v[2], v[3])), bit_cast<uint>(half2(v[4], v[5])),
+		bit_cast<uint>(half2(v[6], v[7]))));
+}
+
 // The routes' expert ids as this rank's local experts (id - start), -1 for an expert outside [start, end) (the expert-indexed shaders write
 // zeros for it)
 struct MoeLocalIdsParams { int* ids; int* out_; int n; int start; int end; };

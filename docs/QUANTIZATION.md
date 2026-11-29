@@ -51,7 +51,7 @@ per-head matrices stored transposed, a patch embedding stored as a conv kernel, 
 |---|---|---|
 | CUDA | Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_0, Q2_K to Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS | llama.cpp's vendored `vec_dot` on q8_1 activations up to 8 rows, a tile decoded into shared memory and multiplied on the tensor cores for 9 to 16 rows, dequantize + the FP16 GEMM above; dense Q8_0 weights repacked at load into Q8_0R for a dp4a GEMV (`gguf_q8r`) |
 | CPU | the same | llama.cpp's CPU dot products (the activations quantized to q8_0, q8_1 or q8_K by type), ik_llama.cpp's iqk GEMM for several rows |
-| Vulkan | the same but Q2_0 | Slang decoders, GEMV and tiled GEMM against FP16 activations (no activation quantization), llama.cpp's mat-vec and matmul shaders, and a block mat-vec for Q4_0 and Q8_0 at up to 8 rows (q8_1 activations, packed int8 dot products) |
+| Vulkan | the same but Q2_0 | Slang decoders, GEMV and tiled GEMM against FP16 activations (no activation quantization), llama.cpp's mat-vec and matmul shaders, and a block mat-vec for Q4_0 and Q8_0 at up to 8 rows (q8_1 activations, packed int8 dot products; dense Q8_0 repacked to aligned rows at load) |
 
 * Norms, embeddings and other small tensors (F32, F16, BF16) are dequantized once at load. Routed experts (Flash-Next, GLM, DeepSeek) keep their blocks: route by
   route in decode and verify blocks, prefill chunks of more than 64 rows on tensor-core tiles that decode each expert's weights once per pass, and on CUDA they take

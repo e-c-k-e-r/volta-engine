@@ -20,7 +20,7 @@ enum class GgmlType : uint32_t {
 	Q2_K = 10, Q3_K = 11, Q4_K = 12, Q5_K = 13, Q6_K = 14, Q8_K = 15,
 	IQ2_XXS = 16, IQ2_XS = 17, IQ3_XXS = 18, IQ1_S = 19, IQ4_NL = 20, IQ3_S = 21, IQ2_S = 22, IQ4_XS = 23,
 	I8 = 24, I16 = 25, I32 = 26, I64 = 27, F64 = 28, IQ1_M = 29, BF16 = 30, MXFP4 = 39, NVFP4 = 40, Q2_0 = 42,
-	// Not a file type: Q8_0 repacked on the CUDA backend (LinearGguf::repack), each row its k int8 values then its k / 32 FP16 scales (the bytes of
+	// Not a file type: Q8_0 repacked on the CUDA and Vulkan backends (LinearGguf::repack), each row its k int8 values then its k / 32 FP16 scales (the bytes of
 	// the row's Q8_0 blocks, 16-byte aligned for k a multiple of 256)
 	Q8_0R = 1008,
 };
