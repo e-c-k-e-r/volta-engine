@@ -13,7 +13,7 @@
 		"kv_shard": true,
 		"kv_format": "nvfp4",
 		"expert_cache": "auto",
-		"prefill_window": 1,
+		"prefill_window": 2,
 		"prefix_cache_gib": 64,
 		"max_image_tokens": 0,
 		"vision_cpu": 576,
