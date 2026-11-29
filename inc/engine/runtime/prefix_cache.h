@@ -64,6 +64,8 @@ public:
 	// Deepest entry with a state whose tokens are a proper prefix of prompt (a resume point); nullptr if none. Counts a lookup, marks
 	// the chain used.
 	Entry* find( const std::vector<int>& prompt );
+	// The tokens find() would resume from in host memory (the disk tier not consulted), without counting a lookup or marking anything used
+	size_t cached_prefix( const std::vector<int>& prompt ) const;
 	// Deepest entry, stripped or not, whose tokens are a proper prefix of tokens: the parent a new node of that prefix chains to
 	Entry* deepest( const std::vector<int>& tokens );
 	Entry* exact( const std::vector<int>& tokens );

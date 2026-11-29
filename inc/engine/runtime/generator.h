@@ -281,6 +281,7 @@ private:
 		bool pf_started = false;
 		int pf_pos = 0;                  // next prompt position to prefill
 		int pf_resumed = 0;              // prompt tokens restored from the prefix cache
+		int pf_hint = 0;                 // before the prompt starts: the tokens the prefix cache holds of it (the prompt order's estimate)
 		std::vector<GenerationRequest::Checkpoint> pf_cps;
 		size_t pf_cp_next = 0;
 		int pf_last_cp = -1;
@@ -322,7 +323,9 @@ private:
 	bool prefill_slot( int s, int budget );
 	double pf_rows_ = 0.0;   // prefill_budget_ms: the piece size (rows) the next piece starts with
 	int pf_cooldown_left_ = 0;   // prefill_cooldown: the steps still to run without a prompt piece
-	// The prompt to feed next: lowest priority value, then earliest arrival; -1 when no admitted prompt is left to prefill
+	std::chrono::steady_clock::time_point pf_decode_until_{};   // prefill_decode_share: the decoding requests step alone until then
+	// The prompt to feed next: lowest priority value, then the fewest tokens left less the waiting credit (prefill_aging), then earliest
+	// arrival; -1 when no admitted prompt is left to prefill
 	int next_prefill_slot() const;
 	PrefixCache::Entry* store_prefix( int s, int tokens, bool pinned, bool with_taps );
 	// Commits `tok` to slot s's output; returns true when the request finished.

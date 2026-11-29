@@ -335,6 +335,16 @@ PrefixCache::Entry* PrefixCache::find( const std::vector<int>& prompt ) {
 	return best;
 }
 
+size_t PrefixCache::cached_prefix( const std::vector<int>& prompt ) const {
+	size_t best = 0;
+	for ( const auto& e : entries_ ) {
+		const size_t n = e->tokens.size();
+		if ( e->snap.rows_only || n >= prompt.size() || n <= best ) continue;
+		if ( std::equal( e->tokens.begin(), e->tokens.end(), prompt.begin() ) ) best = n;
+	}
+	return best;
+}
+
 PrefixCache::Entry* PrefixCache::deepest( const std::vector<int>& tokens ) {
 	Entry* best = nullptr;
 	for ( auto& e : entries_ ) {

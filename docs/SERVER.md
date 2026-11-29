@@ -16,7 +16,7 @@ Start it with a launch config or flags, see [GETTING_STARTED.md](GETTING_STARTED
 | 3 to 4 | 4 | the same; on GLM the slots share the KV pool (`kv_pool`), so their contexts add up to `kv_pool` tokens |
 
 * `spec_suffix` offers matches of the request's own text to the DFlash2 and DSpark drafters' rounds (and is what `speculator=suffix` drafts from); the MTP head does not take them.
-* while other requests decode, a new prompt is prefilled in pieces of `prefill_chunk` rows (512) with decode steps between them; `prefill_budget_ms` sizes each piece from its measured time instead, and `prefill_cooldown` runs more decode steps between pieces. Several waiting prompts are prefilled one after the other in queue order (`priority`, then arrival), not a piece of each in turn.
+* while other requests decode, a new prompt is prefilled in pieces of `prefill_chunk` rows (512) with decode steps between them; `prefill_budget_ms` sizes each piece from its measured time instead; after each piece the decoding requests step alone for a share of the time (`prefill_decode_share`, 0.2: 0.25 x the piece's time), and `prefill_cooldown` adds a fixed number of such steps. Of several waiting prompts, each piece goes to the one with the fewest tokens left (lower `priority` values first, then the shortest, less `prefill_aging` tokens per second waited, so a long prompt is not starved), and a request that arrives during a long prompt is admitted before its next piece of 8192 rows: a short prompt does not wait behind a long one.
 * `max_batch_size` (`--max-batch-size`, 8) caps how many of the slots the scheduler fills.
 
 ## `http.cpp`

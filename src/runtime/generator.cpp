@@ -176,21 +176,35 @@ void Generator::admit_pending() {
 			slot.loop->prime( slot.req.prompt_tokens.data(), static_cast<int>( slot.req.prompt_tokens.size() ) );
 		}
 		if ( cluster_.steer_enabled() ) steer_admit( s );
+		if ( prefix_cache_ && !slot.steer_prompt && static_cast<int>( slot.req.prompt_tokens.size() ) >= kPrefixMinTokens )
+			slot.pf_hint = static_cast<int>( prefix_cache_->cached_prefix( slot.key_tokens.empty() ? slot.req.prompt_tokens : slot.key_tokens ) );
 		slot.metrics.start_time = std::chrono::steady_clock::now();
 		slot.metrics.queue_ms = std::chrono::duration<double, std::milli>( slot.metrics.start_time - slot.req.submit_time ).count();
 	}
 }
 
 int Generator::next_prefill_slot() const {
+	const double aging = runtime::options().prefill_aging;
+	const auto now = std::chrono::steady_clock::now();
+	// smaller first: the tokens left to prefill less the waiting credit (aging < 0: arrival order alone, the tie-break below)
+	auto left = [&]( const Slot& sl ) {
+		if ( aging < 0.0 ) return 0.0;
+		const double waited = std::chrono::duration<double>( now - sl.req.submit_time ).count();
+		const int done = sl.pf_started ? sl.pf_pos : MAX( sl.pf_pos, sl.pf_hint );   // a prompt not started yet: what the prefix cache will restore
+		return static_cast<double>( sl.req.prompt_tokens.size() ) - done - aging * waited;
+	};
 	int best = -1;
+	double best_left = 0.0;
 	for ( int s = 0; s < num_slots_; ++s ) {
 		const Slot& sl = slots_[s];
 		if ( !sl.active || sl.prefill_done ) continue;
+		const double l = left( sl );
 		if ( best >= 0 ) {
 			const GenerationRequest &a = sl.req, &b = slots_[best].req;
-			if ( a.priority != b.priority ? a.priority > b.priority : a.submit_time != b.submit_time ? a.submit_time > b.submit_time : a.req_id > b.req_id ) continue;
+			if ( a.priority != b.priority ? a.priority > b.priority : l != best_left ? l > best_left : a.submit_time != b.submit_time ? a.submit_time > b.submit_time : a.req_id > b.req_id ) continue;
 		}
 		best = s;
+		best_left = l;
 	}
 	return best;
 }
@@ -1026,9 +1040,10 @@ void Generator::step_batch() {
 		if ( ad_ms > 50.0 ) LOG_DEBUG( "[gen] expert rebalance took %.0f ms%s\n", ad_ms, moved ? "" : " (nothing moved)" );
 	}
 
-	// New prompts, in queue order (next_prefill_slot): while other requests are decoding (and the speculator has no single shared context
-	// that a decode step could disturb), the first prompt in line is fed a piece per step and the decode steps run in between; otherwise
-	// the pending prompts are fed in full, one after the other
+	// New prompts, the first in line (next_prefill_slot) first: while other requests are decoding (and the speculator has no single shared
+	// context that a decode step could disturb), it is fed a piece per step and the decode steps run in between; with nobody decoding, a
+	// bounded piece per step, so a request that arrives meanwhile is admitted and may go first; beside a speculator's shared context, the
+	// pending prompts are fed in full
 	bool decoding = false;
 	for ( int s = 0; s < num_slots_; ++s ) decoding = decoding || ( slots_[s].active && slots_[s].prefill_done );
 	const int chunk_max = runtime::options().prefill_chunk;
@@ -1036,9 +1051,9 @@ void Generator::step_batch() {
 	if ( budget_ms > 0.0 && pf_rows_ <= 0.0 ) pf_rows_ = chunk_max;
 	const int chunk = ( decoding && ( !cluster_.has_speculator() || cluster_.speculator().per_slot() ) ) ? ( budget_ms > 0.0 ? static_cast<int>( pf_rows_ ) : chunk_max ) : 0;
 	if ( chunk > 0 && pf_cooldown_left_ > 0 ) --pf_cooldown_left_;   // the decoding requests take this step on their own
+	else if ( chunk > 0 && std::chrono::steady_clock::now() < pf_decode_until_ ) {}   // their share of the time (prefill_decode_share)
 	else if ( chunk > 0 ) {
-		// The first prompt in line takes every piece until it is done: the next ones wait no longer than with pieces taken in turn (the last prompt
-		// is done at the same time either way), and every earlier one gets its first token sooner
+		// The first prompt in line takes the piece: the shortest one left first, so a short prompt does not wait behind a long one
 		if ( const int s = next_prefill_slot(); s >= 0 ) {
 			const auto t0 = std::chrono::steady_clock::now();
 			const int pos0 = slots_[s].pf_pos;
@@ -1052,17 +1067,24 @@ void Generator::step_batch() {
 			}
 			if ( ms > 300.0 ) LOG_DEBUG( "[gen] slot %d prefill piece at %d (%d rows) took %.0f ms\n", s, pos0, slots_[s].pf_pos - pos0, ms );
 			pf_cooldown_left_ = runtime::options().prefill_cooldown;
+			const double share = std::min( 0.9, std::max( 0.0, runtime::options().prefill_decode_share ) );
+			pf_decode_until_ = std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>( std::chrono::duration<double, std::milli>( ms * share / ( 1.0 - share ) ) );
 		}
 	}
 	else {
 		pf_cooldown_left_ = 0;
-		for ( int s = next_prefill_slot(); s >= 0; s = next_prefill_slot() ) {
-			// bounded pieces (a multiple of the 512-row chunk, so the chunking and any prefill window are unchanged), so a client that goes away
-			// cancels a long prompt between them and a streaming client gets its keepalives
-			constexpr int kPiece = 8192;
-			while ( slots_[s].active && !slots_[s].prefill_done ) {
-				prefill_slot( s, kPiece );
-				if ( slots_[s].active && !slots_[s].prefill_done ) poll_waiting();
+		// bounded pieces (a multiple of the 512-row chunk, so the chunking and any prefill window are unchanged): a client that goes away
+		// cancels a long prompt between them and a streaming client gets its keepalives
+		constexpr int kPiece = 8192;
+		if ( !decoding ) {
+			if ( const int s = next_prefill_slot(); s >= 0 ) prefill_slot( s, kPiece );
+		}
+		else {
+			for ( int s = next_prefill_slot(); s >= 0; s = next_prefill_slot() ) {
+				while ( slots_[s].active && !slots_[s].prefill_done ) {
+					prefill_slot( s, kPiece );
+					if ( slots_[s].active && !slots_[s].prefill_done ) poll_waiting();
+				}
 			}
 		}
 	}
