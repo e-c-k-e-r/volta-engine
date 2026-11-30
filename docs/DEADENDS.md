@@ -79,6 +79,9 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
   slower (load stalls per issue 2.24 -> 1.74, instructions +10%); the tile gain built from its integer bits, level; only the start word in the
   ring, 1.5% faster; an 8-slice ring, 6% slower (126 registers). Removing both load chains with wrong results bounds them at 27-33% of the
   kernels together (each alone 0-12%): the tile is balanced between issue and latency, and what is left needs a restructured tile.
+* **Address and gain trims in the same tile at two blocks an SM** (after the tile went to two blocks and an 8-slice unroll): running pointers
+  for the trellis words, A fragments and extended-trellis words, and the tile gain built from its integer bits (exact for every code), level
+  with the tile they replace (±1%) though they halved the spilled bytes; the tile then issued in 66-69% of its cycles with no pipe above 25%.
 
 ## Prefill and multi-GPU balance
 
