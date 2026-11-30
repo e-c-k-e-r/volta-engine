@@ -314,10 +314,11 @@ __device__ __forceinline__ void gemv_tile(
 		else wrap_a = lane == 0;
 	}
 
-	const uint32_t* bp = B32 + static_cast<size_t>( ks0 ) * slice_stride + ( group * WN + wn ) * GW + lane;
+	// The lanes past a tile's words (TW < 32) re-read its last word, which no shuffle takes: the loads need no lane test
+	const uint32_t* bp = B32 + static_cast<size_t>( ks0 ) * slice_stride + ( group * WN + wn ) * GW + min( lane, LW - 1 );
 
 	auto ld_b = [&]( int i, int l ) -> uint32_t {
-		return ( BITS_ == 2 || lane < TW ) ? __ldcs( bp + static_cast<size_t>( i ) * slice_stride + l * LW ) : 0;
+		return __ldcs( bp + static_cast<size_t>( i ) * slice_stride + l * LW );
 	};
 
 	uint32_t pf[PFD][NL];
@@ -335,19 +336,45 @@ __device__ __forceinline__ void gemv_tile(
 	#else
 	float dacc[WNT][2][8] = {};
 	#endif
-	const int r_v = ( lane & 3 ) + 4 * ( lane >= 16 );
-	const bool r_v_ok = r_v < nrows;
-	const size_t a_row_v = r_v_ok ? static_cast<size_t>( rows[r_v] ) * a_stride2 : 0;
+	// The MMA rows past the run read its last row (their results are never stored), so the A loads need no row test
+	const int r_v = min( ( lane & 3 ) + 4 * ( lane >= 16 ), nrows - 1 );
+	const size_t a_row_v = static_cast<size_t>( rows[r_v] ) * a_stride2;
 #else
 	FragC_h ch[WNT][2] = {};
 	float2 acc0[WNT][2] = {};
 #endif
 
 	// slices per loop iteration, unrolled past the ring (GLM's 3-bit experts, 1 to 16 rows, the 2-deep ring: 8 slices 9-10% less time than 2,
-	// 4 slices 5-6%, 16 slices 4-6%)
+	// 4 slices 5-6%, 16 slices 4-6%; with the group's tile words below, 4 slices took 6-7% more time than 8)
 	constexpr int UN = PFD >= 8 ? PFD : 8;
 	static_assert( UN % PFD == 0, "the unrolled slices walk the ring in order" );
+
+	// Extended trellis: the start word and gain of each tile of a group of UN slices, lane u + UN t holding slice u's tile t (start word in the
+	// low half, the gain as a half above; shuffled to the tiles as they decode), loaded a group ahead: a load in the slice that decodes the
+	// tile left the start word's select waiting on it (a fifth of the loop's stall samples), and the gain is converted once a group
+	static_assert( !EXT || UN * WNT <= 32, "a group's tile words fit the warp's lanes" );
+	[[maybe_unused]] const bool hs = tstart != nullptr;
+	[[maybe_unused]] const bool hg = tgain != nullptr;
+	[[maybe_unused]] uint32_t xw_nx = 0;
+	[[maybe_unused]] auto ld_x = [&]( int ib_ ) -> uint32_t {
+		const int i = ib_ + lane % UN;
+		const int t = lane / UN;
+		uint32_t v = 0;
+		if ( t < WNT && i < myn ) {
+			const size_t tidx = static_cast<size_t>( ks0 + i ) * ntiles + ( group * WN + wn ) * WNT + t;
+			if ( hs ) v = tstart[tidx];
+			if ( hg ) v |= static_cast<uint32_t>( __half_as_ushort( __low2half( tile_gain2( tgain[tidx] ) ) ) ) << 16;
+		}
+		return v;
+	};
+	if constexpr ( EXT ) xw_nx = ld_x( 0 );
+
 	for ( int ib = 0; ib < myn; ib += UN ) {
+		[[maybe_unused]] uint32_t xw = 0;
+		if constexpr ( EXT ) {
+			xw = xw_nx;
+			xw_nx = ld_x( ib + UN );
+		}
 		#pragma unroll
 		for ( int u = 0; u < UN; ++u ) {
 			const int i = ib + u;
@@ -358,9 +385,11 @@ __device__ __forceinline__ void gemv_tile(
 			#pragma unroll
 			for ( int l = 0; l < NL; ++l ) bw[l] = pf[d][l];
 
-			if ( i + PFD < myn ) {
+			// refill from PFD slices ahead, clamped to the warp's last slice (the re-reads past the end are never decoded): no branch
+			{
+				const int nx = min( i + PFD, myn - 1 );
 				#pragma unroll
-				for ( int l = 0; l < NL; ++l ) pf[d][l] = ld_b( i + PFD, l );
+				for ( int l = 0; l < NL; ++l ) pf[d][l] = ld_b( nx, l );
 			}
 
 #if MOE_COOP_M8N8K4
@@ -371,30 +400,25 @@ __device__ __forceinline__ void gemv_tile(
 			#pragma unroll
 			for ( int s_ = 0; s_ < 2; ++s_ ) {
 				const int c = 2 * ( ( lane >> 3 ) & 1 ) + s_;
-				va[s_][0] = r_v_ok ? *reinterpret_cast<const uint32_t*>( &A2[a_row_v + static_cast<size_t>( ks0 + i ) * 8 + 2 * c + 0] ) : 0;
-				va[s_][1] = r_v_ok ? *reinterpret_cast<const uint32_t*>( &A2[a_row_v + static_cast<size_t>( ks0 + i ) * 8 + 2 * c + 1] ) : 0;
+				va[s_][0] = *reinterpret_cast<const uint32_t*>( &A2[a_row_v + static_cast<size_t>( ks0 + i ) * 8 + 2 * c + 0] );
+				va[s_][1] = *reinterpret_cast<const uint32_t*>( &A2[a_row_v + static_cast<size_t>( ks0 + i ) * 8 + 2 * c + 1] );
 			}
 #else
 			uint32_t va[4][2];
 			#pragma unroll
 			for ( int c = 0; c < 4; ++c ) {
-				va[c][0] = r_v_ok ? *reinterpret_cast<const uint32_t*>( &A2[a_row_v + static_cast<size_t>( ks0 + i ) * 8 + 2 * c + 0] ) : 0;
-				va[c][1] = r_v_ok ? *reinterpret_cast<const uint32_t*>( &A2[a_row_v + static_cast<size_t>( ks0 + i ) * 8 + 2 * c + 1] ) : 0;
+				va[c][0] = *reinterpret_cast<const uint32_t*>( &A2[a_row_v + static_cast<size_t>( ks0 + i ) * 8 + 2 * c + 0] );
+				va[c][1] = *reinterpret_cast<const uint32_t*>( &A2[a_row_v + static_cast<size_t>( ks0 + i ) * 8 + 2 * c + 1] );
 			}
 #endif
 			#pragma unroll
 			for ( int t = 0; t < WNT; ++t ) {
 				FragB f0, f1;
-				// Extended trellis: this tile's start word (all lanes read the same entry)
-				[[maybe_unused]] size_t tidx = 0;
-				[[maybe_unused]] bool hs = false;
-				[[maybe_unused]] uint32_t sw = 0;
+				// Extended trellis: this tile's start word and gain from the group's lanes
+				[[maybe_unused]] uint32_t sw = 0, xt = 0;
 				if constexpr ( EXT ) {
-					tidx = static_cast<size_t>( ks0 + i ) * ntiles + ( group * WN + wn ) * WNT + t;
-					if ( tstart ) {
-						sw = tstart[tidx];
-						hs = true;
-					}
+					xt = __shfl_sync( 0xffffffffu, xw, u + UN * t );
+					sw = xt & 0xffffu;
 				}
 				if constexpr ( HALF ) {
 					// one tile per warp load, the trailing lanes idle (28 or 20 words of 32)
@@ -437,8 +461,8 @@ __device__ __forceinline__ void gemv_tile(
 					exl3_gemv_ns::dq8_regs_4bits<cb>( awv, bw[t], f0, f1 );
 				}
 				if constexpr ( EXT ) {
-					if ( tgain ) {
-						const half2 g = tile_gain2( tgain[tidx] );
+					if ( hg ) {
+						const half2 g = __high2half2( *reinterpret_cast<const half2*>( &xt ) );
 						f0[0] = __hmul2( f0[0], g );
 						f0[1] = __hmul2( f0[1], g );
 						f1[0] = __hmul2( f1[0], g );
@@ -474,16 +498,11 @@ __device__ __forceinline__ void gemv_tile(
 			#pragma unroll
 			for ( int t = 0; t < WNT; ++t ) {
 				FragB f0, f1;
-				// Extended trellis: this tile's start word (all lanes read the same entry)
-				[[maybe_unused]] size_t tidx = 0;
-				[[maybe_unused]] bool hs = false;
-				[[maybe_unused]] uint32_t sw = 0;
+				// Extended trellis: this tile's start word and gain from the group's lanes
+				[[maybe_unused]] uint32_t sw = 0, xt = 0;
 				if constexpr ( EXT ) {
-					tidx = static_cast<size_t>( ks0 + i ) * ntiles + ( group * WN + wn ) * WNT + t;
-					if ( tstart ) {
-						sw = tstart[tidx];
-						hs = true;
-					}
+					xt = __shfl_sync( 0xffffffffu, xw, u + UN * t );
+					sw = xt & 0xffffu;
 				}
 				if constexpr ( HALF ) {
 					// one tile per warp load, the trailing lanes idle (28 or 20 words of 32)
@@ -526,8 +545,8 @@ __device__ __forceinline__ void gemv_tile(
 					exl3_gemv_ns::dq8_regs_4bits<cb>( awv, bw[t], f0, f1 );
 				}
 				if constexpr ( EXT ) {
-					if ( tgain ) {
-						const half2 g = tile_gain2( tgain[tidx] );
+					if ( hg ) {
+						const half2 g = __high2half2( *reinterpret_cast<const half2*>( &xt ) );
 						f0[0] = __hmul2( f0[0], g );
 						f0[1] = __hmul2( f0[1], g );
 						f1[0] = __hmul2( f1[0], g );

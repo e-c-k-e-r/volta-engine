@@ -82,6 +82,13 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
 * **Address and gain trims in the same tile at two blocks an SM** (after the tile went to two blocks and an 8-slice unroll): running pointers
   for the trellis words, A fragments and extended-trellis words, and the tile gain built from its integer bits (exact for every code), level
   with the tile they replace (±1%) though they halved the spilled bytes; the tile then issued in 66-69% of its cycles with no pipe above 25%.
+* **More warps and other trims in the same tile** (two blocks an SM, 64 registers, all bit-identical on the sharded layer-3 bench). One
+  16-column tile a warp instead of two: at three blocks an SM (40 registers) it spilled in the loop and took twice the time, at two it took
+  18-27% more (the A fragments, ring and loop of a slice then serve one tile). Lane and row tests dropped from the trellis-word and A loads:
+  9% fewer instructions, level. Decode shifts and pair packs moved from the ALU pipe (the busiest, with dp4a) to the FMA pipe: level to 1%.
+  After the start words and gains moved to lanes loaded a slice group ahead (the change that paid): the A fragments loaded a slice ahead
+  spilled and took 9% more time, an L1 prefetch of the A rows was level, the completion counter fenced once a block instead of once a thread
+  was level, and a 4-slice unroll took 6-7% more time than 8.
 
 ## Prefill and multi-GPU balance
 
