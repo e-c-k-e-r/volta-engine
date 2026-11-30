@@ -1204,7 +1204,10 @@ void Generator::step_batch() {
 		Slot& slot = slots_[s];
 		offer_suffix( s );
 		const auto t0 = std::chrono::steady_clock::now();
-		const SpecResult r = cluster_.speculate( s, slot.last_token, slot.current_pos, -1.0f, &slot.sp, &slot.rng );
+		// A slot in plain mode probes with the whole block: cut by the survival estimates, which only the steps a round proposes update, a probe
+		// after a stretch of poor acceptance proposed one draft, returned at most two tokens and kept the slot in plain mode
+		const float depth = slot.ctrl.dense_mode() ? Speculator::kFullBlock : -1.0f;
+		const SpecResult r = cluster_.speculate( s, slot.last_token, slot.current_pos, depth, &slot.sp, &slot.rng );
 		const double round_ms = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - t0 ).count();
 		slot.ctrl.observe_spec( r.emitted_count, round_ms );
 		note_round( s, r );

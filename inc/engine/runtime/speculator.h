@@ -34,6 +34,8 @@ public:
 	// Requires owns( slot ). `anchor` is the last committed, not yet forwarded token at `pos`. With a non-greedy `sp` the round
 	// samples: each draft token is accepted with the target's probability of it (exact for a deterministic draft) and the
 	// correction / bonus token is drawn from the target's distribution.
+	// depth_threshold: the survival product a drafted step must keep (DFlash2's spec_depth cut); <= 0 = the option's; kFullBlock = the whole block
+	static constexpr float kFullBlock = 1e-30f;
 	virtual SpecResult speculate( int slot, int anchor, int pos, float depth_threshold, const SamplingParams* sp, Rng* rng ) = 0;
 
 	// Draft tokens from outside the speculator (a suffix match over the request's own text) for the slot's next round: used in place of drafting

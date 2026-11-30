@@ -48,7 +48,9 @@ public:
 	void observe_dense( double ms ) {
 		dense_ms_ = dense_n_ ? 0.7 * dense_ms_ + 0.3 * ms : ms;
 		++dense_n_;
-		if ( enabled() && rounds_ && dense_n_ >= kDenseSamples ) evaluate();
+		// The plain rate's first measurement decides the mode; later plain steps only refine the rate and the probes decide (evaluating on
+		// every plain step reset the probe counter, so a slot that settled in plain mode never probed again)
+		if ( enabled() && rounds_ && dense_n_ == kDenseSamples ) evaluate();
 	}
 
 	bool dense_mode() const { return dense_mode_; }
