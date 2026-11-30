@@ -30,7 +30,8 @@ namespace exl3_moe_coop_ns {
 
 constexpr int WK = 16;                          // warps per block
 constexpr int WNT = MOE_COOP_WNT;               // adjacent n-tiles per warp
-constexpr int PF = 4;                           // prefetch ring depth
+constexpr int PF = 4;                           // prefetch ring depth (int8 tiles)
+constexpr int PF_TC = 2;                        // the tensor-core tile's ring in the kernels at two blocks an SM (64 registers: 4 deep spilled, 6-9% slower)
 constexpr int FOLD = 4;                         // fp16 -> fp32 fold cadence
 constexpr int THREADS = WK * 32;
 constexpr int COLS = WNT * 16;                  // columns per warp
@@ -218,7 +219,7 @@ __device__ __forceinline__ bool read_run( const MoeCoopParams& p, int run_idx, i
 // A2 + rows[r] * a_stride2 half2 and writes C at rows[r] * c_stride), the whole block splitting k across its warps.
 // Body follows exl3_gemv_kernel (MMODE 1, CFG 0) for 3 bpw with register dequant.
 // EXT: the extended trellis, tile start states (tstart) and gain codes (tgain) indexed [k slice][column tile], either null
-template <int BITS_, int cb, int WN_, bool EXT = false>
+template <int BITS_, int cb, int WN_, bool EXT = false, int PFD = PF_TC>
 __device__ __forceinline__ void gemv_tile(
 	const uint32_t* __restrict__ B32,
 	const half2* __restrict__ A2,
@@ -317,9 +318,9 @@ __device__ __forceinline__ void gemv_tile(
 		return ( BITS_ == 2 || lane < TW ) ? __ldcs( bp + static_cast<size_t>( i ) * slice_stride + l * LW ) : 0;
 	};
 
-	uint32_t pf[PF][NL];
+	uint32_t pf[PFD][NL];
 	#pragma unroll
-	for ( int d = 0; d < PF; ++d ) {
+	for ( int d = 0; d < PFD; ++d ) {
 		if ( d < myn ) {
 			#pragma unroll
 			for ( int l = 0; l < NL; ++l ) pf[d][l] = ld_b( d, l );
@@ -340,9 +341,9 @@ __device__ __forceinline__ void gemv_tile(
 	float2 acc0[WNT][2] = {};
 #endif
 
-	for ( int ib = 0; ib < myn; ib += PF ) {
+	for ( int ib = 0; ib < myn; ib += PFD ) {
 		#pragma unroll
-		for ( int d = 0; d < PF; ++d ) {
+		for ( int d = 0; d < PFD; ++d ) {
 			const int i = ib + d;
 			if ( i >= myn ) break;
 
@@ -350,9 +351,9 @@ __device__ __forceinline__ void gemv_tile(
 			#pragma unroll
 			for ( int l = 0; l < NL; ++l ) bw[l] = pf[d][l];
 
-			if ( i + PF < myn ) {
+			if ( i + PFD < myn ) {
 				#pragma unroll
-				for ( int l = 0; l < NL; ++l ) pf[d][l] = ld_b( i + PF, l );
+				for ( int l = 0; l < NL; ++l ) pf[d][l] = ld_b( i + PFD, l );
 			}
 
 #if MOE_COOP_M8N8K4
@@ -1074,8 +1075,13 @@ __device__ __forceinline__ void gemv_tile_dyn(
 	}
 }
 
+// Blocks per SM the gate / up and down kernels are compiled for: the tensor-core tile at two (64 registers, 32 warps an SM, its ring PF_TC
+// deep): at one block of 16 warps it waited on its loads and on its own decode chain (GLM's extended-trellis 3-bit experts, 1 to 16 rows:
+// 8 to 14% less time); the int8 tiles keep the register budget of one
+constexpr int coop_min_blocks( int mode ) { return mode == 0 ? 2 : 1; }
+
 template <int BITS_, int cb, int WN_, int MODE, bool EXT = false>
-__global__ __launch_bounds__( THREADS )
+__global__ __launch_bounds__( THREADS, coop_min_blocks( MODE ) )
 void a_kernel( const MoeCoopParams p ) {
 	static_assert( !EXT || MODE == 0, "the extended trellis decodes on the tensor-core tile" );
 	constexpr int TCOLS = tile_cols<WN_>();
@@ -1151,7 +1157,7 @@ void a_kernel( const MoeCoopParams p ) {
 			gemv_tile_dyn<cb, WN_, EXT>( p.bits_tab ? static_cast<int>( p.bits_tab[( is_gate ? 0 : p.num_local ) + local] ) : ( is_gate ? p.bits_g : p.bits_u ), B32, A2, a_stride2, sh_rows, nrows, C, p.I, k_begin, k_end, p.I / 16, group, sh_red, ts, tg );
 		}
 		else if constexpr ( MODE == 0 || MODE == 3 ) {
-			if ( !done ) gemv_tile<BITS_, cb, WN_, EXT>( B32, A2, a_stride2, sh_rows, nrows, C, p.I, k_begin, k_end, p.I / 16, group, sh_red, ts, tg );
+			if ( !done ) gemv_tile<BITS_, cb, WN_, EXT, MODE == 0 ? PF_TC : PF>( B32, A2, a_stride2, sh_rows, nrows, C, p.I, k_begin, k_end, p.I / 16, group, sh_red, ts, tg );
 		}
 	}
 
@@ -1201,7 +1207,7 @@ void a_kernel( const MoeCoopParams p ) {
 // Kernel B: down GEMV per (expert run, group); the last arrival of a (token, chunk) reduces the token's slots (rotation, svh,
 // routing weight) in a fixed order and stores the row
 template <int BITS_, int cb, int WN_, int MODE, bool EXT = false>
-__global__ __launch_bounds__( THREADS )
+__global__ __launch_bounds__( THREADS, coop_min_blocks( MODE ) )
 void b_kernel( const MoeCoopParams p ) {
 	static_assert( !EXT || MODE == 0, "the extended trellis decodes on the tensor-core tile" );
 	constexpr int TCOLS = tile_cols<WN_>();
@@ -1250,7 +1256,7 @@ void b_kernel( const MoeCoopParams p ) {
 				0, p.I / 16, p.H / 16, group, sh_red, ts, tg );
 		}
 		else if constexpr ( MODE == 0 || MODE == 3 ) {
-			if ( !done ) gemv_tile<BITS_, cb, WN_, EXT>( B32, reinterpret_cast<const half2*>( p.act_out ), static_cast<size_t>( p.I ) / 2, sh_rows, nrows, p.d_out, p.H,
+			if ( !done ) gemv_tile<BITS_, cb, WN_, EXT, MODE == 0 ? PF_TC : PF>( B32, reinterpret_cast<const half2*>( p.act_out ), static_cast<size_t>( p.I ) / 2, sh_rows, nrows, p.d_out, p.H,
 				0, p.I / 16, p.H / 16, group, sh_red, ts, tg );
 		}
 	}
