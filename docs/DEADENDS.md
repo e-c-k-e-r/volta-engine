@@ -71,6 +71,14 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
   tiles need operand shuffles for the MMA), slower at 9 to 16 (a decode per 8-row half), and at 2 rows 0.58 to 0.91 of the int8 GEMV on smaller
   projections, but a 2-row call then rounds differently from the 1-row decode, which speculative verification needs to match (Flash-Next's
   MTP greedy check failed). DeepSeek-V4.1's verify: 38.8 -> 38.3 ms a round.
+* **Load-latency fixes in the fused decode MoE's tensor-core tile on the extended trellis** (GLM's served experts, 2 to 16 rows). The gate /
+  up and down kernels read the expert codes at about 20% of HBM bandwidth with one 16-warp block per SM (97 and 87 registers); 35% of the gate /
+  up kernel's stall samples wait on the tile start word, which only lane 0 of a 3-bit tile uses, and 11% on the trellis-word ring. All tried
+  bit-identically on the sharded layer-3 bench (`bench_moe_prefill`, `BENCH_SHARD=1`): the start words and gain codes prefetched in the ring
+  through the read-only path, 17% slower (11% more instructions); the block's activation rows and tile words staged in shared memory, 3%
+  slower (load stalls per issue 2.24 -> 1.74, instructions +10%); the tile gain built from its integer bits, level; only the start word in the
+  ring, 1.5% faster; an 8-slice ring, 6% slower (126 registers). Removing both load chains with wrong results bounds them at 27-33% of the
+  kernels together (each alone 0-12%): the tile is balanced between issue and latency, and what is left needs a restructured tile.
 
 ## Prefill and multi-GPU balance
 
