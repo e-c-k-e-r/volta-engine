@@ -31,7 +31,9 @@ namespace exl3_moe_coop_ns {
 constexpr int WK = 16;                          // warps per block
 constexpr int WNT = MOE_COOP_WNT;               // adjacent n-tiles per warp
 constexpr int PF = 4;                           // prefetch ring depth (int8 tiles)
-constexpr int PF_TC = 2;                        // the tensor-core tile's ring in the kernels at two blocks an SM (64 registers: 4 deep spilled, 6-9% slower)
+// The tensor-core tile's ring in the kernels at two blocks an SM (Volta's m8n8k4 tile: 64 registers, 4 deep spilled and was 6-9% slower);
+// the m16n8k16 tile of other targets keeps one block and 4
+constexpr int PF_TC = MOE_COOP_M8N8K4 ? 2 : 4;
 constexpr int FOLD = 4;                         // fp16 -> fp32 fold cadence
 constexpr int THREADS = WK * 32;
 constexpr int COLS = WNT * 16;                  // columns per warp
@@ -341,11 +343,16 @@ __device__ __forceinline__ void gemv_tile(
 	float2 acc0[WNT][2] = {};
 #endif
 
-	for ( int ib = 0; ib < myn; ib += PFD ) {
+	// slices per loop iteration, unrolled past the ring (GLM's 3-bit experts, 1 to 16 rows, the 2-deep ring: 8 slices 9-10% less time than 2,
+	// 4 slices 5-6%, 16 slices 4-6%)
+	constexpr int UN = PFD >= 8 ? PFD : 8;
+	static_assert( UN % PFD == 0, "the unrolled slices walk the ring in order" );
+	for ( int ib = 0; ib < myn; ib += UN ) {
 		#pragma unroll
-		for ( int d = 0; d < PFD; ++d ) {
-			const int i = ib + d;
+		for ( int u = 0; u < UN; ++u ) {
+			const int i = ib + u;
 			if ( i >= myn ) break;
+			const int d = u % PFD;
 
 			uint32_t bw[NL];
 			#pragma unroll
@@ -533,7 +540,7 @@ __device__ __forceinline__ void gemv_tile(
 #endif
 
 #if !MOE_COOP_M8N8K4
-			if ( ( d + 1 ) % FOLD == 0 || i + 1 == myn ) {
+			if ( ( i + 1 ) % FOLD == 0 || i + 1 == myn ) {
 				#pragma unroll
 				for ( int t = 0; t < WNT; ++t ) {
 					#pragma unroll
@@ -1078,7 +1085,7 @@ __device__ __forceinline__ void gemv_tile_dyn(
 // Blocks per SM the gate / up and down kernels are compiled for: the tensor-core tile at two (64 registers, 32 warps an SM, its ring PF_TC
 // deep): at one block of 16 warps it waited on its loads and on its own decode chain (GLM's extended-trellis 3-bit experts, 1 to 16 rows:
 // 8 to 14% less time); the int8 tiles keep the register budget of one
-constexpr int coop_min_blocks( int mode ) { return mode == 0 ? 2 : 1; }
+constexpr int coop_min_blocks( int mode ) { return ( MOE_COOP_M8N8K4 && mode == 0 ) ? 2 : 1; }
 
 template <int BITS_, int cb, int WN_, int MODE, bool EXT = false>
 __global__ __launch_bounds__( THREADS, coop_min_blocks( MODE ) )
