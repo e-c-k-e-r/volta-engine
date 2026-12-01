@@ -25,12 +25,15 @@ struct Hessian {
 class HessianSet {
 public:
 	bool on() const { return !sites_.empty(); }
+	bool enabled() const { return enabled_; }   // set_hessian_capture: the rows of the forwards that follow count
 	void enable( bool on ) { enabled_ = on; }
 	void set_min_rows( int rows ) { min_rows_ = rows; }   // rows below this are decode batches and not counted (default: more than one decode batch); the drafter's blocks are 8 rows
 	void init( int layers, int stride ) { stride_ = stride; sites_.assign( static_cast<size_t>( layers ) * stride, Site{} ); }
-	void add( int layer, int site, int k, pod::MemoryArena& arena, backend::stream_t stream ) {
+	// file_rank: the rank its file is named with (-1: this one; a replicated input accumulated on whichever rank takes the layer is named r0)
+	void add( int layer, int site, int k, pod::MemoryArena& arena, backend::stream_t stream, int file_rank = -1 ) {
 		Site& hs = sites_[static_cast<size_t>( layer ) * stride_ + site];
 		hs.k = k;
+		hs.file_rank = file_rank;
 		hs.h = static_cast<float*>( core::arena_alloc( arena, static_cast<size_t>( k ) * k * sizeof( float ), 128 ) );
 		backend::memset_async( hs.h, 0, static_cast<size_t>( k ) * k * sizeof( float ), stream );
 	}
@@ -52,7 +55,7 @@ public:
 			host.resize( static_cast<size_t>( hs.k ) * hs.k );
 			backend::memcpy_sync( host.data(), hs.h, host.size() * sizeof( float ), backend::Copy::D2H );
 			char path[512];
-			std::snprintf( path, sizeof( path ), "%s/L%02d_s%d_r%d.f32", dir.c_str(), static_cast<int>( i / stride_ ), static_cast<int>( i % stride_ ), rank );
+			std::snprintf( path, sizeof( path ), "%s/L%02d_s%d_r%d.f32", dir.c_str(), static_cast<int>( i / stride_ ), static_cast<int>( i % stride_ ), hs.file_rank >= 0 ? hs.file_rank : rank );
 			if ( FILE* f = std::fopen( path, "wb" ) ) {
 				const int32_t hdr[2] = { 0x48455353, hs.k };
 				bool ok = std::fwrite( hdr, sizeof( int32_t ), 2, f ) == 2;
@@ -66,7 +69,7 @@ public:
 		LOG_INFO( "[RANK %d] hessians written to %s\n", rank, dir.c_str() );
 	}
 private:
-	struct Site { float* h = nullptr; int k = 0; int64_t rows = 0; };
+	struct Site { float* h = nullptr; int k = 0; int64_t rows = 0; int file_rank = -1; };
 	std::vector<Site> sites_;
 	int stride_ = 1;
 	bool enabled_ = true;

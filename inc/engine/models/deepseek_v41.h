@@ -9,6 +9,8 @@
 #include "engine/core/graph_cache.h"
 #include "engine/modules/linear.h"
 #include "engine/modules/moe.h"
+#include "engine/modules/expert_tier.h"
+#include "engine/modules/hessian.h"
 #include "engine/models/deepseek_v41_vision.h"
 #include "engine/backend/types.h"
 #include <cstdint>
@@ -81,6 +83,8 @@ struct DeepseekV41LayerWeights {
 	bool is_kv_source = false, is_index_source = false;
 	int engram = -1;          // engram slot (0, 1) or -1
 	bool gguf_experts = false;   // the routed experts are GGUF blocks (a GGUF conversion): their router weights carry the 1 / kOutScale the trellis downs hold
+	bool fp4_experts = false;    // the routed experts are the original checkpoint's MXFP4 weights (FP4MoE), their router weights carrying 1 / kOutScale as GGUF's
+	int tier_layer = -1;         // the layer's place in the expert tier (MXFP4 experts that do not all fit the arena), -1 without one
 	pod::TensorView attn_norm, ffn_norm, q_norm, kv_norm, sink;
 	pod::LinearWeight wq_a, wq_b, wkv, wo_b;
 	std::vector<pod::LinearWeight> wo_a;          // this rank's groups
@@ -122,6 +126,7 @@ public:
 	// The Engram rows of the next window are requested from the table files while this one runs (the lookups' pages are the NVMe reads of a prefill)
 	void set_prefetch_hint( const int* tokens, int count, int slot, int pos0 ) override { hint_tokens_ = tokens; hint_count_ = count; hint_slot_ = slot; hint_pos0_ = pos0; }
 	void set_prefill_end( int end ) override { prefill_end_ = end; }
+	void set_hessian_capture( bool on ) override { hess_.enable( on ); }
 	void sample_tokens( int* out_preds, int count, backend::stream_t stream = nullptr ) override;
 	bool sample_local( int* out_tokens, float* out_vals, int count, backend::stream_t stream = nullptr ) override;
 	bool topk_local( float* out_vals, int* out_ids, int count, backend::stream_t stream = nullptr ) override;
@@ -199,7 +204,7 @@ private:
 	void embed_raw( const int* token_ids, int count, backend::stream_t stream );
 	void ffn_experts( DeepseekV41LayerWeights& lw, int rows, backend::stream_t stream ); // the routed experts over norm_x_ rows
 	void ffn_back( DeepseekV41LayerWeights& lw, int m, backend::stream_t stream );      // shared expert, all-reduce
-	void forward_head( int m, backend::stream_t stream );
+	void forward_head( int m, backend::stream_t stream, int row0 = 0 );   // row0: the first row of the logits it writes (window scoring passes)
 	// After layer L's FFN update: the steering edits of its range and the probe's capture of the stream mean; the penalty on this rank's logit rows
 	void steer_layer( int L, int m, backend::stream_t stream );
 	void steer_penalize( pod::TensorView& logits, int row0, int n, backend::stream_t stream );
@@ -217,6 +222,9 @@ private:
 	int gl_ = 2;                // wo_a groups of this rank
 	pod::MemoryArena* arena_ = nullptr;
 	pod::MemoryArena host_arena_{};   // pinned cold experts
+	// MXFP4 experts that do not all fit the arena (the original checkpoint, ~290 GB of codes): whole experts dealt to the ranks, their codes in the
+	// tier's device slots and pinned host memory, or with expert_stream read from the checkpoint before each layer's MoE (the scales stay on the device)
+	engine::modules::ExpertTier tier_;
 	engine::comm::CollectiveRing* ring_ = nullptr;
 	engine::core::GraphCache graphs_;
 	bool weights_loaded_ = false;
@@ -226,6 +234,11 @@ private:
 	int key_hint_ = 0;
 
 	std::vector<DeepseekV41LayerWeights> layers_;
+	// Calibration (hessian_dir): the projection inputs' x^T x over prefill rows (sites in alloc_hessians); route_dump: the router's input rows and choices
+	engine::modules::HessianSet hess_;
+	static constexpr int kHessStride = 14;   // per layer: 0 attention input, 1 FFN input, 2 wo_b input, 3 shared w2 input, 4 wq_b input, 5 engram.wkv input, 6 + g wo_a group g input
+	void alloc_hessians( pod::MemoryArena& arena, backend::stream_t stream );
+	void route_dump( int layer, int m, backend::stream_t stream );
 	pod::TensorView embed_table_;          // host BF16, rank 0
 	pod::TensorView final_norm_;
 	pod::LinearWeight lm_head_;
@@ -331,6 +344,9 @@ private:
 	// expert_shard: the intermediate width is 18 spans of 128; rank r of tp takes 18 / tp of them plus one of the 18 % tp extra, and which ranks get
 	// the extra rotates with the expert so every rank carries the same share of the bytes and of the work
 	void expert_slice( int expert, int rank, int* begin, int* spans ) const;
+	// load_experts for MXFP4 experts dealt whole to the ranks (mine_, perm): the tier's resident share from what the arena holds (or expert_cache below
+	// 1), the hottest experts of DeepSeek's route counts (heat, [layer][checkpoint expert]; empty: the first ones) resident
+	bool load_experts_tier( backend::stream_t stream, const std::vector<uint64_t>& heat, int missing );
 	int expert_span_ = 128;   // the unit of an expert's slices (expert_shard): a 128-wide trellis span, or 256 inputs (a GGUF block) for GGUF experts
 	std::vector<std::vector<int>> mine_;   // [layer] this rank's checkpoint expert ids in engine order
 	std::vector<uint64_t> heat_total_;     // [layer][checkpoint expert] routes counted on this rank

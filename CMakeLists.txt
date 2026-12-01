@@ -251,6 +251,7 @@ set(ENGINE_DEVICE_SOURCES
 	src/kernels/cuda/gemm/gemm_f16.cu
 	src/kernels/cuda/gguf/gguf_moe.cu
 	src/kernels/cuda/fp8/fp8_moe.cu
+	src/kernels/cuda/fp8/fp4_moe.cu
 	src/kernels/cuda/gguf/ggml/convert.cu
 	src/backend/cuda/modules/norm.cu
 	src/backend/cuda/modules/swiglu.cu
@@ -684,6 +685,9 @@ if(ENGINE_BACKEND STREQUAL "CUDA")
 	add_executable(hess_compare tests/tools/hess_compare.cpp)
 	target_link_libraries(hess_compare PRIVATE engine_quant_tools engine_train)
 	set_target_properties(hess_compare PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
+	add_executable(test_quant_source tests/2_parity/test_quant_source.cpp)
+	target_link_libraries(test_quant_source PRIVATE engine_quant_tools engine_train)
+	set_target_properties(test_quant_source PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
 	add_executable(test_expert_hessian tests/2_parity/test_expert_hessian.cpp)
 	target_link_libraries(test_expert_hessian PRIVATE engine_quant_tools)
 	set_target_properties(test_expert_hessian PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
@@ -787,6 +791,9 @@ set_target_properties(test_gguf_rows PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJ
 add_executable(test_fp8_moe tests/2_parity/test_fp8_moe.cpp)
 target_link_libraries(test_fp8_moe PRIVATE engine_kernels)
 set_target_properties(test_fp8_moe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
+add_executable(test_fp4_moe tests/2_parity/test_fp4_moe.cpp)
+target_link_libraries(test_fp4_moe PRIVATE engine_kernels)
+set_target_properties(test_fp4_moe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
 
 # Test Norm & Elementwise Parity
 add_executable(test_norm tests/2_parity/test_norm.cpp)

@@ -237,7 +237,7 @@ codebook), calibrated by Hessians the engine captures while it runs the model. T
 2. **Hessians**: `test_ppl --calibrate` with `hessian_dir` replays the text and writes the input Hessians per site; `route_dump` records the routed experts' input
    rows for MoE models.
 3. **Mix**: `hess_compare merge` sums capture directories of several kinds of text.
-4. **Quantize**: `volta_quantize` with a template EXL3 checkpoint of the same model.
+4. **Quantize**: `volta_quantize` with a template EXL3 checkpoint of the same model, or without one for DeepSeek-V4.1 (widths from `--widths`).
 5. **Tune** (optional): `volta_tune` (routed experts' scales against the original experts) or `volta_e2e` (every scale against a teacher's distributions, Flash-Next).
 6. **Score**: `test_ppl --prompts <dump dir> --select hold`, `test_ear`, `hess_compare score` / `moe`.
 
@@ -261,16 +261,19 @@ codebook), calibrated by Hessians the engine captures while it runs the model. T
 
 ### Hessian capture
 
-`ENGINE_HESSIAN_DIR=<dir> [ENGINE_HESSIAN_LAYERS=<lo-hi>] test_ppl [--model qwen4_exp | glm5_next] --calibrate --prompts <dump dir> [--select train] [--tokens N] [--chunk 512]`
+`ENGINE_HESSIAN_DIR=<dir> [ENGINE_HESSIAN_LAYERS=<lo-hi>] test_ppl [--model qwen4_exp | glm5_next | deepseek_v41] --calibrate --prompts <dump dir> [--select train] [--tokens N] [--chunk 512]`
 replays the last request of each session (the rows a session shares with an earlier one, its system prompt and tool schemas, run without adding, so every distinct
 token counts once; `--select train` leaves out every tenth session for scoring, `--stride K` counts every K-th chunk past the shared prefix), and `--file <text>
---seq 2048` replays plain text. Files are `L<layer>_s<site>_r<rank>.f32` (x^T x and the row count), written at shutdown; `tests/tools/hess_check.py` checks a
+--seq 2048` replays plain text. GLM and DeepSeek with a prefill window and `max_slots` above 1 replay the sessions packed, one a slot, each window
+filled with their next chunks (a window's chunks either all count or all run without adding), so a streamed expert is read once a window rather than
+once a session, and a session is cut at `max_seq`. Files are `L<layer>_s<site>_r<rank>.f32` (x^T x and the row count), written at shutdown; `tests/tools/hess_check.py` checks a
 directory (symmetric, positive diagonal, one row count). Layer slices (`hessian_layers`) keep the accumulators beside the weights. Sites per layer:
 
 | Model | Sites |
 |---|---|
 | Qwen3.5-family dense (`qwen3_5`) | 0 attention input (q / k / v, or `in_proj_qkv` and `in_proj_z` of a linear-attention layer), 1 MLP input, 2 `o_proj` / `out_proj` input (per rank), 3 `down_proj` input (per rank); layer 0 site 4 the LM head input |
 | Flash-Next (`qwen4_exp`) | 0 attention / GDN input (with the QSA indexer's `index_qk_proj`), 1 MLP input (routed experts' and shared expert's gate / up), 2 `o_proj` / `out_proj` input (per rank), 3 the shared expert's down input; layer 0 site 4 the LM head input; with `ENGINE_CALIB_MTP=1` the MTP head runs after every forward on the same rows and its block is written as layer 48 (the five sites of a decoder layer) and its input projections as layer 49 (site 0 `fc_embedding`, site 1 `fc_hidden`) |
+| DeepSeek-V4.1 (`deepseek_v41`) | 0 attention input (`wq_a`, `wkv`), 1 FFN input (the shared and routed experts' `w1` / `w3`), 2 `wo_b` input (per rank), 3 the shared expert's `w2` input, 4 `q_norm`'s output (`wq_b`), 5 `engram.wkv` input (layers 1 and 14), 6 + g the input of `wo_a`'s output group g (`attn.wo_a.slice.<g>`, on the rank that holds the group); layer 40 site 0 the head input; the replicated sites live on rank `layer % tp` and are written as `_r0` |
 | GLM (`glm5_next`) | 0 attention input (`qkv_proj`, `q_a_proj`, `kv_a_proj_with_mqa`), 1 FFN input, 2 `o_proj` input (per rank), 3 the shared expert's down input (layers 0 to 2: the dense MLP's), 4 the q-lora norm output (`q_b_proj` and `indexer.wq_b`); layer 0 site 5 the LM head input; the replicated sites live on rank `layer % tp` and are written as `_r0` |
 
 The routed experts' gate and up projections share the block-input site (every expert sees every row); their down projections need each expert's own activations,
@@ -288,7 +291,7 @@ calibration mixed by their token counts; `tests/tools/hess_merge.py --out DIR --
 
 ### volta_quantize
 
-`volta_quantize --src <original> --template <EXL3 directory> --out <dir> [--hess <capture dir>] [--route <route dump>] [--order volta|stock] [--devices 0,1,2,3]
+`volta_quantize --src <original> [--template <EXL3 directory> | --widths FILE [--codebook mul1|mcg|3inst]] --out <dir> [--hess <capture dir>] [--route <route dump>] [--order volta|stock] [--devices 0,1,2,3]
 [--only A,B] [--skip A,B] [--bits B] [--widths FILE] [--only-widths] [--ranks 4] [--route-rows N] [--budget-mb 8192] [--seed N] [--sigma-reg S]
 [--no-scaled-hessian] [--affinity-eps E] [--ldl-metric] [--open-trellis] [--tile-gain] [--scale-search full|light|hint] [--workers 1] [--redo] [--plan]
 [--no-assemble]` quantizes a checkpoint on the GPUs.
@@ -298,6 +301,13 @@ calibration mixed by their token counts; `tests/tools/hess_merge.py --out DIR --
   `--plan` lists what would be done without a GPU. The original's tensors are read as BF16, FP16, FP32 or FP8 E4M3 with block scales
   (`weight_scale_inv`), from fused experts (`experts.gate_up_proj`, `experts.down_proj`), and GLM's fused `qkv_proj` from `q_proj`, `k_proj` and
   `v_proj`; a tensor the original lacks or shapes differently (the vision tower's padded widths) stays as the template has it.
+* **Without a template** (DeepSeek-V4.1): the tensors the model's loader reads as EXL3 are the candidates (the attention projections, `wo_a` cut into
+  its output groups' slices `attn.wo_a.slice.<g>`, the shared and routed experts, `engram.wkv` and `head`), each quantized at the width of the first
+  `--widths` pattern its name matches (or `--bits`; neither: kept as the original has it) with `--codebook` (mul1 by default). The output is the
+  original's directory with each quantized tensor's `.weight` and `.scale` replaced by its trellis, scales, companions and codebook flag; a shard with
+  nothing quantized is linked, and one that is mostly something else (the Engram tables beside `engram.wkv`) stays linked with its quantized tensors
+  in `<shard>.exl3.safetensors`, which the index lists for them. The original's E8M0 block scales (`.scale`, MXFP4 experts and FP8 32 x 32) and
+  row bands of a tensor (`<X>.slice.<g>`) are read as the source.
 * **Hessians.** `--hess` is a capture directory of `test_ppl --calibrate` (`hessian_dir`), mapped to the tensors by the model's sites (above;
   `--ranks` the capture's rank count); the row-parallel inputs' per-rank files form a block diagonal. A routed expert's down projection takes the
   Hessian of its own activation (the model's SwiGLU, with GLM's limit) over the rows of the route dump (`--route`; `--route-rows` caps the rows per

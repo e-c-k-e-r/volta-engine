@@ -149,9 +149,9 @@ void ExpertTier::stage_init( pod::MemoryArena& device ) {
 	for ( int i = 0; i < bufs; ++i ) stage_buf[i] = static_cast<uint8_t*>( engine::core::arena_alloc( device, static_cast<size_t>( cold_max ) * slot_bytes, 256 ) );
 	if ( bufs == 1 ) stage_buf[1] = stage_buf[0];
 	for ( Layer& l : layers ) {
-		// The pointer table of the layer's experts: trellis 9 pointer rows, NVFP4 6 pointer rows then 3 rows of float global scales, FP8 6 pointer rows
+		// The pointer table of the layer's experts: trellis 9 pointer rows, NVFP4 6 pointer rows then 3 rows of float global scales, FP8 / MXFP4 6 pointer rows
 		const size_t table_bytes = l.mw->type == pod::QuantType::NVFP4 ? 6 * static_cast<size_t>( experts ) * sizeof( void* ) + 3 * static_cast<size_t>( experts ) * sizeof( float )
-		                         : l.mw->type == pod::QuantType::FP8   ? 6 * static_cast<size_t>( experts ) * sizeof( void* )
+		                         : l.mw->type == pod::QuantType::FP8 || l.mw->type == pod::QuantType::MXFP4 ? 6 * static_cast<size_t>( experts ) * sizeof( void* )
 		                         : l.mw->type == pod::QuantType::GGUF  ? 3 * static_cast<size_t>( experts ) * sizeof( void* )
 		                                                              : 9 * static_cast<size_t>( experts ) * sizeof( void* );
 		l.staged_dev = engine::core::arena_alloc( device, 9 * static_cast<size_t>( experts ) * sizeof( void* ), 256 );
@@ -180,7 +180,7 @@ void ExpertTier::stage_prefetch( int layer, cudaStream_t stream ) {
 	if ( l.built != l.version ) {
 		// Gate, up and down code pointers (trellis rows 0, 3, 6 of the table; NVFP4 and FP8 rows 0, 2, 4, the scales being rows 1, 3, 5): resident experts keep their
 		// slots, cold ones go to their place in the stage buffer
-		const int row_step = l.mw->type == pod::QuantType::NVFP4 || l.mw->type == pod::QuantType::FP8 ? 2 : l.mw->type == pod::QuantType::GGUF ? 1 : 3;
+		const int row_step = l.mw->type == pod::QuantType::NVFP4 || l.mw->type == pod::QuantType::FP8 || l.mw->type == pod::QuantType::MXFP4 ? 2 : l.mw->type == pod::QuantType::GGUF ? 1 : 3;
 		std::vector<const void*> row( experts );
 		std::vector<int> rank( experts, -1 );
 		for ( size_t k = 0; k < cold.size(); ++k ) rank[cold[k]] = static_cast<int>( k );
@@ -406,7 +406,7 @@ int ExpertTier::rebalance( int layer, cudaStream_t stream ) {
 		l.owner[slot] = hot;
 		// Point the kernels' tables at the new homes (gate, up, down codes: rows 0, 3, 6 of the trellis 9 x E pointer table, rows 0, 2, 4 of the
 		// NVFP4 or FP8 6 x E table, where the scales are the rows between)
-		const int row_step = l.mw->type == pod::QuantType::NVFP4 || l.mw->type == pod::QuantType::FP8 ? 2 : l.mw->type == pod::QuantType::GGUF ? 1 : 3;
+		const int row_step = l.mw->type == pod::QuantType::NVFP4 || l.mw->type == pod::QuantType::FP8 || l.mw->type == pod::QuantType::MXFP4 ? 2 : l.mw->type == pod::QuantType::GGUF ? 1 : 3;
 		const void* ptrs_hot[3], *ptrs_cold[3];
 		size_t off = 0;
 		for ( int p = 0; p < 3; ++p ) {

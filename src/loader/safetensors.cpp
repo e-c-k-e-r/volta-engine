@@ -1217,7 +1217,7 @@ size_t SafeTensorsRepo::trellis_bytes( const char* base_name ) const {
 		// a GGUF weight: its blocks are the codes; an FP8 one: its bytes
 		std::snprintf( name_buf, sizeof( name_buf ), "%s.weight", base_name );
 		meta = find( name_buf );
-		if ( meta == nullptr || ( meta->dtype != pod::DType::GGUF && !fp8_block_weight( base_name ) ) ) return 0;
+		if ( meta == nullptr || ( meta->dtype != pod::DType::GGUF && !fp8_block_weight( base_name ) && !mxfp4_weight( base_name ) ) ) return 0;
 	}
 	return static_cast<size_t>( meta->size_bytes );
 }
@@ -1254,6 +1254,52 @@ bool SafeTensorsRepo::fp8_block_weight( const char* base_name ) const {
 	const pod::SafeTensorMeta* s = find( name_buf );
 	return s != nullptr && s->ndim == 2 && ( s->dtype == pod::DType::FP32 || s->dtype == pod::DType::BF16 ) && s->shape[0] == ( w->shape[0] + 127 ) / 128 &&
 		s->shape[1] == ( w->shape[1] + 127 ) / 128;
+}
+
+bool SafeTensorsRepo::mxfp4_weight( const char* base_name ) const {
+	char name_buf[512];
+	std::snprintf( name_buf, sizeof( name_buf ), "%s.weight", base_name );
+	const pod::SafeTensorMeta* w = find( name_buf );
+	if ( w == nullptr || w->dtype != pod::DType::INT8 || w->ndim != 2 ) return false;
+	std::snprintf( name_buf, sizeof( name_buf ), "%s.scale", base_name );
+	const pod::SafeTensorMeta* s = find( name_buf );
+	return s != nullptr && s->dtype == pod::DType::UINT8 && s->ndim == 2 && s->shape[0] == w->shape[0] && static_cast<int64_t>( s->shape[1] ) * 16 == w->shape[1];
+}
+
+pod::LinearWeight SafeTensorsRepo::load_mxfp4( const char* base_name, pod::MemoryArena& arena, int slice_dim, int begin, int count, backend::stream_t stream,
+	pod::MemoryArena* code_arena ) {
+	if ( !mxfp4_weight( base_name ) ) return pod::LinearWeight{};
+	char wname[512], sname[512];
+	std::snprintf( wname, sizeof( wname ), "%s.weight", base_name );
+	std::snprintf( sname, sizeof( sname ), "%s.scale", base_name );
+	const pod::SafeTensorMeta* wm = find( wname );
+	const int n = wm->shape[0], k = 2 * wm->shape[1];
+	const bool rows = slice_dim == 1 && count >= 0, cols = slice_dim == 0 && count >= 0;
+	const int n0 = rows ? begin : 0, nl = rows ? count : n, k0 = cols ? begin : 0, kl = cols ? count : k;
+	ENGINE_ASSERT( n0 >= 0 && nl > 0 && n0 + nl <= n && k0 >= 0 && kl > 0 && k0 + kl <= k && k0 % 32 == 0 && kl % 32 == 0,
+		"load_mxfp4: the range must be whole 32-value blocks inside the weight" );
+	pod::MemoryArena& ca = code_arena ? *code_arena : arena;
+	void* codes = engine::core::arena_alloc( ca, static_cast<size_t>( nl ) * ( kl / 2 ), 256 );
+	void* scales = engine::core::arena_alloc( arena, static_cast<size_t>( nl ) * ( kl / 32 ), 256 );
+	ENGINE_ASSERT( codes != nullptr && scales != nullptr, "load_mxfp4: arena full" );
+	// rows [n0, n0 + nl) of a [n, row_bytes] byte tensor, each from byte off for len bytes
+	auto copy_rows = [&]( void* dst, const uint8_t* src, size_t row_bytes, size_t off, size_t len ) {
+		if ( len == row_bytes ) {
+			backend::memcpy_async( dst, src + static_cast<size_t>( n0 ) * row_bytes, static_cast<size_t>( nl ) * len, backend::Copy::Auto, stream );
+			backend::stream_sync( stream );
+			return;
+		}
+		std::vector<uint8_t> h( static_cast<size_t>( nl ) * len );
+		for ( int r = 0; r < nl; ++r ) std::memcpy( h.data() + static_cast<size_t>( r ) * len, src + static_cast<size_t>( n0 + r ) * row_bytes + off, len );
+		backend::memcpy_async( dst, h.data(), h.size(), backend::Copy::Auto, stream );
+		backend::stream_sync( stream );
+	};
+	const uint8_t* q = static_cast<const uint8_t*>( cpu_data( wname ) );
+	const uint8_t* s = static_cast<const uint8_t*>( cpu_data( sname ) );
+	ENGINE_ASSERT( q != nullptr && s != nullptr, "load_mxfp4: no CPU data for the codes or the scales" );
+	if ( !ca.stream_skip ) copy_rows( codes, q, static_cast<size_t>( k / 2 ), static_cast<size_t>( k0 / 2 ), static_cast<size_t>( kl / 2 ) );
+	copy_rows( scales, s, static_cast<size_t>( k / 32 ), static_cast<size_t>( k0 / 32 ), static_cast<size_t>( kl / 32 ) );
+	return pod::LinearWeight::make_mxfp4( pod::make_tensor_2d( codes, pod::DType::UINT8, kl / 2, nl ), pod::make_tensor_2d( scales, pod::DType::UINT8, nl, kl / 32 ) );
 }
 
 const pod::SafeTensorMeta* SafeTensorsRepo::fp8_float_view( const char* name, const pod::SafeTensorMeta* meta, FloatView& hold ) const {

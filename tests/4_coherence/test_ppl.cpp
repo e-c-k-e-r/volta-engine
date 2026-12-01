@@ -20,7 +20,7 @@
 //   not trained on system and user text, whose loss is meaningless, so only the tokens between <|im_start|>assistant and <|im_end|> after the shared prefix are scored); --select hold takes every 10th session in name order, train the rest
 //   test_ppl --model qwen4_exp --qbench qbench_prompts.md [--chunk C]   scores only the response tokens of each traced row (input as context), the
 //   quantity the checkpoint's model card reports as PPL
-// --model: qwen3_5 (the default), qwen4_exp, glm5_next or gemma4 for that family's test checkpoint (tests/models.env), or a checkpoint directory.
+// --model: qwen3_5 (the default), qwen4_exp, glm5_next, deepseek_v41 or gemma4 for that family's test checkpoint (tests/models.env), or a checkpoint directory.
 // The default text is the docs/ folder concatenated; ids never include special tokens (but Gemma 4's <bos> first).
 #include "engine/runtime/test_driver.h"
 #include "engine/loader/tokenizer.h"
@@ -102,13 +102,15 @@ int main( int argc, char** argv ) {
 		else if ( !std::strcmp( argv[i], "--stride" ) && i + 1 < argc ) stride = std::max( 1, std::atoi( argv[++i] ) );
 	}
 	const test::TestModel tm = test::model_arg( argc, argv, "qwen3_5" );
-	ENGINE_ASSERT( tm.is( "qwen3_5" ) || tm.is( "qwen4_exp" ) || tm.is( "glm5_next" ) || tm.is( "gemma4" ), "test_ppl: --model qwen3_5, qwen4_exp, glm5_next or gemma4" );
-	const bool glm = tm.is( "glm5_next" ), flash = tm.is( "qwen4_exp" );
+	ENGINE_ASSERT( tm.is( "qwen3_5" ) || tm.is( "qwen4_exp" ) || tm.is( "glm5_next" ) || tm.is( "deepseek_v41" ) || tm.is( "gemma4" ),
+		"test_ppl: --model qwen3_5, qwen4_exp, glm5_next, deepseek_v41 or gemma4" );
+	const bool glm = tm.is( "glm5_next" ), flash = tm.is( "qwen4_exp" ), ds = tm.is( "deepseek_v41" );
+	const bool layered = glm || ds;   // a prefill window of chunks layer by layer, every row's logits kept up to glm_logit_rows
 	// --calibrate with ENGINE_CALIB_MTP set (Flash-Next): the MTP head runs after every forward on the same rows (hidden stack of position p with the token
 	// of p + 1), so ENGINE_HESSIAN_DIR also collects the head's sites (layers 48 and 49 of the file names); the head keeps its own KV like in serving
 	const bool mtp_calib = calibrate && flash && std::getenv( "ENGINE_CALIB_MTP" ) != nullptr;
 	if ( mtp_calib ) setenv( "ENGINE_SPECULATOR", "mtp", 1 );
-	if ( !calibrate && prompts_dir.empty() && chunk > pod::MAX_BATCH && !flash && !( glm && engine::runtime::options().glm_logit_rows >= chunk ) ) {
+	if ( !calibrate && prompts_dir.empty() && chunk > pod::MAX_BATCH && !flash && !( layered && engine::runtime::options().glm_logit_rows >= chunk ) ) {
 		// (Flash-Next gathers the logits of any chunk, GLM those of glm_logit_rows rows)
 		std::printf( "[test_ppl] chunk %d clamped to %d: the gathered logits hold a decode batch (--calibrate reads none and takes any chunk; GLM: set glm_logit_rows)\n", chunk, pod::MAX_BATCH );
 		chunk = pod::MAX_BATCH;
@@ -185,10 +187,248 @@ int main( int argc, char** argv ) {
 			PosBins sess_bins;
 			sess_bins.init( bin_edges );
 			// GLM's turns are <|assistant|> ... up to the next role tag (<|user|>, <|observation|> or <|system|>, which the model emits to end its turn); Qwen's are <|im_start|>assistant\n ... <|im_end|>
-			const std::vector<int> open_assistant = tok.encode( glm ? "<|assistant|>" : "<|im_start|>assistant\n", false );
+			const std::vector<int> open_assistant = tok.encode( glm ? "<|assistant|>" : ds ? "<｜Assistant｜>" : "<|im_start|>assistant\n", false );
 			std::vector<int> turn_end;
-			if ( glm ) { for ( const char* t : { "<|user|>", "<|observation|>", "<|system|>" } ) { const std::vector<int> e = tok.encode( t, false ); ENGINE_ASSERT( e.size() == 1, "test_ppl: a GLM role tag is not one token" ); turn_end.push_back( e[0] ); } }
+			if ( ds ) { for ( const char* t : { "<｜end▁of▁sentence｜>", "<｜User｜>" } ) turn_end.push_back( tok.get_special_token( t ) ); }
+			else if ( glm ) { for ( const char* t : { "<|user|>", "<|observation|>", "<|system|>" } ) { const std::vector<int> e = tok.encode( t, false ); ENGINE_ASSERT( e.size() == 1, "test_ppl: a GLM role tag is not one token" ); turn_end.push_back( e[0] ); } }
 			else turn_end.push_back( tok.im_end_id() );
+			// GLM / DeepSeek with a prefill window, several slots and glm_logit_rows over a window: the sessions packed one a slot, every window's
+			// chunks with all their logits (a streamed expert is read once a window), each row's NLL on the device where the logits are
+			const int sw = std::min( { mc.window_chunks(), engine::runtime::options().glm_logit_rows / std::max( chunk, 1 ), 16 } ),
+				ss = std::min( engine::runtime::options().max_slots, 16 );
+#if defined( ENGINE_BACKEND_CUDA ) && ENGINE_BACKEND_CUDA == 1
+			if ( layered && sw > 1 && ss > 1 && chunk > pod::MAX_BATCH ) {
+				std::vector<std::vector<char>> mask( all_ids.size() );
+				for ( size_t si = 0; si < all_ids.size(); ++si ) {
+					const std::vector<int>& ids = all_ids[si];
+					mask[si].assign( ids.size(), 0 );
+					bool inside = false;
+					for ( size_t j = 0; j < ids.size(); ++j ) {
+						if ( inside ) {
+							mask[si][j] = 1;
+							if ( std::find( turn_end.begin(), turn_end.end(), ids[j] ) != turn_end.end() ) inside = false;
+						}
+						else if ( j + open_assistant.size() <= ids.size() && std::equal( open_assistant.begin(), open_assistant.end(), ids.begin() + j ) ) {
+							inside = true;
+							j += open_assistant.size() - 1;
+						}
+					}
+				}
+				const size_t cap = static_cast<size_t>( mc.metadata().max_seq_len );
+				std::vector<double> s_tot( all_ids.size(), 0.0 );
+				std::vector<long> s_n( all_ids.size(), 0 );
+				std::vector<size_t> s_off( all_ids.size(), 0 );
+				std::vector<int> slot_of( ss, -1 );
+				size_t next = 0;
+				auto take = [&]( int k ) {
+					slot_of[k] = next < all_ids.size() ? static_cast<int>( next++ ) : -1;
+					if ( slot_of[k] >= 0 ) mc.reset_slot( k );
+				};
+				for ( int k = 0; k < ss; ++k ) take( k );
+				const size_t R = static_cast<size_t>( sw ) * chunk;
+				int* d_tgt = static_cast<int*>( backend::device_malloc( R * sizeof( int ) ) );
+				float* d_nll = static_cast<float*>( backend::device_malloc( R * sizeof( float ) ) );
+				// --topk-out: the model's top entries of every scored row, per session in position order (a teacher file of the scored turns:
+				// int32 magic 'KTPS', sessions, K, then per session int32 rows and per row K ids, K probabilities, the mass outside them);
+				// --kl-teacher: such a file of the same sessions and settings, read back in the same order for KL, EAR and top-1 agreement
+				const int tk_out = topk_out.empty() ? 0 : std::min( topk, engine::modules::LogitRows::MAX_K );
+				std::vector<std::vector<int>> o_ids( all_ids.size() );
+				std::vector<std::vector<float>> o_p( all_ids.size() );
+				int tk_in = 0;
+				std::vector<std::vector<int>> t_ids( all_ids.size() );
+				std::vector<std::vector<float>> t_p( all_ids.size() );
+				std::vector<size_t> t_cur( all_ids.size(), 0 ), t_rows( all_ids.size(), 0 );
+				if ( !kl_teacher.empty() ) {
+					FILE* kf = std::fopen( kl_teacher.c_str(), "rb" );
+					ENGINE_ASSERT( kf != nullptr, "test_ppl: cannot read --kl-teacher" );
+					int hdr[3] = {};
+					ENGINE_ASSERT( std::fread( hdr, sizeof( int ), 3, kf ) == 3 && hdr[0] == 0x5350544b && hdr[1] == static_cast<int>( all_ids.size() ),
+						"test_ppl: --kl-teacher is not a teacher of these sessions (packed --prompts scoring writes them)" );
+					tk_in = hdr[2];
+					for ( size_t si = 0; si < all_ids.size(); ++si ) {
+						int rows = 0;
+						ENGINE_ASSERT( std::fread( &rows, sizeof( int ), 1, kf ) == 1, "test_ppl: --kl-teacher truncated" );
+						t_rows[si] = static_cast<size_t>( rows );
+						t_ids[si].resize( static_cast<size_t>( rows ) * tk_in );
+						t_p[si].resize( static_cast<size_t>( rows ) * ( tk_in + 1 ) );
+						for ( int r = 0; r < rows; ++r )
+							ENGINE_ASSERT( std::fread( t_ids[si].data() + static_cast<size_t>( r ) * tk_in, sizeof( int ), tk_in, kf ) == static_cast<size_t>( tk_in ) &&
+								std::fread( t_p[si].data() + static_cast<size_t>( r ) * ( tk_in + 1 ), sizeof( float ), tk_in + 1, kf ) == static_cast<size_t>( tk_in + 1 ),
+								"test_ppl: --kl-teacher truncated" );
+					}
+					std::fclose( kf );
+				}
+				const size_t KM = static_cast<size_t>( std::max( tk_out, tk_in ) );
+				auto dalloc = [&]( size_t bytes ) { return backend::device_malloc( std::max<size_t>( bytes, 16 ) ); };
+				int* d_ids = static_cast<int*>( dalloc( R * tk_out * sizeof( int ) ) );
+				float* d_p = static_cast<float*>( dalloc( R * tk_out * sizeof( float ) ) );
+				float* d_tail = static_cast<float*>( dalloc( R * sizeof( float ) ) );
+				int* d_tids = static_cast<int*>( dalloc( R * tk_in * sizeof( int ) ) );
+				float* d_tp = static_cast<float*>( dalloc( R * tk_in * sizeof( float ) ) );
+				float* d_ttail = static_cast<float*>( dalloc( R * sizeof( float ) ) );
+				float* d_kl = static_cast<float*>( dalloc( R * sizeof( float ) ) );
+				float* d_ear = static_cast<float*>( dalloc( R * 2 * sizeof( float ) ) );
+				int* d_top = static_cast<int*>( dalloc( R * sizeof( int ) ) );
+				(void) KM;
+				double kl_sum = 0.0, ear_sum = 0.0, ear_hi_sum = 0.0;
+				long kl_n = 0, top1_n = 0;
+				std::printf( "[*] packed scoring: %d sessions at a time, %d chunks of %d rows a window\n", ss, sw, chunk );
+				// the rows of a forward: (session, position) of each, in the order the logits come back
+				std::vector<std::pair<int, size_t>> who;
+				auto score = [&]( int rows ) {
+					std::vector<int> tgt( rows );
+					for ( int r = 0; r < rows; ++r ) {
+						const int si = who[r].first;
+						const size_t p = who[r].second;
+						const std::vector<int>& ids = all_ids[si];
+						tgt[r] = p + 1 < ids.size() && p + 1 < cap && p + 1 >= skip && mask[si][p + 1] ? ids[p + 1] : -1;
+					}
+					backend::stream_t ls = nullptr;
+					const backend::half_t* dl = mc.device_logits( rows, &ls );
+					backend::memcpy_async( d_tgt, tgt.data(), rows * sizeof( int ), backend::Copy::H2D, ls );
+					// the teacher's entries of the scored rows, in their sessions' order (rows without a target get empty ones)
+					std::vector<int> h_tids( static_cast<size_t>( rows ) * tk_in, 0 );
+					std::vector<float> h_tp( static_cast<size_t>( rows ) * tk_in, 0.0f ), h_ttail( rows, 1.0f );
+					if ( tk_in > 0 ) {
+						for ( int r = 0; r < rows; ++r ) {
+							if ( tgt[r] < 0 ) continue;
+							const int si = who[r].first;
+							const size_t c = t_cur[si]++;
+							ENGINE_ASSERT( c < t_rows[si], "test_ppl: --kl-teacher has fewer rows than this run scores (other settings?)" );
+							std::copy( t_ids[si].begin() + c * tk_in, t_ids[si].begin() + ( c + 1 ) * tk_in, h_tids.begin() + static_cast<size_t>( r ) * tk_in );
+							std::copy( t_p[si].begin() + c * ( tk_in + 1 ), t_p[si].begin() + c * ( tk_in + 1 ) + tk_in, h_tp.begin() + static_cast<size_t>( r ) * tk_in );
+							h_ttail[r] = t_p[si][c * ( tk_in + 1 ) + tk_in];
+						}
+						backend::memcpy_async( d_tids, h_tids.data(), h_tids.size() * sizeof( int ), backend::Copy::H2D, ls );
+						backend::memcpy_async( d_tp, h_tp.data(), h_tp.size() * sizeof( float ), backend::Copy::H2D, ls );
+						backend::memcpy_async( d_ttail, h_ttail.data(), h_ttail.size() * sizeof( float ), backend::Copy::H2D, ls );
+					}
+					engine::modules::LogitRows::score( dl, rows, V, d_tgt, tk_out, tk_out ? d_ids : nullptr, tk_out ? d_p : nullptr, tk_out ? d_tail : nullptr,
+						tk_in ? d_tids : nullptr, d_tp, d_ttail, tk_in, nullptr, d_nll, d_top, tk_in ? d_kl : nullptr, ls, tk_in ? d_ear : nullptr );
+					std::vector<float> h( rows ), h_kl( tk_in ? rows : 0 ), h_ear( tk_in ? 2 * rows : 0 ), h_tail( tk_out ? rows : 0 );
+					std::vector<int> h_top( rows ), h_ids( static_cast<size_t>( rows ) * tk_out );
+					std::vector<float> h_p( static_cast<size_t>( rows ) * tk_out );
+					backend::memcpy_async( h.data(), d_nll, rows * sizeof( float ), backend::Copy::D2H, ls );
+					backend::memcpy_async( h_top.data(), d_top, rows * sizeof( int ), backend::Copy::D2H, ls );
+					if ( tk_in ) {
+						backend::memcpy_async( h_kl.data(), d_kl, rows * sizeof( float ), backend::Copy::D2H, ls );
+						backend::memcpy_async( h_ear.data(), d_ear, 2 * rows * sizeof( float ), backend::Copy::D2H, ls );
+					}
+					if ( tk_out ) {
+						backend::memcpy_async( h_ids.data(), d_ids, h_ids.size() * sizeof( int ), backend::Copy::D2H, ls );
+						backend::memcpy_async( h_p.data(), d_p, h_p.size() * sizeof( float ), backend::Copy::D2H, ls );
+						backend::memcpy_async( h_tail.data(), d_tail, rows * sizeof( float ), backend::Copy::D2H, ls );
+					}
+					backend::stream_sync( ls );
+					for ( int r = 0; r < rows; ++r ) {
+						if ( tgt[r] < 0 ) continue;
+						const int si = who[r].first;
+						s_tot[si] += h[r];
+						++s_n[si];
+						sess_bins.add( static_cast<int>( who[r].second ), h[r] );
+						if ( tk_out ) {
+							o_ids[si].insert( o_ids[si].end(), h_ids.begin() + static_cast<size_t>( r ) * tk_out, h_ids.begin() + static_cast<size_t>( r + 1 ) * tk_out );
+							o_p[si].insert( o_p[si].end(), h_p.begin() + static_cast<size_t>( r ) * tk_out, h_p.begin() + static_cast<size_t>( r + 1 ) * tk_out );
+							o_p[si].push_back( h_tail[r] );
+						}
+						if ( tk_in ) {
+							kl_sum += h_kl[r];
+							ear_sum += h_ear[2 * static_cast<size_t>( r )];
+							ear_hi_sum += h_ear[2 * static_cast<size_t>( r ) + 1];
+							top1_n += h_top[r] == h_tids[static_cast<size_t>( r ) * tk_in];   // the teacher's entries are larger first
+							++kl_n;
+						}
+					}
+				};
+				for ( ;; ) {
+					pod::BatchRows w[16];
+					std::vector<int> toks;
+					who.clear();
+					int nw = 0;
+					std::vector<char> in_win( ss, 0 );   // a session with a chunk waiting in this window: its tail waits for the next one
+					for ( bool progress = true; progress && nw < sw; ) {
+						progress = false;
+						for ( int k = 0; k < ss && nw < sw; ++k ) {
+							const int si = slot_of[k];
+							if ( si < 0 ) continue;
+							const std::vector<int>& ids = all_ids[si];
+							const size_t len = std::min( ids.size(), cap );
+							if ( s_off[si] >= len ) continue;
+							const size_t off = s_off[si], end = std::min( len, off + static_cast<size_t>( chunk ) );
+							const int c = static_cast<int>( end - off );
+							if ( c <= pod::MAX_BATCH && in_win[k] ) continue;
+							if ( c <= pod::MAX_BATCH ) {
+								// a decode-sized piece runs and is scored on its own
+								who.clear();
+								for ( int r = 0; r < c; ++r ) who.emplace_back( si, off + r );
+								mc.forward( ids.data() + off, pod::BatchRows::causal( c, static_cast<int>( off ), k, pod::BatchRows::LOGITS_ALL ) );
+								score( c );
+								who.clear();
+								for ( int i = 0; i < nw; ++i ) for ( int r = 0; r < w[i].count; ++r ) who.emplace_back( slot_of[w[i].slot[0]], static_cast<size_t>( w[i].pos[r] ) );
+								s_off[si] = end;
+								progress = true;
+								continue;
+							}
+							w[nw++] = pod::BatchRows::causal( c, static_cast<int>( off ), k, pod::BatchRows::LOGITS_ALL );
+							in_win[k] = 1;
+							toks.insert( toks.end(), ids.begin() + off, ids.begin() + end );
+							for ( int r = 0; r < c; ++r ) who.emplace_back( si, off + r );
+							s_off[si] = end;
+							progress = true;
+						}
+					}
+					if ( nw > 0 ) {
+						if ( nw >= 2 ) mc.forward_window( toks.data(), w, nw );
+						else mc.forward( toks.data(), w[0] );
+						score( static_cast<int>( who.size() ) );
+					}
+					bool any = false;
+					for ( int k = 0; k < ss; ++k ) {
+						const int si = slot_of[k];
+						if ( si < 0 ) continue;
+						if ( s_off[si] >= std::min( all_ids[si].size(), cap ) ) {
+							std::printf( "[*] session %d: %zu tokens, %ld scored, NLL %.4f\n", si, all_ids[si].size(), s_n[si], s_n[si] ? s_tot[si] / s_n[si] : 0.0 );
+							take( k );
+						}
+						any = any || slot_of[k] >= 0;
+					}
+					if ( !any ) break;
+				}
+				for ( void* q : { static_cast<void*>( d_tgt ), static_cast<void*>( d_nll ), static_cast<void*>( d_ids ), static_cast<void*>( d_p ), static_cast<void*>( d_tail ),
+						 static_cast<void*>( d_tids ), static_cast<void*>( d_tp ), static_cast<void*>( d_ttail ), static_cast<void*>( d_kl ), static_cast<void*>( d_ear ),
+						 static_cast<void*>( d_top ) } )
+					backend::device_free( q );
+				for ( size_t si = 0; si < all_ids.size(); ++si ) {
+					total += s_tot[si];
+					n += s_n[si];
+					ENGINE_ASSERT( tk_in == 0 || t_cur[si] == t_rows[si], "test_ppl: --kl-teacher has more rows than this run scores (other settings?)" );
+				}
+				if ( tk_out ) {
+					FILE* of = std::fopen( topk_out.c_str(), "wb" );
+					ENGINE_ASSERT( of != nullptr, "test_ppl: cannot write --topk-out" );
+					const int hdr[3] = { 0x5350544b, static_cast<int>( all_ids.size() ), tk_out };
+					std::fwrite( hdr, sizeof( int ), 3, of );
+					for ( size_t si = 0; si < all_ids.size(); ++si ) {
+						const int rows = static_cast<int>( s_n[si] );
+						std::fwrite( &rows, sizeof( int ), 1, of );
+						for ( int r = 0; r < rows; ++r ) {
+							std::fwrite( o_ids[si].data() + static_cast<size_t>( r ) * tk_out, sizeof( int ), tk_out, of );
+							std::fwrite( o_p[si].data() + static_cast<size_t>( r ) * ( tk_out + 1 ), sizeof( float ), tk_out + 1, of );
+						}
+					}
+					std::fclose( of );
+					std::printf( "[*] teacher: top %d of %ld scored rows written to %s\n", tk_out, n, topk_out.c_str() );
+				}
+				if ( kl_n > 0 )
+					std::printf( "[*] against the teacher over %ld rows: KL %.5f, EAR %.4f (upper bound %.4f), top-1 agreement %.4f\n", kl_n, kl_sum / kl_n, ear_sum / kl_n,
+						ear_hi_sum / kl_n, static_cast<double>( top1_n ) / kl_n );
+				std::printf( "[*] %ld predicted tokens in %zu sessions (assistant turns only, after a prefix of %zu tokens): mean NLL %.4f, perplexity %.3f\n", n, all_ids.size(), skip,
+					total / std::max( n, 1L ), std::exp( total / std::max( n, 1L ) ) );
+				sess_bins.print( "NLL" );
+				mc.shutdown();
+				return 0;
+			}
+#endif
 			for ( size_t si = 0; si < all_ids.size(); ++si ) {
 				const std::vector<int>& ids = all_ids[si];
 				std::vector<char> in_assistant( ids.size(), 0 );   // target tokens that the model itself produced: the assistant turns, their <|im_end|> included
@@ -272,6 +512,105 @@ int main( int argc, char** argv ) {
 			}
 			std::printf( "[*] %ld predicted tokens in %zu sessions (assistant turns only, after a prefix of %zu tokens): mean NLL %.4f, perplexity %.3f\n", n, all_ids.size(), skip, total / std::max( n, 1L ), std::exp( total / std::max( n, 1L ) ) );
 			sess_bins.print( "NLL" );
+			mc.shutdown();
+			return 0;
+		}
+		// GLM / DeepSeek with a prefill window and several slots: sessions packed side by side, one a slot, every window filled with their next
+		// chunks (a streamed expert is read once a window, so short sessions no longer pay a whole pass each). A window's chunks share the capture
+		// flag: the prefix a session shares with an earlier one runs, uncounted, in windows of its own kind. A session is cut at a slot's length
+		const int pack_w = std::min( mc.window_chunks(), 16 ), pack_s = std::min( engine::runtime::options().max_slots, 16 );
+		if ( layered && !mtp_calib && pack_w > 1 && pack_s > 1 && chunk > pod::MAX_BATCH ) {
+			const size_t cap = static_cast<size_t>( mc.metadata().max_seq_len );
+			struct Job { std::vector<int> ids; size_t shared = 0, off = 0; };
+			size_t next_leaf = 0;
+			long planned = 0;
+			auto next_job = [&]( Job& j ) {
+				while ( next_leaf < leaves.size() && planned < n_tokens ) {
+					const std::string* text = leaves[next_leaf++];
+					j = Job{};
+					for ( size_t at = 0; at < text->size(); ) {
+						size_t end = std::min( text->size(), at + 4096 );
+						if ( end < text->size() ) {
+							const size_t nl = text->find( '\n', end );
+							end = nl == std::string::npos ? text->size() : nl + 1;
+						}
+						const std::vector<int> part = tok.encode( text->substr( at, end - at ), false );
+						j.ids.insert( j.ids.end(), part.begin(), part.end() );
+						at = end;
+					}
+					if ( cap > 0 && j.ids.size() > cap ) j.ids.resize( cap );
+					for ( const auto& d : done ) {
+						size_t k = 0;
+						while ( k < d.size() && k < j.ids.size() && d[k] == j.ids[k] ) ++k;
+						j.shared = std::max( j.shared, k );
+					}
+					if ( j.shared >= j.ids.size() ) continue;   // nothing of its own
+					planned += static_cast<long>( j.ids.size() - j.shared );
+					done.push_back( j.ids );
+					return true;
+				}
+				return false;
+			};
+			std::vector<Job> act( pack_s );
+			std::vector<char> live( pack_s, 0 );
+			for ( int k = 0; k < pack_s; ++k ) if ( next_job( act[k] ) ) { live[k] = 1; mc.reset_slot( k ); }
+			std::printf( "[*] packed replay: %d sessions at a time, %d chunks of %d rows a window\n", pack_s, pack_w, chunk );
+			size_t sessions = 0;
+			for ( ;; ) {
+				pod::BatchRows w[16];
+				std::vector<int> toks;
+				int n = 0, flag = -1, rows = 0;
+				std::vector<char> in_win( pack_s, 0 );   // a session with a chunk waiting in this window: its next piece waits for the next window
+				for ( bool progress = true; progress && n < pack_w; ) {
+					progress = false;
+					for ( int k = 0; k < pack_s && n < pack_w; ++k ) {
+						Job& j = act[k];
+						if ( !live[k] || j.off >= j.ids.size() ) continue;
+						size_t end = std::min( j.ids.size(), j.off + static_cast<size_t>( chunk ) );
+						const bool cnt = j.off >= j.shared;
+						if ( !cnt && end > j.shared ) end = j.shared;
+						const int c = static_cast<int>( end - j.off );
+						if ( c <= pod::MAX_BATCH && in_win[k] ) continue;
+						if ( c <= pod::MAX_BATCH ) {
+							// a decode-sized piece (a session's tail) runs on its own; the capture skips rows this few anyway
+							mc.set_hessian_capture( false );
+							mc.forward( j.ids.data() + j.off, pod::BatchRows::causal( c, static_cast<int>( j.off ), k, pod::BatchRows::LOGITS_NONE ) );
+							replayed += c;
+							j.off = end;
+							progress = true;
+							continue;
+						}
+						if ( flag < 0 ) flag = cnt ? 1 : 0;
+						else if ( ( flag == 1 ) != cnt ) continue;
+						w[n++] = pod::BatchRows::causal( c, static_cast<int>( j.off ), k, pod::BatchRows::LOGITS_NONE );
+						in_win[k] = 1;
+						toks.insert( toks.end(), j.ids.begin() + j.off, j.ids.begin() + end );
+						rows += c;
+						j.off = end;
+						progress = true;
+					}
+				}
+				if ( n > 0 ) {
+					mc.set_hessian_capture( flag == 1 );
+					if ( n >= 2 ) mc.forward_window( toks.data(), w, n );
+					else mc.forward( toks.data(), w[0] );
+					if ( flag == 1 ) counted += rows;
+					replayed += rows;
+				}
+				bool any = false;
+				for ( int k = 0; k < pack_s; ++k ) {
+					if ( !live[k] ) continue;
+					if ( act[k].off >= act[k].ids.size() ) {
+						++sessions;
+						std::printf( "[*] session %zu: %zu tokens, %zu shared; counted %ld, replayed %ld\n", sessions, act[k].ids.size(), act[k].shared, counted, replayed );
+						if ( next_job( act[k] ) ) mc.reset_slot( k );
+						else live[k] = 0;
+					}
+					any = any || live[k];
+				}
+				if ( !any ) break;
+			}
+			mc.set_hessian_capture( true );
 			mc.shutdown();
 			return 0;
 		}
@@ -449,6 +788,7 @@ int main( int argc, char** argv ) {
 		text.clear();
 	}
 	else if ( tm.is( "gemma4" ) ) ids.push_back( tok.get_special_token( "<bos>" ) );   // Gemma's text starts at its <bos>, without which it degrades
+	else if ( ds ) ids.push_back( tok.get_special_token( "<｜begin▁of▁sentence｜>" ) );   // DeepSeek's every sequence starts at its BOS
 	for ( size_t at = 0; at < text.size(); ) {
 		size_t end = std::min( text.size(), at + 4096 );
 		if ( end < text.size() ) {
@@ -472,7 +812,7 @@ int main( int argc, char** argv ) {
 	mc.reset_slot( 0 );
 	// GLM with a prefill window and glm_logit_rows for it: several chunks per forward, layer by layer (the routed experts of a layer read once
 	// per window: streamed experts are read from disk once per window instead of once per chunk), every row's logits kept
-	const int win = glm && chunk > pod::MAX_BATCH ? std::max( 1, std::min( { mc.window_chunks(), engine::runtime::options().glm_logit_rows / chunk, 16 } ) ) : 1;
+	const int win = layered && chunk > pod::MAX_BATCH ? std::max( 1, std::min( { mc.window_chunks(), engine::runtime::options().glm_logit_rows / chunk, 16 } ) ) : 1;
 	const int span = win * chunk;   // rows of one forward at most
 	if ( win > 1 ) std::printf( "[test_ppl] %d chunks of %d rows per forward (prefill window)\n", win, chunk );
 	std::vector<backend::half_t> logits( static_cast<size_t>( span ) * V );

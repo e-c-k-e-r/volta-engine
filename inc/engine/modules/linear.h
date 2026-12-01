@@ -15,7 +15,8 @@ enum class QuantType : uint8_t {
 	TRELLIS,
 	NVFP4,
 	FP8,     // the original block-scaled weight: w0 FP8 E4M3 [n, k] and w1 E8M0 scales [n / 32, k / 32] (DeepSeek-V4.1 SAGE packs, DSV4::linear_fp8), or F32 scales [n / 128, k / 128] (DeepSeek-V3-style checkpoints: FP8MoE experts)
-	GGUF     // a GGUF block type as stored in the file: w0 = n rows of k / elems blocks (bytes), gguf_type the block type, k and n in gguf_k / gguf_n
+	GGUF,    // a GGUF block type as stored in the file: w0 = n rows of k / elems blocks (bytes), gguf_type the block type, k and n in gguf_k / gguf_n
+	MXFP4    // the original e2m1 weight (DeepSeek-V4.1's routed experts): w0 codes [n, k / 2] (two a byte, the even value low), w1 E8M0 scales [n, k / 32] (FP4MoE experts)
 };
 
 struct LinearWeight {
@@ -80,6 +81,14 @@ struct LinearWeight {
 		lw.type = QuantType::FP8;
 		lw.w0 = codes;   // shape (k, n) like the FP16 form, the bytes laid out [n][k]
 		lw.w1 = scales;
+		return lw;
+	}
+
+	static LinearWeight make_mxfp4( const TensorView& codes, const TensorView& scales ) {
+		LinearWeight lw;
+		lw.type = QuantType::MXFP4;
+		lw.w0 = codes;   // shape (k / 2, n), the bytes laid out [n][k / 2]
+		lw.w1 = scales;  // [n, k / 32] E8M0 bytes
 		return lw;
 	}
 

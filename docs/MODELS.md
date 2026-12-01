@@ -234,6 +234,10 @@ build/volta_server --model-dir <gemma-4-E4B-it-Q4_0> --speculative --set tp=1 --
   * Packs that keep the original FP8 attention, shared-expert and indexer weights and quantize only the routed experts (each projection of an expert at
     its own width, 1 to 4 bits) load as they are: the FP8 tensors stay FP8 in device memory (`fp8_resident`), and a layer's experts run as one launch with a
     per-expert width table.
+  * The original (`deepseek-ai/DeepSeek-V4.1-Flash-1017`): FP8 E4M3 dense weights with E8M0 32 x 32 block scales, converted to FP16 at load, and
+    MXFP4 routed experts (e2m1 codes with an E8M0 scale per 32 values) kept as they are and decoded inside the expert GEMM (`FP4MoE`). When they do
+    not all fit (290 GB) whole experts go to the ranks' expert tiers, the rest in pinned host memory, or with `expert_stream` read from the
+    checkpoint before each layer: the teacher and calibration runs (`test_ppl`) of the engine's own quantization load it that way.
   * GGUF: llama.cpp's `deepseek41` conversions (such as `ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF`): a build's parts and the shared Engram file
     (`DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf`, linked as the build's next part) in one directory with the original `config.json` without its
     `quantization_config`, the tokenizer files and `engram_hash.bin`. The Engram rows are IQ4_NL blocks, decoded on the host.
@@ -258,6 +262,9 @@ build/volta_server --model-dir <gemma-4-E4B-it-Q4_0> --speculative --set tp=1 --
   image tokens route with the checkpoint's `bias_vl` and stay out of the Engram n-grams. The tower's memory comes out of rank 0's resident experts.
 * Prompts: the checkpoint's `encoding/encoding.py`, built in (no chat template): thinking and reasoning effort (low 50, medium 60, high 75, max 100),
   tools as DSML tool calls.
+* Calibration: `hessian_dir` captures the inputs of the attention projections (`wq_a` / `wkv`, `wq_b`, each `wo_a` group, `wo_b`), the shared and
+  routed experts (the FFN input, the shared expert's `w2`), `engram.wkv` and the head; `route_dump` (`route_dump_rows` caps the rows a layer) the
+  router's input rows and choices. A capture runs every row through every layer (`prefill_truncate` is off) with the shared expert whole on rank 0.
 * Defaults: `max_seq` 16384, `max_slots` 1. `configs/deepseek_v41.json` serves the 1.68 bpw EXL3 pack with the DSpark drafter (`dspark_conf` 0.7)
   and 576 image tokens:
 

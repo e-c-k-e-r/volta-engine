@@ -11,6 +11,7 @@
 #include "engine/modules/embedding.h"
 #include "engine/modules/dsv4.h"
 #include "engine/modules/gguf.h"
+#include "engine/modules/fp4_moe.h"
 #include "engine/modules/trellis_bits.h"
 #include "engine/spec/dflash.h"
 #include "engine/spec/tap_ring.h"
@@ -398,6 +399,7 @@ DeepseekV41Pipeline::DeepseekV41Pipeline() {
 
 DeepseekV41Pipeline::~DeepseekV41Pipeline() {
 	if ( eg_.fetcher.joinable() ) eg_.fetcher.join();
+	if ( hess_.on() ) hess_.dump( runtime::options().hessian_dir, rank_ );
 	// route counts of this rank's experts since the start (checkpoint ids) to expert_heat_file.r<rank>, for the next run's placement
 	const std::string& hf = runtime::options().expert_heat_file;
 	if ( hf.empty() || !weights_loaded_ ) return;
@@ -579,7 +581,8 @@ bool DeepseekV41Pipeline::init( int device_id, pod::MemoryArena& arena, engine::
 	cand_row_bytes_ = static_cast<size_t>( max_cap / config_.candidate_block );
 	// prefill truncation: from the first layer that reads the shared compressed KV of a ratio-1 source on, nothing a later row needs comes from an
 	// earlier row except that source's KV and index keys and each layer's window; it needs no KV source and no Engram layer after that layer
-	if ( runtime::options().prefill_truncate != 0 ) {
+	// (a calibration capture or a route dump needs every row in every layer)
+	if ( runtime::options().prefill_truncate != 0 && runtime::options().hessian_dir.empty() && runtime::options().route_dump.empty() ) {
 		const auto& cr = config_.compress_ratios;
 		int b = -1;
 		for ( int l = 0; l < config_.num_layers && b < 0; ++l ) if ( cr[l] == 1 ) b = l;
@@ -969,7 +972,9 @@ bool DeepseekV41Pipeline::load_weights( const char* model_dir, backend::stream_t
 		const auto* sh_meta = repo.find( ( p + "ffn.shared_experts.w2.weight" ).c_str() );
 		const bool sh_256 = ( sh_meta != nullptr && sh_meta->dtype == pod::DType::GGUF ) || repo.find( ( p + "ffn.shared_experts.w1.trellis" ).c_str() ) != nullptr;
 		const int span = sh_256 && config_.intermediate_size % 256 == 0 ? 256 : 128, spans = config_.intermediate_size / span;
-		const bool sh_slice = runtime::options().shared_slice && tp > 1 && ring_ != nullptr && config_.intermediate_size % span == 0 && spans >= tp;
+		// (a calibration capture keeps it whole on rank 0: its w2 input is one Hessian)
+		const bool sh_slice = runtime::options().shared_slice && runtime::options().hessian_dir.empty() && tp > 1 && ring_ != nullptr && config_.intermediate_size % span == 0 &&
+			spans >= tp;
 		if ( sh_slice || rank_ == 0 ) {
 			int s0 = 0, sn = spans;
 			if ( sh_slice ) {
@@ -1031,6 +1036,7 @@ bool DeepseekV41Pipeline::load_weights( const char* model_dir, backend::stream_t
 		took( kNorms );
 	}
 	if ( !load_engram( model_dir ) ) return false;
+	alloc_hessians( arena, stream );
 	if ( fp8_scratch_elems_ > 0 ) fp8_scratch_ = dev_alloc<backend::half_t>( arena, fp8_scratch_elems_, false );   // above 16 rows a dequantized copy of the weight in use
 	dense_bytes_ = arena.offset_bytes - bytes0;
 	if ( runtime::options().mem_log ) {
@@ -1088,12 +1094,25 @@ bool DeepseekV41Pipeline::load_experts( backend::stream_t stream ) {
 		// a GGUF conversion: every expert of a layer holds the same block types, whole experts on each rank
 		const auto* g0 = repo.find( ( p + "0.w1.weight" ).c_str() );
 		layers_[l].gguf_experts = g0 != nullptr && g0->dtype == pod::DType::GGUF;
-		if ( layers_[l].gguf_experts ) expert_span_ = 256;   // slices of whole GGUF blocks (every layer's experts are of one kind)
+		// the original checkpoint: MXFP4 experts (e2m1 codes, E8M0 scales per 32 values), run as they are stored (FP4MoE)
+		layers_[l].fp4_experts = !layers_[l].gguf_experts && repo.mxfp4_weight( ( p + "0.w1" ).c_str() );
+		const bool raw = layers_[l].gguf_experts || layers_[l].fp4_experts;
+		if ( raw ) expert_span_ = 256;   // slices of whole GGUF blocks / FP4MoE steps (every layer's experts are of one kind)
 		if ( l == 0 && shard_auto_ ) {
-			expert_tp_ = layers_[0].gguf_experts;
-			if ( rank_ == 0 ) LOG_INFO( "[deepseek_v41] expert_shard auto: %s\n", expert_tp_ ? "GGUF experts, a slice of every expert on each rank" : "EXL3 experts, whole experts dealt to the ranks" );
+			expert_tp_ = raw;
+			if ( layers_[0].fp4_experts ) {
+				// the original checkpoint: sharded when every expert fits the arena with its scales (a sixteenth of the codes), else whole experts in
+				// the expert tier (as GLM's FP8 original)
+				size_t slot = 0;
+				for ( const char* w : { "0.w1", "0.w3", "0.w2" } ) slot += repo.trellis_bytes( ( p + w ).c_str() );
+				const size_t want = static_cast<size_t>( L ) * E / tp * ( slot + slot / 16 ) + ( 1ull << 30 );
+				expert_tp_ = !engine::modules::ExpertTier::stream_mode() && want < arena.total_bytes - arena.offset_bytes;
+			}
+			if ( rank_ == 0 ) LOG_INFO( "[deepseek_v41] expert_shard auto: %s\n", layers_[0].gguf_experts ? "GGUF experts, a slice of every expert on each rank" :
+				!layers_[0].fp4_experts ? "EXL3 experts, whole experts dealt to the ranks" : expert_tp_ ? "MXFP4 experts, a slice of every expert on each rank" :
+				"MXFP4 experts that do not all fit, whole experts dealt to the ranks in the expert tier" );
 		}
-		for ( int e = 0; e < E && !layers_[l].gguf_experts; ++e ) {
+		for ( int e = 0; e < E && !raw; ++e ) {
 			// the widths of the three projections (a pack may give each its own): gate | up << 4 | down << 8, which orders and groups the experts
 			int sig = 0, sh = 0;
 			for ( const char* w : { ".w1", ".w3", ".w2" } ) {
@@ -1110,8 +1129,14 @@ bool DeepseekV41Pipeline::load_experts( backend::stream_t stream ) {
 			const int sig = 1 << 20 | type_of( ".w1" ) | type_of( ".w3" ) << 6 | type_of( ".w2" ) << 12;
 			for ( int e = 0; e < E; ++e ) bits[l][e] = sig;
 		}
+		if ( layers_[l].fp4_experts ) {
+			for ( int e = 0; e < E; ++e ) bits[l][e] = 2 << 20;   // one signature: the swap staging and the groups key on it
+		}
 		if ( layers_[l].gguf_experts && moe_scratch_.gguf_ws == nullptr ) {
 			moe_scratch_.gguf_ws = engine::core::arena_alloc( arena, engine::modules::MoEGguf::scratch_bytes( config_.top_k, H, config_.intermediate_size ), 256 );
+		}
+		if ( layers_[l].fp4_experts && moe_scratch_.fp4_ws == nullptr ) {
+			moe_scratch_.fp4_ws = engine::core::arena_alloc( arena, engine::modules::FP4MoE::scratch_bytes( config_.top_k, H, config_.intermediate_size ), 256 );
 		}
 		std::vector<std::vector<int>> per( tp );
 		if ( expert_tp_ ) {
@@ -1159,6 +1184,7 @@ bool DeepseekV41Pipeline::load_experts( backend::stream_t stream ) {
 			code_bytes += expert_bytes[l][e];
 		}
 	}
+	if ( layers_[0].fp4_experts && !expert_tp_ ) return load_experts_tier( stream, heat, missing );
 	// placement: as many expert codes on the device as the arena holds (the same share of every layer's bytes; the hottest experts first when the
 	// route counts are known), the rest in pinned host memory
 	// headroom kept free in the arena after the weights, for what the model allocates after the placement (the kernel modules' workspaces have
@@ -1167,6 +1193,10 @@ bool DeepseekV41Pipeline::load_experts( backend::stream_t stream ) {
 	size_t meta_bytes = 16ull << 20;   // tables, plus the suh / svh of EXL3 experts (GGUF blocks have none)
 	for ( int l = 0; l < L; ++l ) {
 		if ( layers_[l].gguf_experts ) continue;
+		if ( layers_[l].fp4_experts ) {   // the scales stay on the device for every expert (a sixteenth of the codes), as FP8's and NVFP4's
+			for ( int e : mine_[l] ) meta_bytes += expert_bytes[l][e] / 16 + 3 * 256;
+			continue;
+		}
 		meta_bytes += static_cast<size_t>( expert_tp_ ? E : per_rank ) * ( expert_tp_ ? 3 * H + 3 * ( config_.intermediate_size / tp + 128 ) : 3 * ( 2 * H + 2 * config_.intermediate_size ) ) * 2;
 	}
 	const size_t free_now = arena.total_bytes - arena.offset_bytes;
@@ -1269,7 +1299,7 @@ bool DeepseekV41Pipeline::load_experts( backend::stream_t stream ) {
 			g.spans = spans_of( mine_[l][j] );
 			g.mw = std::make_unique<pod::MoELayerWeights>();
 			auto& mw = *g.mw;
-			mw.type = lw.gguf_experts ? pod::QuantType::GGUF : pod::QuantType::TRELLIS;
+			mw.type = lw.gguf_experts ? pod::QuantType::GGUF : lw.fp4_experts ? pod::QuantType::MXFP4 : pod::QuantType::TRELLIS;
 			mw.num_local_experts = g.count;
 			mw.num_experts = config_.num_experts;
 			mw.host_experts = layer_cold;
@@ -1278,6 +1308,18 @@ bool DeepseekV41Pipeline::load_experts( backend::stream_t stream ) {
 				const int e = mine_[l][j + i];
 				const std::string b = p + std::to_string( e );
 				pod::MemoryArena* codes = res[e] ? nullptr : &host_arena_;
+				if ( lw.fp4_experts ) {
+					// w1 / w3: this rank's output rows, w2: its input columns, in whole 256-wide spans; the codes of a cold expert in host memory
+					int s0 = 0, sn = -1;
+					if ( expert_tp_ ) expert_slice( e, rank_, &s0, &sn );
+					const int b0 = s0 * expert_span_, bn = expert_tp_ ? sn * expert_span_ : -1;
+					mw.gate[i] = repo.load_mxfp4( ( b + ".w1" ).c_str(), arena, 1, b0, bn, stream, codes );
+					mw.up[i] = repo.load_mxfp4( ( b + ".w3" ).c_str(), arena, 1, b0, bn, stream, codes );
+					mw.down[i] = repo.load_mxfp4( ( b + ".w2" ).c_str(), arena, 0, b0, bn, stream, codes );
+					need( mw.gate[i].is_valid() && mw.up[i].is_valid() && mw.down[i].is_valid(), b );
+					if ( codes ) on_host += expert_bytes[l][e];
+					continue;
+				}
 				if ( lw.gguf_experts ) {
 					if ( expert_tp_ ) {
 						// w1 / w3: this rank's output rows, w2: its input columns, in whole 256-wide blocks
@@ -1409,6 +1451,96 @@ void DeepseekV41Pipeline::expert_slice( int expert, int rank, int* begin, int* s
 	*spans = width( rank );
 }
 
+bool DeepseekV41Pipeline::load_experts_tier( backend::stream_t stream, const std::vector<uint64_t>& heat, int missing ) {
+	using engine::modules::ExpertTier;
+	auto& repo = *repo_;
+	auto& arena = *arena_;
+	const int L = config_.num_layers, E = config_.num_experts, tp = config_.tp_size, per_rank = E / tp;
+	auto need = [&]( bool ok, const std::string& what ) { if ( !ok ) { LOG_ERROR( "[RANK %d] MISSING: %s\n", rank_, what.c_str() ); ++missing; } };
+	static const char* const kParts[3] = { ".w1", ".w3", ".w2" };
+	size_t bytes[3] = {};
+	for ( int q = 0; q < 3; ++q ) bytes[q] = repo.trellis_bytes( ( std::string( "layers.0.ffn.experts.0" ) + kParts[q] ).c_str() );
+	const size_t slot = bytes[0] + bytes[1] + bytes[2];
+	// the resident share r of every layer's experts: L r slots per expert plus one layer's cold experts in the prefill staging, within the arena that
+	// is left after every local expert's scales (a sixteenth of its codes), the pointer tables and counters, the vision tower's reserve and a margin
+	if ( rank_ == 0 ) vision_reserve_ = DeepseekV41VisionTower::arena_bytes( model_dir_.c_str(), runtime::options().max_image_tokens );
+	const size_t free_now = arena.total_bytes - arena.offset_bytes;
+	const size_t fixed = static_cast<size_t>( L ) * per_rank * ( slot / 16 + 3 * 512 + 16 * sizeof( void* ) ) + vision_reserve_ + ( 256ull << 20 );
+	// expert_cache in (0, 1) asks for a share; it is capped at what fits
+	const double left = free_now > fixed ? static_cast<double>( free_now - fixed ) : 0.0, layer_bytes = static_cast<double>( per_rank ) * slot;
+	const double fit = std::max( 0.0, std::min( 1.0, ( left - layer_bytes ) / ( layer_bytes * std::max( 1, L - 1 ) ) ) );
+	double frac = ExpertTier::resident_fraction();
+	if ( !( frac > 0.0 && frac < 1.0 ) ) frac = fit;
+	else if ( frac > fit ) {
+		if ( rank_ == 0 ) LOG_INFO( "[deepseek_v41] expert_cache %.3f does not fit: %.3f of the routed experts resident\n", frac, fit );
+		frac = fit;
+	}
+	const int resident = all_ranks_min( std::max( 1, std::min( per_rank, static_cast<int>( frac * per_rank ) ) ), tp );
+	tier_.start( per_rank, static_cast<double>( resident ) / per_rank, bytes, rank_, tp, L, ExpertTier::stream_mode(), host_arena_ );
+	tier_.heat_path.clear();   // DeepSeek keeps expert_heat_file by checkpoint expert id: the resident sets come from its counts, and the tier writes none
+	tier_.seed.clear();
+	const size_t mark_experts = arena.offset_bytes;
+	for ( int l = 0; l < L; ++l ) {
+		auto& lw = layers_[l];
+		const std::string p = "layers." + std::to_string( l ) + ".ffn.experts.";
+		std::vector<int> set( per_rank );
+		std::iota( set.begin(), set.end(), 0 );
+		if ( !heat.empty() ) {
+			const uint64_t* h = heat.data() + static_cast<size_t>( l ) * E;
+			std::stable_sort( set.begin(), set.end(), [&]( int a, int b ) { return h[mine_[l][a]] > h[mine_[l][b]]; } );
+		}
+		set.resize( resident );
+		std::sort( set.begin(), set.end() );
+		DeepseekV41ExpertGroup g;
+		g.bits = 2 << 20;
+		g.first = rank_ * per_rank;
+		g.count = per_rank;
+		g.mw = std::make_unique<pod::MoELayerWeights>();
+		auto& mw = *g.mw;
+		mw.type = pod::QuantType::MXFP4;
+		mw.num_local_experts = per_rank;
+		mw.num_experts = E;
+		mw.top_k = config_.top_k;
+		tier_.add_layer( &mw, arena, host_arena_, set );
+		mw.host_experts = resident < per_rank;
+		lw.tier_layer = l;
+		for ( int i = 0; i < per_rank; ++i ) {
+			const std::string b = p + std::to_string( mine_[l][i] );
+			pod::LinearWeight* dst[3] = { &mw.gate[i], &mw.up[i], &mw.down[i] };
+			for ( int q = 0; q < 3; ++q ) {
+				pod::MemoryArena ca{};
+				tier_.code_arena( l, i, q, ca );
+				if ( ExpertTier::stream_mode() ) {
+					int fd = -1;
+					size_t off = 0, nb = 0;
+					ENGINE_ASSERT( repo.file_ref( ( b + kParts[q] + ".weight" ).c_str(), &fd, &off, &nb ), "DeepseekV41Pipeline: expert_stream: tensor not found" );
+					tier_.set_source( l, i, q, fd, off, nb );
+				}
+				*dst[q] = repo.load_mxfp4( ( b + kParts[q] ).c_str(), arena, 1, 0, -1, stream, &ca );
+			}
+			need( mw.gate[i].is_valid() && mw.up[i].is_valid() && mw.down[i].is_valid(), b );
+		}
+		engine::modules::MoE::init_device_ptrs( mw, arena, stream );
+		mw.heat = dev_alloc<uint32_t>( arena, per_rank );
+		g.resident.assign( per_rank, 0 );
+		for ( int i : set ) g.resident[i] = 1;
+		g.score.assign( per_rank, 0 );
+		lw.groups.push_back( std::move( g ) );
+	}
+	tier_.stage_init( arena );
+	if ( rank_ == 0 || missing > 0 || runtime::options().mem_log ) {
+		constexpr double G = 1073741824.0;
+		LOG_INFO( "[RANK %d] deepseek_v41 weights: dense %.2f GiB, MXFP4 experts in the tier: %d of %d per layer resident (%.2f GiB of codes and scales on the "
+			"device), %s, arena %.2f / %.2f GiB, missing %d\n", rank_, dense_bytes_ / G, resident, per_rank, ( arena.offset_bytes - mark_experts ) / G,
+			ExpertTier::stream_mode() ? "the others read from the checkpoint before each layer (expert_stream)" : "the others in pinned host memory",
+			arena.offset_bytes / G, arena.total_bytes / G, missing );
+	}
+	if ( auto_window_ ) alloc_window( arena, all_ranks_min( 1, tp ) );
+	backend::stream_sync( stream );
+	weights_loaded_ = missing == 0;
+	return weights_loaded_;
+}
+
 bool DeepseekV41Pipeline::rebalance_experts( backend::stream_t stream ) {
 	if ( !weights_loaded_ || !host_arena_.base_ptr ) return false;
 	backend::set_device( rank_ );
@@ -1449,6 +1581,7 @@ bool DeepseekV41Pipeline::rebalance_experts( backend::stream_t stream ) {
 		size_t spent = 0;
 		int done = 0;
 		for ( auto& g : groups ) {
+			if ( g.mw->type == pod::QuantType::MXFP4 ) continue;   // its swaps would move the codes alone (the table's scale rows stay): not taken
 			std::vector<uint64_t> eff( g.count );
 			for ( int i = 0; i < g.count; ++i ) {
 				const double t = static_cast<double>( heat_total_[static_cast<size_t>( l ) * E + mine_[l][g.first - first0 + i]] );
@@ -1735,6 +1868,7 @@ bool DeepseekV41Pipeline::inject_embeddings( const backend::half_t* host_rows, i
 }
 
 void DeepseekV41Pipeline::engram_project( const DeepseekV41LayerWeights& lw, int m, backend::stream_t stream ) {
+	hess_.accumulate( static_cast<int>( &lw - layers_.data() ), 5, e_rows_[lw.engram].data, static_cast<int>( e_rows_[lw.engram].shape[1] ), m, stream );
 	if ( !e_split_ ) {
 		engine::modules::Linear::forward( e_rows_[lw.engram], lw.e_wkv, e_kv_, stream );
 		return;
@@ -1755,7 +1889,8 @@ void DeepseekV41Pipeline::engram_project( const DeepseekV41LayerWeights& lw, int
 // The MoE scratch for a window of n chunks and the window's per-chunk buffers (the first chunk uses the forward's own)
 void DeepseekV41Pipeline::alloc_window( pod::MemoryArena& arena, int n, bool quiet ) {
 	const int R = pod::MAX_ROWS, H = config_.hidden_size;
-	void* const gguf_ws = moe_scratch_.gguf_ws;   // allocated with the experts
+	void* const gguf_ws = moe_scratch_.gguf_ws;   // allocated with the experts (their size does not depend on the rows)
+	void* const fp4_ws = moe_scratch_.fp4_ws;
 	window_ = n;
 	const size_t window_mark = arena.offset_bytes;
 	moe_scratch_ = engine::modules::MoE::alloc_scratch( arena, max_group_, config_.top_k, H, config_.intermediate_size, R * window_, false );
@@ -1780,6 +1915,7 @@ void DeepseekV41Pipeline::alloc_window( pod::MemoryArena& arena, int n, bool qui
 		if ( rank_ == 0 && !quiet ) LOG_INFO( "[deepseek_v41] prefill window of %d chunks: %.2f GiB per rank\n", window_, ( arena.offset_bytes - window_mark ) / 1073741824.0 );
 	}
 	moe_scratch_.gguf_ws = gguf_ws;
+	moe_scratch_.fp4_ws = fp4_ws;
 }
 
 void DeepseekV41Pipeline::set_rows( int m ) {
@@ -1892,7 +2028,10 @@ void DeepseekV41Pipeline::forward_window( const int* tokens, const pod::BatchRow
 	const pod::BatchRows& last = chunks[n - 1];
 	tap_floor_ = std::max( 0, last.pos[last.count - 1] - DSV4::WINDOW + 1 );
 	lm_mode_ = last.logits_mode;
-	last_rows_ = lm_mode_ == pod::BatchRows::LOGITS_NONE ? 0 : lm_mode_ == pod::BatchRows::LOGITS_LAST ? 1 : last.count;
+	// every chunk asking for every row's logits (a scoring pass): the head runs on each chunk into its rows of the logits, window order
+	bool all_rows = true;
+	for ( int c = 0; c < n; ++c ) all_rows = all_rows && chunks[c].logits_mode == pod::BatchRows::LOGITS_ALL;
+	last_rows_ = all_rows ? total : lm_mode_ == pod::BatchRows::LOGITS_NONE ? 0 : lm_mode_ == pod::BatchRows::LOGITS_LAST ? 1 : last.count;
 	ENGINE_ASSERT( last_rows_ <= logit_rows_, "DeepseekV41Pipeline::forward_window: more logit rows than the buffer holds" );
 
 	// embeddings, streams and Engram rows of every chunk (the hash history advances chunk by chunk)
@@ -1984,7 +2123,14 @@ void DeepseekV41Pipeline::forward_window( const int* tokens, const pod::BatchRow
 			unbind( c );
 		}
 	}
-	forward_head( trunc ? bind_kept( n - 1 ) : bind( n - 1 ), stream );
+	if ( all_rows || ( hess_.on() && lm_mode_ == pod::BatchRows::LOGITS_NONE && !trunc ) ) {   // (a capture takes every chunk's head input)
+		for ( int c = 0; c < n; ++c ) {
+			const int m = bind( c );
+			forward_head( m, stream, off[c] );
+			unbind( c );
+		}
+	}
+	else forward_head( trunc ? bind_kept( n - 1 ) : bind( n - 1 ), stream );
 	win_floor_ = 0;
 
 	if ( runtime::options().expert_log ) {
@@ -2091,12 +2237,16 @@ void DeepseekV41Pipeline::forward_body( int m, backend::stream_t stream ) {
 	}
 }
 
-void DeepseekV41Pipeline::forward_head( int m, backend::stream_t stream ) {
+void DeepseekV41Pipeline::forward_head( int m, backend::stream_t stream, int row0 ) {
 	const int H = config_.hidden_size;
-	// the last pre-mix collapses the streams, then the final norm and this rank's vocabulary shard
-	if ( lm_mode_ == pod::BatchRows::LOGITS_NONE ) return;
+	// the last pre-mix collapses the streams, then the final norm and this rank's vocabulary shard (a calibration capture takes the head's input
+	// of every prefill row, also when no logits are asked for)
+	const bool capture = hess_.on() && rank_ == 0 && m > pod::MAX_BATCH;
+	if ( lm_mode_ == pod::BatchRows::LOGITS_NONE && !capture ) return;
 	DSV4::hc_collapse_norm( streams_.ptr<const float>(), pre_[pre_cur_], final_norm_.ptr<const backend::half_t>(), norm_x_.ptr<backend::half_t>(), nullptr, 1.0f, H,
 		config_.norm_eps, m, stream );
+	if ( capture ) hess_.accumulate( config_.num_layers, 0, norm_x_.data, H, m, stream );
+	if ( lm_mode_ == pod::BatchRows::LOGITS_NONE ) return;
 	if ( lm_mode_ == pod::BatchRows::LOGITS_LAST ) {
 		pod::TensorView n1 = view( norm_x_, static_cast<size_t>( m - 1 ) * H, 1, H );
 		pod::TensorView l1 = view( logits_, 0, 1, lm_shard_cols_ );
@@ -2104,9 +2254,10 @@ void DeepseekV41Pipeline::forward_head( int m, backend::stream_t stream ) {
 		steer_penalize( l1, m - 1, 1, stream );
 		return;
 	}
-	logits_.shape[0] = m;
-	engine::modules::Linear::forward( norm_x_, lm_head_, logits_, stream );
-	steer_penalize( logits_, 0, m, stream );
+	pod::TensorView lm = view( logits_, static_cast<size_t>( row0 ) * lm_shard_cols_, m, lm_shard_cols_ );   // row0: a window chunk's rows (scoring)
+	engine::modules::Linear::forward( norm_x_, lm_head_, lm, stream );
+	steer_penalize( lm, 0, m, stream );
+	logits_.shape[0] = row0 + m;
 }
 
 void DeepseekV41Pipeline::steer_penalize( pod::TensorView& logits, int row0, int n, backend::stream_t stream ) {
@@ -2188,6 +2339,7 @@ void DeepseekV41Pipeline::attention( int layer, DeepseekV41LayerWeights& lw, int
 	hc_input( lw.hc_attn_fn, lw.hc_attn_base, lw.hc_attn_scale, pre_view, lw.attn_norm, eps, m, stream );
 	pre_cur_ ^= 1;
 	trace_tensor( 1000 + layer, norm_x_, m, H, stream );
+	hess_.accumulate( layer, 0, norm_x_.data, H, m, stream );
 
 	const float* rope = lw.ratio > 0 ? rope_comp_ : rope_plain_;
 	// the projections of norm_x: the queries' and keys' (and a compressing source's two) in one launch where they allow it
@@ -2201,6 +2353,7 @@ void DeepseekV41Pipeline::attention( int layer, DeepseekV41LayerWeights& lw, int
 		if ( !comp_done ) lin_fwd2( norm_x_, lw.wq_a, qr_, lw.wkv, kv_, fp8_scratch_, stream );
 	}
 	RMSNorm::forward( qr_, lw.q_norm, qr_n_, eps, 0.0f, stream );
+	hess_.accumulate( layer, 4, qr_n_.data, static_cast<int>( qr_n_.shape[1] ), m, stream );
 	// the queries' up-projection and an index source's (both of qr_n)
 	bool idx_q_done = false;
 	if ( lw.ratio > 0 && lw.is_index_source ) {
@@ -2236,6 +2389,8 @@ void DeepseekV41Pipeline::attention( int layer, DeepseekV41LayerWeights& lw, int
 	DSV4::attend( q_.ptr<const backend::half_t>(), win_ring_, comp, idx_sel_, idx_nsel_, lw.sink.ptr<const float>(), rope, o_g_.ptr<backend::half_t>(), lh_, layer, m, d_rows_,
 		win_slot_stride_, lw.ratio > 0 ? comp_slot_stride_[lw.kv_src] : 0, m <= pod::MAX_BATCH ? attend_ws_ : nullptr, stream, layer > trunc_layer_ ? win_floor_ : 0 );
 	const int G = DSV4::GROUP_HEADS * DSV4::HD, O = config_.o_lora_rank;
+	if ( hess_.on() )
+		for ( int g = 0; g < gl_; ++g ) hess_.accumulate( layer, 6 + rank_ * gl_ + g, o_g_.ptr<backend::half_t>() + static_cast<size_t>( g ) * m * G, G, m, stream );
 	{
 		// the rank's output groups (each of its own heads) in one launch where they allow it
 		pod::TensorView in[4], out[4];
@@ -2256,6 +2411,7 @@ void DeepseekV41Pipeline::attention( int layer, DeepseekV41LayerWeights& lw, int
 		}
 	}
 	DSV4::concat_groups( woa_out_.ptr<const backend::half_t>(), woa_cat_.ptr<backend::half_t>(), gl_, O, m, stream );
+	hess_.accumulate( layer, 2, woa_cat_.data, gl_ * O, m, stream );
 	lin_fwd( woa_cat_, lw.wo_b, attn_out_, fp8_scratch_, stream );
 	trace_tensor( 7000 + layer, o_g_, m, gl_ * DSV4::GROUP_HEADS * DSV4::HD, stream );
 	reduce_update( attn_out_, m, stream, 2000 + layer );
@@ -2275,12 +2431,87 @@ void DeepseekV41Pipeline::ffn_front( DeepseekV41LayerWeights& lw, int m, backend
 	pod::TensorView pre_view = pod::make_tensor_2d( pre_new, pod::DType::FP32, 1, 4 * m );
 	hc_input( lw.hc_ffn_fn, lw.hc_ffn_base, lw.hc_ffn_scale, pre_view, lw.ffn_norm, config_.norm_eps, m, stream );
 	pre_cur_ ^= 1;
+	const int layer = static_cast<int>( &lw - layers_.data() );
+	if ( experts == 0 ) hess_.accumulate( layer, 1, norm_x_.data, H, m, stream );
 	DSV4::route( norm_x_.ptr<const backend::half_t>(), lw.router_w_t.ptr<const backend::half_t>(), lw.router_bias.ptr<const float>(), lw.router_bias_vl.data ? lw.router_bias_vl.ptr<const float>() : nullptr, experts > 0 ? nullptr : d_img_flag_, lw.perm, d_topk_idx_, d_topk_w_, route_scratch_,
-		H, experts > 0 ? experts : config_.num_experts, top_k > 0 ? top_k : config_.top_k, config_.route_scale / ( experts == 0 && lw.gguf_experts ? kOutScale : 1.0f ), m, stream );
+		H, experts > 0 ? experts : config_.num_experts, top_k > 0 ? top_k : config_.top_k, config_.route_scale / ( experts == 0 && ( lw.gguf_experts || lw.fp4_experts ) ? kOutScale : 1.0f ), m, stream );
+	if ( experts == 0 ) route_dump( layer, m, stream );
+}
+
+// Debug (route_dump), as GLM's: {layer, rows, first position, K}, the rows' expert ids (int32), the router's input rows (FP16); the routing weights
+// (FP32, rows x K) to <route_dump>.w in the same record order. Prefill rows on rank 0, while the capture is on
+void DeepseekV41Pipeline::route_dump( int layer, int m, backend::stream_t stream ) {
+	static const std::string& path = runtime::options().route_dump;
+	if ( path.empty() || rank_ != 0 || m <= pod::MAX_BATCH || !hess_.enabled() ) return;
+	static std::vector<int64_t> dumped( config_.num_layers, 0 );   // rows recorded per layer (route_dump_rows)
+	const int cap = runtime::options().route_dump_rows;
+	if ( cap > 0 && dumped[layer] >= cap ) return;
+	dumped[layer] += m;
+	const int K = config_.top_k, H = config_.hidden_size;
+	std::vector<int> ids( static_cast<size_t>( m ) * K );
+	std::vector<backend::half_t> xr( static_cast<size_t>( m ) * H ), wr( ids.size() );
+	backend::memcpy_async( ids.data(), d_topk_idx_, ids.size() * sizeof( int ), backend::Copy::D2H, stream );
+	backend::memcpy_async( wr.data(), d_topk_w_, wr.size() * sizeof( backend::half_t ), backend::Copy::D2H, stream );
+	backend::memcpy_async( xr.data(), norm_x_.data, xr.size() * sizeof( backend::half_t ), backend::Copy::D2H, stream );
+	backend::stream_sync( stream );
+	if ( FILE* f = std::fopen( path.c_str(), "ab" ) ) {
+		const int hdr[4] = { layer, m, key_hint_ - m, K };
+		std::fwrite( hdr, sizeof( int ), 4, f );
+		std::fwrite( ids.data(), sizeof( int ), ids.size(), f );
+		std::fwrite( xr.data(), sizeof( backend::half_t ), xr.size(), f );
+		std::fclose( f );
+	}
+	if ( FILE* f = std::fopen( ( path + ".w" ).c_str(), "ab" ) ) {
+		std::vector<float> wf( wr.size() );
+		for ( size_t i = 0; i < wr.size(); ++i ) wf[i] = backend::to_float( wr[i] );
+		std::fwrite( wf.data(), sizeof( float ), wf.size(), f );
+		std::fclose( f );
+	}
+}
+
+// The calibration sites (hessian_dir; hessian_layers "lo-hi" limits the layers): the replicated inputs (0, 1, 4, 5) on rank L % tp, named r0; the
+// shared expert's w2 input on rank 0 (whole in a capture); wo_b's input rows and the wo_a groups' inputs on the ranks that hold them; the head's
+// input (the final norm) as layer <layers>, site 0, on rank 0
+void DeepseekV41Pipeline::alloc_hessians( pod::MemoryArena& arena, backend::stream_t stream ) {
+	if ( runtime::options().hessian_dir.empty() ) return;
+	const int L = config_.num_layers, tp = config_.tp_size, H = config_.hidden_size, G = DSV4::GROUP_HEADS * DSV4::HD;
+	int lo = 0, hi = L - 1;
+	if ( const std::string& hl = runtime::options().hessian_layers; !hl.empty() ) std::sscanf( hl.c_str(), "%d-%d", &lo, &hi );
+	const size_t mark = arena.offset_bytes;
+	hess_.init( L + 1, kHessStride );
+	for ( int l = lo; l <= hi && l < L; ++l ) {
+		if ( rank_ == l % tp ) {
+			hess_.add( l, 0, H, arena, stream, 0 );
+			hess_.add( l, 1, H, arena, stream, 0 );
+			hess_.add( l, 4, config_.q_lora_rank, arena, stream, 0 );
+			if ( layers_[l].engram >= 0 ) hess_.add( l, 5, config_.engram_heads * ( config_.engram_ngram - 1 ) * config_.engram_head_dim, arena, stream, 0 );
+		}
+		if ( rank_ == 0 ) hess_.add( l, 3, config_.intermediate_size, arena, stream, 0 );
+		hess_.add( l, 2, gl_ * config_.o_lora_rank, arena, stream );
+		for ( int g = 0; g < gl_; ++g ) hess_.add( l, 6 + rank_ * gl_ + g, G, arena, stream );
+	}
+	if ( rank_ == 0 && hi >= L - 1 ) hess_.add( L, 0, H, arena, stream, 0 );
+	backend::stream_sync( stream );
+	LOG_INFO( "[RANK %d] [deepseek_v41] Hessian accumulators for layers %d-%d: %.2f GiB\n", rank_, lo, std::min( hi, L - 1 ), ( arena.offset_bytes - mark ) / 1073741824.0 );
 }
 
 void DeepseekV41Pipeline::ffn_experts( DeepseekV41LayerWeights& lw, int m, backend::stream_t stream ) {
 	const int H = config_.hidden_size;
+	// tiered experts: with expert_stream the layer's cold experts are read from the checkpoint first; a prefill window's MoE reads them from a
+	// device copy (staged once) instead of over PCIe from every row tile
+	bool staged = false;
+	if ( lw.tier_layer >= 0 ) {
+		if ( engine::modules::ExpertTier::stream_mode() ) tier_.stream_fill( lw.tier_layer, stream );
+		staged = m > pod::MAX_BATCH && tier_.prefill_staging() && tier_.stage_begin( lw.tier_layer, stream );
+		if ( staged && !engine::modules::ExpertTier::stream_mode() && lw.tier_layer + 1 < static_cast<int>( tier_.layers.size() ) ) tier_.stage_prefetch( lw.tier_layer + 1, stream );
+	}
+	struct StageEnd {
+		engine::modules::ExpertTier& t;
+		int layer;
+		bool on;
+		backend::stream_t s;
+		~StageEnd() { if ( on ) t.stage_end( layer, s ); }
+	} stage_end{ tier_, lw.tier_layer, staged, stream };
 	if ( lw.merged ) {
 		engine::modules::MoE::forward( norm_x_, *lw.merged, d_topk_idx_, d_topk_w_, moe_out_, lw.groups[0].first, lw.groups[0].first + lw.merged->num_local_experts, moe_scratch_, config_.swiglu_limit, stream );
 		return;
@@ -2302,6 +2533,7 @@ void DeepseekV41Pipeline::ffn_back( DeepseekV41LayerWeights& lw, int m, backend:
 		pod::TensorView g = view( sh_g_, 0, sh_g_.shape[0], lw.sh_cols ), u = view( sh_u_, 0, sh_u_.shape[0], lw.sh_cols ), i = view( sh_i_, 0, sh_i_.shape[0], lw.sh_cols );
 		lin_fwd2( norm_x_, lw.sh_gate, g, lw.sh_up, u, fp8_scratch_, stream );
 		engine::modules::SwiGLU::forward( g, u, i, stream, config_.swiglu_limit );
+		hess_.accumulate( static_cast<int>( &lw - layers_.data() ), 3, i.data, lw.sh_cols, m, stream );
 		lin_fwd( i, lw.sh_down, sh_out_, fp8_scratch_, stream );
 		engine::modules::MoERouter::accumulate( moe_out_.ptr<backend::half_t>(), sh_out_.ptr<const backend::half_t>(), backend::from_float_half( 1.0f ), m * H, stream );
 	}

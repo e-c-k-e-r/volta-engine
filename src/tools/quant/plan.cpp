@@ -1,6 +1,7 @@
 #include "plan.h"
 #include "engine/core/log.h"
 #include <nlohmann/json.hpp>
+#include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <regex>
@@ -88,13 +89,70 @@ bool Model::read( const std::string& dir ) {
 	hidden = t.value( "hidden_size", 0 );
 	experts = t.value( "num_experts", t.value( "n_routed_experts", 0 ) );
 	swiglu_limit = t.value( "swiglu_limit", 0.0f );
+	o_groups = t.value( "o_groups", 0 );
 	return !type.empty();
 }
+
+namespace {
+
+// DeepSeek-V4.1 (the original's names; deepseek_v41.cpp's capture): per layer site 0 the attention input (wq_a, wkv), 1 the FFN input (the
+// shared and routed experts' w1 / w3), 2 wo_b's input (its input rows split over the ranks), 3 the shared expert's w2 input (whole, rank 0),
+// 4 wq_b's input (q_norm's output), 5 engram.wkv's input, 6 + g the input of wo_a's output group g (on the rank that owns the group); the head's
+// input is layer <layers>, site 0. A routed expert's w2 takes its activation's Hessian (route dump)
+void deepseek_sources( const Model& m, const std::string& dir, int ranks, PlanTensor& t ) {
+	if ( t.base == "head" ) {
+		t.hess = site_files( dir, m.layers, 0, false, ranks );
+		return;
+	}
+	static const std::regex layer_re( R"(^layers\.(\d+)\.(.+)$)" );
+	std::smatch mm;
+	if ( !std::regex_match( t.base, mm, layer_re ) ) return;
+	const int layer = std::stoi( mm[1].str() );
+	t.layer = layer;
+	const std::string rest = mm[2].str(), pre = "layers." + mm[1].str() + ".ffn.experts";
+	static const std::regex expert( R"(^ffn\.experts\.(\d+)\.(w1|w2|w3)$)" ), wo_a( R"(^attn\.wo_a\.slice\.(\d+)$)" );
+	std::smatch em;
+	if ( std::regex_match( rest, em, expert ) ) {
+		const int e = std::stoi( em[1].str() );
+		if ( em[2].str() == "w2" ) {
+			t.down_layer = layer;
+			t.down_expert = e;
+			t.src_layer_prefix = pre;
+			t.src_gate = pre + "." + em[1].str() + ".w1";
+			t.src_up = pre + "." + em[1].str() + ".w3";
+			return;
+		}
+		t.gate_up_expert = e;
+		t.hess = site_files( dir, layer, 1, false, ranks );
+		return;
+	}
+	if ( std::regex_match( rest, em, wo_a ) ) {
+		const int g = std::stoi( em[1].str() ), per_rank = m.o_groups > 0 && ranks > 0 ? std::max( 1, m.o_groups / ranks ) : 1;
+		const std::string p = site_file( dir, layer, 6 + g, g / per_rank );
+		if ( exists( p ) ) t.hess = { p };
+		return;
+	}
+	int site = -1;
+	bool per_rank = false;
+	if ( rest == "attn.wq_a" || rest == "attn.wkv" ) site = 0;
+	else if ( rest == "ffn.shared_experts.w1" || rest == "ffn.shared_experts.w3" ) site = 1;
+	else if ( rest == "attn.wo_b" ) site = 2, per_rank = true;
+	else if ( rest == "ffn.shared_experts.w2" ) site = 3;
+	else if ( rest == "attn.wq_b" ) site = 4;
+	else if ( rest == "engram.wkv" ) site = 5;
+	if ( site >= 0 ) t.hess = site_files( dir, layer, site, per_rank, ranks );
+}
+
+} // namespace
 
 void hessian_sources( const Model& m, const std::string& dir, int ranks, PlanTensor& t ) {
 	t.hess.clear();
 	t.down_layer = t.down_expert = t.gate_up_expert = -1;
 	if ( dir.empty() ) return;
+	if ( m.type == "deepseek_v41" ) {
+		deepseek_sources( m, dir, ranks, t );
+		return;
+	}
 	// The LM head's input: site 5 on GLM, site 4 otherwise, recorded under layer 0
 	if ( t.base == "lm_head" ) {
 		t.hess = site_files( dir, 0, m.type == "glm5_next" ? 5 : 4, false, ranks );

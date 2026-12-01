@@ -6,10 +6,14 @@
 // written at the end in the template's layout (--no-assemble stops before, a later run without it writes them). The devices' seconds by phase
 // are logged at the end.
 //
-//   volta_quantize --src <original> --template <exl3 dir> --out <dir> [--hess <capture dir>] [--route <route dump>] [--order volta|stock]
+//   volta_quantize --src <original> [--template <exl3 dir> | --widths FILE [--codebook mul1|mcg|3inst]] --out <dir> [--hess <capture dir>] [--route <route dump>] [--order volta|stock]
 //                  [--devices 0,1,2,3] [--only A,B] [--skip A,B] [--bits B] [--widths FILE] [--only-widths] [--ranks 4] [--route-rows N] [--budget-mb 8192] [--seed N] [--redo]
 //                  [--plan] [--no-scaled-hessian] [--affinity-eps E] [--ldl-metric] [--open-trellis] [--tile-gain] [--scale-search full|light|hint]
 //                  [--workers 1] [--no-assemble]
+//
+// Without --template (DeepSeek-V4.1): the tensors the model's loader reads as EXL3 (src_candidates: the original's names, wo_a cut into its output
+// groups' slices) are quantized at the width of the first --widths pattern they match (or --bits; neither: kept as the original has them), and the
+// output is the original's directory with those tensors' weights and scales replaced (assemble_src)
 //
 // --workers N: N threads per device, each on its own stream (one's host work and small kernels overlap another's encoder), each holding an
 // item's buffers
@@ -43,6 +47,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -87,6 +92,7 @@ struct Args {
 	bool ldl_metric = false, open_trellis = false, tile_gain = false;
 	float sigma_reg = 0.025f;
 	int scale_search = 0;   // --scale-search full / light / hint (the default; Exl3QuantOptions::scale_search)
+	int codebook = 2;       // without a template: --codebook mul1 (2, the default), mcg (1) or 3inst (0)
 };
 
 // A width in bits as a trellis width code (1 to 8, or 1.5 / 2.5 / 3.5), 0: none of them
@@ -174,6 +180,14 @@ bool parse( int argc, char** argv, Args& a ) {
 			}
 		}
 		else if ( k == "--workers" ) a.workers = std::max( 1, std::stoi( val() ) );
+		else if ( k == "--codebook" ) {
+			const std::string v = val();
+			a.codebook = v == "mul1" ? 2 : v == "mcg" ? 1 : v == "3inst" ? 0 : -1;
+			if ( a.codebook < 0 ) {
+				LOG_ERROR( "[volta_quantize] --codebook %s: mul1, mcg or 3inst", v.c_str() );
+				return false;
+			}
+		}
 		else if ( k == "--devices" ) {
 			a.devices.clear();
 			for ( const auto& d : split( val(), ',' ) ) a.devices.push_back( std::stoi( d ) );
@@ -182,8 +196,16 @@ bool parse( int argc, char** argv, Args& a ) {
 			return false;
 		}
 	}
-	if ( a.src.empty() || a.tmpl.empty() || ( a.out.empty() && !a.plan ) ) {
-		LOG_ERROR( "usage: volta_quantize --src <original> --template <exl3 dir> --out <dir> [--hess <capture dir>] [--route <route dump>] "
+	if ( a.tmpl.empty() && a.widths.empty() && a.code == 0 ) {
+		LOG_ERROR( "[volta_quantize] without --template the widths come from --widths (or --bits)" );
+		return false;
+	}
+	if ( a.tmpl.empty() && a.only_widths ) {
+		LOG_ERROR( "[volta_quantize] --only-widths keeps the rest from a template: it needs --template" );
+		return false;
+	}
+	if ( a.src.empty() || ( a.out.empty() && !a.plan ) ) {
+		LOG_ERROR( "usage: volta_quantize --src <original> [--template <exl3 dir> | --widths FILE [--codebook mul1|mcg|3inst]] --out <dir> [--hess <capture dir>] [--route <route dump>] "
 				   "[--order volta|stock] [--devices 0,1] [--only A,B] [--skip A,B] [--bits B] [--widths FILE] [--only-widths] [--ranks 4] [--route-rows N] [--budget-mb 8192] [--seed N] "
 				   "[--redo] [--plan] [--no-scaled-hessian] [--affinity-eps E] [--ldl-metric] [--open-trellis] [--tile-gain] [--scale-search full|light|hint] [--workers 1] "
 				   "[--no-assemble]" );
@@ -329,6 +351,7 @@ void worker( Shared& sh, int device, const Exl3QuantOptions& base_opts ) {
 		sh.failures++;
 		return;
 	}
+	src.set_slice_groups( sh.model->o_groups );
 	q::ExpertHessian eh;
 	Exl3InputFactor factor;
 	std::string factor_key;
@@ -425,7 +448,10 @@ void worker( Shared& sh, int device, const Exl3QuantOptions& base_opts ) {
 				}
 				ok = gate.fit( static_cast<size_t>( hidden ) * inter ) && up.fit( static_cast<size_t>( hidden ) * inter ) &&
 					hsum.fit( static_cast<size_t>( inter ) * inter ) &&
-					timed( t_load, [&] { return src.load( pre + ".gate_proj", gate.p, stream ) && src.load( pre + ".up_proj", up.p, stream ); } ) &&
+					timed( t_load, [&] {
+						return src.load( t.src_gate.empty() ? pre + ".gate_proj" : t.src_gate, gate.p, stream ) &&
+							src.load( t.src_up.empty() ? pre + ".up_proj" : t.src_up, up.p, stream );
+					} ) &&
 					timed( t_hess, [&] { return eh.compute( d_x, x_rows, hidden, gate.p, up.p, inter, sh.model->swiglu_limit, hsum.p, stream, rw, ws, a.aff_eps ); } ) &&
 					timed( t_factor, [&] {
 						return engine::quant::exl3_input_factor( factor, hsum.p, inter, x_rows, a.sigma_reg, hash64( t.base + "#in", a.seed ), stream, !a.scaled );
@@ -694,6 +720,159 @@ bool assemble( const Args& a, const std::vector<q::PlanTensor>& plan, std::vecto
 	return true;
 }
 
+// Without a template: the tensors of the original that the model's loader reads as EXL3 when they are (their names as the original's, wo_a cut
+// into its output groups' slices), in layer order; empty for a model without such a list
+std::vector<std::string> src_candidates( const q::Model& m, q::SourceWeights& src ) {
+	std::vector<std::string> out;
+	if ( m.type != "deepseek_v41" ) return out;
+	for ( int l = 0; l < m.layers; ++l ) {
+		const std::string p = "layers." + std::to_string( l ) + ".";
+		for ( const char* n : { "attn.wq_a", "attn.wq_b", "attn.wkv", "attn.wo_b", "ffn.shared_experts.w1", "ffn.shared_experts.w3", "ffn.shared_experts.w2",
+				 "engram.wkv" } )
+			if ( src.has( p + n ) ) out.push_back( p + n );
+		for ( int g = 0; g < m.o_groups; ++g ) out.push_back( p + "attn.wo_a.slice." + std::to_string( g ) );
+		for ( int e = 0; e < m.experts; ++e )
+			for ( const char* w : { ".w1", ".w3", ".w2" } ) out.push_back( p + "ffn.experts." + std::to_string( e ) + w );
+	}
+	out.push_back( "head" );
+	return out;
+}
+
+// The original tensor a planned base is read from ("<X>.slice.<g>": X), so its .weight / .scale leave the output once every planned base of it is there
+std::string src_owner( const std::string& base ) {
+	const size_t at = base.find( ".slice." );
+	return at == std::string::npos ? base : base.substr( 0, at );
+}
+
+// Without a template: the output is the original's directory with every quantized tensor's .weight (and .scale) replaced by its partial's
+// trellis, scales and companions plus the codebook flag; a shard without a quantized tensor is linked, the subdirectories too
+bool assemble_src( const Args& a, const std::vector<q::PlanTensor>& plan, int& kept ) {
+	std::map<std::string, std::vector<const q::PlanTensor*>> by_owner;
+	for ( const auto& t : plan ) by_owner[src_owner( t.base )].push_back( &t );
+	std::set<std::string> done_owner;   // every planned base of it has a partial
+	kept = 0;
+	double bits = 0.0, elems = 0.0;
+	for ( const auto& kv : by_owner ) {
+		bool all = true;
+		for ( const auto* t : kv.second ) all = all && exists( partial_path( a, t->base ) );
+		if ( all ) {
+			done_owner.insert( kv.first );
+			for ( const auto* t : kv.second ) {
+				bits += static_cast<double>( t->k ) * t->n * engine::modules::trellis_k2( t->code ) / 2.0;
+				elems += static_cast<double>( t->k ) * t->n;
+			}
+		}
+		else kept += static_cast<int>( kv.second.size() );
+	}
+	std::vector<std::string> files;
+	if ( DIR* d = opendir( a.src.c_str() ) ) {
+		while ( dirent* de = readdir( d ) ) if ( de->d_name[0] != '.' ) files.push_back( de->d_name );
+		closedir( d );
+	}
+	std::sort( files.begin(), files.end() );
+	const char* const flag = a.codebook == 2 ? ".mul1" : a.codebook == 1 ? ".mcg" : nullptr;
+	const uint32_t flag_val = a.codebook == 2 ? 0x83DCD12Du : 0xCBAC1FEDu;
+	nlohmann::json wm = nlohmann::json::object();
+	for ( const auto& fn : files ) {
+		const std::string from = a.src + "/" + fn, to = a.out + "/" + fn;
+		struct stat st {};
+		if ( stat( from.c_str(), &st ) != 0 ) continue;
+		if ( S_ISDIR( st.st_mode ) ) {
+			if ( !exists( to ) && symlink( from.c_str(), to.c_str() ) != 0 ) return false;
+			continue;
+		}
+		if ( !ends_with( fn, ".safetensors" ) ) {
+			if ( fn == "model.safetensors.index.json" || fn == "quantization_config.json" ) continue;
+			if ( !copy_file( from, to ) ) return false;
+			continue;
+		}
+		q::StFile sf;
+		if ( !sf.open( from ) ) return false;
+		auto owner_of = [&]( const std::string& name ) {
+			const size_t dot = name.rfind( '.' );
+			const std::string base = name.substr( 0, dot ), suf = name.substr( dot + 1 );
+			return ( suf == "weight" || suf == "scale" || suf == "weight_scale_inv" ) && done_owner.count( base ) ? base : std::string();
+		};
+		bool any = false;
+		size_t untouched = 0;
+		for ( const auto& name : sf.names() ) {
+			any = any || !owner_of( name ).empty();
+			if ( owner_of( name ).empty() ) untouched += sf.find( name )->bytes;
+		}
+		// a shard that is mostly something else (DeepSeek's Engram tables beside engram.wkv) stays linked, its quantized tensors go to a companion
+		// file the index lists for them (the loader takes a trellis over the original weight it still holds)
+		const bool split = any && untouched >= ( size_t( 16 ) << 30 );
+		if ( !any || split ) {
+			// nothing quantized in it (the Engram tables' shards): linked as it is
+			if ( !exists( to ) && symlink( from.c_str(), to.c_str() ) != 0 ) return false;
+			for ( const auto& name : sf.names() ) wm[name] = fn;
+			if ( !split ) continue;
+		}
+		const std::string out_fn = split ? fn.substr( 0, fn.size() - 12 ) + ".exl3.safetensors" : fn, out_to = a.out + "/" + out_fn;
+		if ( exists( out_to ) && !a.redo ) {
+			q::StFile of;
+			if ( of.open( out_to ) ) {
+				for ( const auto& name : of.names() ) wm[name] = out_fn;
+				continue;
+			}
+		}
+		std::vector<std::unique_ptr<q::StFile>> parts;
+		std::vector<q::StOut> outs;
+		std::set<std::string> emitted;
+		for ( const auto& name : sf.names() ) {
+			const std::string owner = owner_of( name );
+			if ( owner.empty() ) {
+				if ( split ) continue;
+				const q::StEntry* e = sf.find( name );
+				q::StOut o;
+				o.name = name;
+				o.dtype = e->dtype;
+				o.shape = e->shape;
+				o.view = e->data;
+				o.view_bytes = e->bytes;
+				outs.push_back( std::move( o ) );
+				continue;
+			}
+			if ( !emitted.insert( owner ).second ) continue;
+			for ( const auto* t : by_owner[owner] ) {
+				parts.push_back( std::make_unique<q::StFile>() );
+				if ( !parts.back()->open( partial_path( a, t->base ) ) ) return false;
+				for ( const char* c : { ".trellis", ".suh", ".svh", ".tstart", ".tgain" } ) {
+					const q::StEntry* pe = parts.back()->find( t->base + c );
+					if ( !pe ) continue;
+					q::StOut o;
+					o.name = t->base + c;
+					o.dtype = pe->dtype;
+					o.shape = pe->shape;
+					o.view = pe->data;
+					o.view_bytes = pe->bytes;
+					outs.push_back( std::move( o ) );
+				}
+				if ( flag ) {
+					q::StOut o;
+					o.name = t->base + flag;
+					o.dtype = "I32";
+					o.owned.resize( 4 );
+					std::memcpy( o.owned.data(), &flag_val, 4 );
+					outs.push_back( std::move( o ) );
+				}
+			}
+		}
+		if ( !q::st_write( out_to, outs, sf.metadata() ) ) return false;
+		for ( const auto& o : outs ) wm[o.name] = out_fn;
+		LOG_INFO( "[volta_quantize] wrote %s", out_fn.c_str() );
+	}
+	nlohmann::json idx;
+	idx["metadata"] = nlohmann::json::object();
+	idx["weight_map"] = wm;
+	std::ofstream( a.out + "/model.safetensors.index.json" ) << idx.dump( 2 ) << "\n";
+	nlohmann::json qc = { { "quant_method", "exl3" }, { "bits", elems > 0.0 ? std::round( bits / elems * 100.0 ) / 100.0 : 0.0 },
+		{ "codebook", a.codebook == 2 ? "mul1" : a.codebook == 1 ? "mcg" : "3inst" } };
+	if ( a.volta ) qc["tile_layout"] = "volta";
+	std::ofstream( a.out + "/quantization_config.json" ) << qc.dump( 4 ) << "\n";
+	return true;
+}
+
 } // namespace
 
 int main( int argc, char** argv ) {
@@ -701,13 +880,15 @@ int main( int argc, char** argv ) {
 	std::setvbuf( stdout, nullptr, _IOLBF, 0 );
 	Args a;
 	if ( !parse( argc, argv, a ) ) return 2;
+	const bool from_src = a.tmpl.empty();   // no template: the tensors the model's loader reads as EXL3, widths from --widths / --bits
 	q::Model model;
-	if ( !model.read( a.tmpl ) ) return 1;
+	if ( !model.read( from_src ? a.src : a.tmpl ) ) return 1;
 	q::StRepo tmpl;
-	if ( !tmpl.open( a.tmpl ) ) return 1;
+	if ( !from_src && !tmpl.open( a.tmpl ) ) return 1;
 	q::SourceWeights src;
 	if ( !src.open( a.src ) ) return 1;
-	const auto qtext = exists( a.tmpl + "/quantization_config.json" ) ? read_text( a.tmpl + "/quantization_config.json" ) : std::string();
+	src.set_slice_groups( model.o_groups );
+	const auto qtext = !from_src && exists( a.tmpl + "/quantization_config.json" ) ? read_text( a.tmpl + "/quantization_config.json" ) : std::string();
 	const auto qcfg = nlohmann::json::parse( qtext.empty() ? std::string( "{}" ) : qtext, nullptr, false );
 	Exl3QuantOptions opts;
 	opts.volta = a.volta;
@@ -730,7 +911,7 @@ int main( int argc, char** argv ) {
 		LOG_ERROR( "[volta_quantize] the template is in the Volta tile order: --order stock cannot mark the tensors that stay as the template has them" );
 		return 2;
 	}
-	if ( !a.only.empty() && a.volta != tmpl_volta ) {
+	if ( !from_src && !a.only.empty() && a.volta != tmpl_volta ) {
 		LOG_ERROR( "[volta_quantize] --only with a tile order other than the template's would leave the rest of the model in the other order: use --order %s",
 			tmpl_volta ? "volta" : "stock" );
 		return 2;
@@ -742,7 +923,52 @@ int main( int argc, char** argv ) {
 	sh.a = &a;
 	sh.model = &model;
 	std::map<std::string, int> counts;
+	if ( from_src ) {
+		const std::vector<std::string> cand = src_candidates( model, src );
+		if ( cand.empty() ) {
+			LOG_ERROR( "[volta_quantize] %s: no template-free plan for this architecture (--template)", model.type.c_str() );
+			return 2;
+		}
+		for ( const auto& base : cand ) {
+			q::PlanTensor t;
+			t.base = base;
+			bool skipped = !a.only.empty();
+			for ( const auto& s : a.only ) skipped = skipped && t.base.find( s ) == std::string::npos;
+			for ( const auto& s : a.skip ) skipped = skipped || t.base.find( s ) != std::string::npos;
+			int code = a.code;
+			for ( const auto& w : a.widths ) {
+				if ( std::regex_search( t.base, w.first ) ) {
+					code = w.second;
+					break;
+				}
+			}
+			int so = 0, si = 0;
+			if ( skipped || code == 0 || !src.shape( t.base, &so, &si ) ) {
+				counts["kept as the original has it"]++;
+				continue;
+			}
+			if ( so % 128 != 0 || si % 128 != 0 ) {
+				LOG_WARN( "[volta_quantize] %s: %d x %d is not in 128-wide tiles: kept as the original has it", t.base.c_str(), so, si );
+				counts["kept as the original has it"]++;
+				continue;
+			}
+			t.cb = a.codebook;
+			if ( code > engine::modules::TRELLIS_HALF_CODE && t.cb != 2 ) {
+				LOG_ERROR( "[volta_quantize] %s: a half-integer width needs the mul1 codebook", t.base.c_str() );
+				return 2;
+			}
+			t.code = code;
+			t.k = si;
+			t.n = so;
+			q::hessian_sources( model, a.hess, a.ranks, t );
+			if ( t.down_layer >= 0 && a.route.empty() ) t.down_layer = t.down_expert = -1;
+			counts[t.down_layer >= 0 ? "quantize, Hessian of its own activation (route dump)" : t.hess.empty() ? "quantize without a Hessian"
+																												  : "quantize with a captured Hessian"]++;
+			sh.plan.push_back( std::move( t ) );
+		}
+	}
 	for ( const auto& kv : tmpl.weight_map() ) {
+		if ( from_src ) break;
 		if ( !ends_with( kv.first, ".trellis" ) ) continue;
 		q::PlanTensor t;
 		t.base = kv.first.substr( 0, kv.first.size() - 8 );
@@ -892,11 +1118,11 @@ int main( int argc, char** argv ) {
 		return 0;
 	}
 	int kept = 0;
-	if ( !assemble( a, sh.plan, a.volta && !tmpl_volta ? stock_kept : std::vector<std::string>(), kept ) ) {
+	if ( from_src ? !assemble_src( a, sh.plan, kept ) : !assemble( a, sh.plan, a.volta && !tmpl_volta ? stock_kept : std::vector<std::string>(), kept ) ) {
 		LOG_ERROR( "[volta_quantize] writing the output failed" );
 		return 1;
 	}
-	if ( kept ) LOG_WARN( "[volta_quantize] %d planned tensors had no result and kept the template's version", kept );
+	if ( kept ) LOG_WARN( "[volta_quantize] %d planned tensors had no result and kept the %s version", kept, from_src ? "original's" : "template's" );
 	LOG_INFO( "[volta_quantize] done: %s (%.1f min)", a.out.c_str(),
 		std::chrono::duration<double>( std::chrono::steady_clock::now() - sh.t0 ).count() / 60.0 );
 	return 0;

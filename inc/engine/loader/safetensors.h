@@ -112,7 +112,8 @@ public:
 	pod::TensorView shared_host_bf16( const char* name, backend::stream_t stream = nullptr );
 	// A [rows, cols] tensor converted to BF16 into dst (rows * cols values; BF16, FP16, FP32 or GGUF blocks); false when it is missing
 	bool copy_host_bf16( const char* name, uint16_t* dst, size_t elems, backend::stream_t stream = nullptr );
-	// Bytes of the codes of `base_name`: its trellis, the blocks of a GGUF weight, or the bytes of an FP8 block-scaled weight (0 when it is none)
+	// Bytes of the codes of `base_name`: its trellis, the blocks of a GGUF weight, or the code bytes of an FP8 block-scaled or MXFP4 weight (0 when it
+	// is none)
 	size_t trellis_bytes( const char* base_name ) const;
 	// An FP8 E4M3 weight with 128 x 128 block scales (DeepSeek-V3-style checkpoints, GLM-5.3-Flash): `<base_name>.weight` [n, k] E4M3 beside
 	// `<base_name>.weight_scale_inv` [n / 128, k / 128] (F32 or BF16, the multiplier of the decoded value). The readers that convert (load,
@@ -130,6 +131,14 @@ public:
 		backend::stream_t stream = nullptr,
 		pod::MemoryArena* code_arena = nullptr
 	);
+	// An MXFP4 weight (DeepSeek-V4.1's routed experts): `<base_name>.weight` [n, k / 2] (I8: two e2m1 codes a byte, the even value in the low
+	// nibble) beside `<base_name>.scale` [n, k / 32] (E8M0: the power of two of each run of 32 values along k)
+	bool mxfp4_weight( const char* base_name ) const;
+	// Such a weight as QuantType::MXFP4, kept as it is stored: slice_dim 1 takes output rows [begin, begin + count), 0 input columns [begin,
+	// begin + count) (whole 32-value blocks), count < 0 the whole weight. The codes go to code_arena when given (a cold expert's host memory, an
+	// expert tier slot; a streamed cold one is allocated and left unwritten), the scales to `arena`, as load_fp8_slice
+	pod::LinearWeight load_mxfp4( const char* base_name, pod::MemoryArena& arena, int slice_dim, int begin, int count, backend::stream_t stream = nullptr,
+		pod::MemoryArena* code_arena = nullptr );
 	// Where a tensor's bytes are in its shard file (an open descriptor, absolute offset), for reads that bypass the mmap
 	bool file_ref( const char* tensor_name, int* fd, size_t* offset, size_t* bytes ) const;
 	// expert_synth=2 (timing only): an expert linear that is not in the checkpoint, generated with the shape and bit width the
