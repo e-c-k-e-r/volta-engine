@@ -70,6 +70,10 @@ void DSparkRunner::profile_dump() {
 	if ( rounds_ == 0 ) return;
 	LOG_INFO( "DSpark: %ld rounds, %ld drafted (%.1f ms each), %ld from an offer, %ld proposed, %ld accepted (%.2f per round), verify %.1f ms per round\n", rounds_, drafted_rounds_,
 		drafted_rounds_ ? draft_ms_ / drafted_rounds_ : 0.0, offered_rounds_, proposed_, accepted_, static_cast<double>( accepted_ ) / rounds_, verify_ms_ / rounds_ );
+	char line[160] = {};
+	int at = 0;
+	for ( int i = 0; i < block_ && i < 8 && at < 140; ++i ) at += std::snprintf( line + at, sizeof( line ) - at, " %.2f", att_[i] ? static_cast<double>( hit_[i] ) / att_[i] : 0.0 );
+	LOG_INFO( "DSpark: draft token k accepted given k - 1 were (rate per position):%s\n", line );
 }
 
 SpecResult DSparkRunner::speculate( int slot, int anchor, int pos, float depth_threshold, const SamplingParams* sp, Rng* rng ) {

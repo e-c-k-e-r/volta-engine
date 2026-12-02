@@ -2797,7 +2797,14 @@ bool Glm5NextPipeline::load_dfly2( const char* dir, backend::stream_t stream ) {
 		return t;
 	};
 	// a dense FP16 projection: whole, or a slice of its rows (dim 0) or inputs (dim 1)
+	const bool dense_fp4 = runtime::options().dfly2_nvfp4_dense;
 	auto dense = [&]( const std::string& name, int dim = 0, int parts = 1 ) {
+		if ( dense_fp4 && name.find( "block_gate" ) == std::string::npos ) {   // block_gate's slice is 16 rows, narrower than the NVFP4 kernel's 32
+			// round-to-nearest NVFP4 from the BF16 weights: rows (dim 0) or columns (dim 1) of this rank's slice
+			pod::LinearWeight q = repo.quantize_nvfp4_slice( name.c_str(), arena, dim == 0, parts > 1 ? rank_ : 0, parts, 0, stream );
+			need( q.is_valid(), name );
+			return q;
+		}
 		pod::TensorView t = parts > 1 ? repo.load_slice( ( name + ".weight" ).c_str(), arena, dim, rank_, parts, stream, pod::DType::FP16 ) : repo.load( ( name + ".weight" ).c_str(), arena, stream, pod::DType::FP16 );
 		need( t.data != nullptr, name );
 		return t.data != nullptr ? pod::LinearWeight::make_fp16( pod::make_tensor_2d( t.data, pod::DType::FP16, t.shape[1], t.shape[0] ) ) : pod::LinearWeight();
@@ -2901,7 +2908,7 @@ bool Glm5NextPipeline::load_dfly2( const char* dir, backend::stream_t stream ) {
 	need( gf_.eh_proj.is_valid() && gf_.gate_proj.is_valid() && gf_.up_proj.is_valid() && gf_.down_proj.is_valid() && gf_.q_in.is_valid() && gf_.q_b.is_valid() && gf_.kv_in.is_valid() &&
 		gf_.o_proj.is_valid() && gf_.block_gate.is_valid(), "fusion / correction projections" );
 	backend::stream_sync( stream );
-	if ( rank_ == 0 || missing > 0 || runtime::options().mem_log ) LOG_INFO( "[RANK %d] DFly2 drafter: %.2f GiB (%s experts, FP16 dense), missing %d\n", rank_, ( arena.offset_bytes - bytes0 ) / 1073741824.0, trellis ? "EXL3" : "NVFP4", missing );
+	if ( rank_ == 0 || missing > 0 || runtime::options().mem_log ) LOG_INFO( "[RANK %d] DFly2 drafter: %.2f GiB (%s experts, %s dense), missing %d\n", rank_, ( arena.offset_bytes - bytes0 ) / 1073741824.0, trellis ? "EXL3" : "NVFP4", dense_fp4 ? "NVFP4" : "FP16", missing );
 	gf_.loaded = missing == 0;
 	return gf_.loaded;
 }
