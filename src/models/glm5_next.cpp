@@ -11,6 +11,7 @@
 #include "engine/modules/gdn.h"
 #include "engine/modules/dsa.h"
 #include "engine/modules/dsv4.h"
+#include "engine/modules/nvfp4_moe.h"
 #include "engine/modules/trellis_bits.h"
 #include "engine/modules/gguf.h"
 #include "engine/modules/fp8_moe.h"
@@ -166,7 +167,7 @@ bool Glm5NextPipeline::init(
 	// 1. Router outputs + routed-MoE dispatch scratch
 	state_.d_topk_indices = static_cast<int*>( engine::core::arena_alloc( arena, static_cast<size_t>( R ) * config_.top_k * sizeof( int ) ) );
 	state_.d_topk_weights = static_cast<backend::half_t*>( engine::core::arena_alloc( arena, static_cast<size_t>( R ) * config_.top_k * sizeof( backend::half_t ) ) );
-	state_.moe = engine::modules::MoE::alloc_scratch( arena, E_local, config_.top_k, config_.hidden_size, config_.intermediate_size, R * window_, mtp_on_ || gf_.enabled || !runtime::options().nvfp4_expert_layers.empty() );
+	state_.moe = engine::modules::MoE::alloc_scratch( arena, E_local, config_.top_k, config_.hidden_size, config_.intermediate_size, R * window_, mtp_on_ || !runtime::options().nvfp4_expert_layers.empty() );
 	// The fused decode kernels read cold experts from host memory a little slower than the persistent kernel (6.4 vs 6.8 tok/s at a
 	// 50% tier), but with most experts resident they are far faster (the persistent kernel costs ~11 ms a token more at 99% resident): only a
 	// small resident set keeps the persistent path. expert_cache=auto decides when the fraction is known
@@ -2865,6 +2866,15 @@ bool Glm5NextPipeline::load_dfly2( const char* dir, backend::stream_t stream ) {
 		}
 		else {
 			mw.type = pod::QuantType::NVFP4;
+			if ( state_.moe.nv_h == nullptr ) {
+				// NVFP4 experts take their own scratch (an EXL3 drafter does not need it)
+				auto& sc = state_.moe;
+				sc.nv_h = static_cast<backend::half_t*>( engine::core::arena_alloc( arena, static_cast<size_t>( MOE_NVFP4_ROWS ) * c.top_k * config_.intermediate_size * sizeof( backend::half_t ) ) );
+				sc.nv_partial = static_cast<float*>( engine::core::arena_alloc( arena, static_cast<size_t>( MOE_NVFP4_ROWS ) * c.top_k * H * sizeof( float ) ) );
+				sc.nv_disp = static_cast<int*>( engine::core::arena_alloc( arena, static_cast<size_t>( engine::modules::nvfp4_disp_ints( local ) ) * sizeof( int ) ) );
+				sc.nv_ctr = static_cast<int*>( engine::core::arena_alloc( arena, static_cast<size_t>( H / 32 ) * sizeof( int ) ) );
+				backend::memset_async( sc.nv_ctr, 0, static_cast<size_t>( H / 32 ) * sizeof( int ), stream );
+			}
 			for ( int e = 0; e < local; ++e ) {
 				const std::string b = p + "mlp.experts." + std::to_string( first + e ) + ".";
 				mw.gate[e] = repo.quantize_nvfp4_slice( ( b + "gate_proj" ).c_str(), arena, true, e_rank, e_parts, 0, stream );
