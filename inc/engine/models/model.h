@@ -372,6 +372,16 @@ public:
 	virtual void dspark_forward( int slot, int pos, int from, int win_start, int anchor, backend::stream_t stream = nullptr ) { (void) slot; (void) pos; (void) from; (void) win_start; (void) anchor; (void) stream; ENGINE_ASSERT( false, "model has no DSpark drafter" ); }
 	virtual void dspark_chain( const backend::half_t* const* peer_shards, int peer_cols, int anchor, int* drafts, float* conf, backend::stream_t stream = nullptr ) { (void) peer_shards; (void) peer_cols; (void) anchor; (void) drafts; (void) conf; (void) stream; ENGINE_ASSERT( false, "model has no DSpark drafter" ); }
 
+	// 5f. DFly2 block drafter (a block of B rows: the anchor and B - 1 draft slots; draft layers reading paired target layers' caches and selections, then a
+	// per-slot hidden correction whose argmax feeds the next slot). The model keeps, per slot and position, the target's final hidden and the paired layers'
+	// selections while a drafter is loaded. A round for the anchor token at `pos` (not yet forwarded), every rank, in lockstep:
+	//   dfly2_backbone: the fusion and the draft layers over the block; dfly2_step(s = 1 .. B - 1): the correction of slot s given the token drafted for
+	//   slot s - 1 (the anchor for s = 1); *tok, *val: this rank's vocabulary-shard argmax of the slot's logits (the cluster merges them)
+	virtual bool load_dfly2( const char* dir, backend::stream_t stream = nullptr ) { (void) dir; (void) stream; return false; }
+	virtual int dfly2_block() const { return 0; }
+	virtual void dfly2_backbone( int slot, int pos, int anchor, backend::stream_t stream = nullptr ) { (void) slot; (void) pos; (void) anchor; (void) stream; ENGINE_ASSERT( false, "model has no DFly2 drafter" ); }
+	virtual void dfly2_step( int slot, int pos, int s, int prev_token, int* tok, float* val, backend::stream_t stream = nullptr ) { (void) slot; (void) pos; (void) s; (void) prev_token; (void) tok; (void) val; (void) stream; ENGINE_ASSERT( false, "model has no DFly2 drafter" ); }
+
 	// 6. Output descriptors & tapped states
 	virtual pod::TensorView& logits() = 0;
 	virtual const pod::TensorView& logits() const = 0;

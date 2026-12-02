@@ -1078,6 +1078,17 @@ void tap_store_kernel( const float* __restrict__ streams, half* __restrict__ rin
 	for ( int d = threadIdx.x; d < hidden; d += blockDim.x ) dst[d] = __float2half_rn( 0.25f * scale * ( s[d] + s[hidden + d] + s[2 * hidden + d] + s[3 * hidden + d] ) );
 }
 
+// ring[slot][pos % WINDOW] = src[row] (row_bytes a row, a multiple of 4) for rows at positions >= floor_pos
+__global__ __launch_bounds__( 256 )
+void row_ring_store_kernel( const uint8_t* __restrict__ src, uint8_t* __restrict__ ring, int row_bytes, int floor_pos, const pod::BatchRows* __restrict__ rows, size_t ring_slot_stride ) {
+	const int r = blockIdx.x;
+	const int pos = rows->pos[r];
+	if ( pos < floor_pos ) return;
+	const uint32_t* s = reinterpret_cast<const uint32_t*>( src + static_cast<size_t>( r ) * row_bytes );
+	uint32_t* d = reinterpret_cast<uint32_t*>( ring + static_cast<size_t>( rows->slot[r] ) * ring_slot_stride + static_cast<size_t>( pos % DSV4::WINDOW ) * row_bytes );
+	for ( int i = threadIdx.x; i < row_bytes / 4; i += blockDim.x ) d[i] = s[i];
+}
+
 __global__ __launch_bounds__( 256 )
 void tap_gather_kernel( const half* __restrict__ ring, half* __restrict__ out, int slot, int first, int taps_hidden, size_t ring_slot_stride ) {
 	const half* src = ring + static_cast<size_t>( slot ) * ring_slot_stride + static_cast<size_t>( ( first + blockIdx.x ) % DSV4::WINDOW ) * taps_hidden;
@@ -1170,6 +1181,133 @@ void dspark_attend_kernel( const half* __restrict__ q, const uint8_t* __restrict
 			reinterpret_cast<half2*>( dst )[lane + 32 * i] = __floats2half2_rn( q_e4m3( v[i].x, s ), q_e4m3( v[i].y, s ) );
 		}
 	}
+}
+
+// DFly2 drafter attention (see DSV4::dfly_attend): the keys are the ring window [w0, t] of a layer of `slot`, the entries of one shared selection of
+// the compressed cache, then the block's own keys of rows 0 .. nblk(r) - 1 (nblk = r + 1 when causal, else all rows) with a per-head bias of the
+// distance; the output is the latent of the softmax with the per-head sink as a null key, unrotated, [row][head][HD]
+template <int HPW>
+__global__ __launch_bounds__( ATT_THREADS )
+void dfly_attend_kernel( const half* __restrict__ q, const uint8_t* __restrict__ ring, const uint8_t* __restrict__ comp_kv, const int* __restrict__ sel, const int* __restrict__ nsel,
+	const uint8_t* __restrict__ blk, const float* __restrict__ bias, const float* __restrict__ sink, const float2* __restrict__ rope, half* __restrict__ o, int nh, int layer,
+	int rows_n, const pod::BatchRows* __restrict__ rows, int slot, int w0, int t, size_t ring_slot_stride, size_t comp_slot_stride, int blk_pos0, int blk_n ) {
+	extern __shared__ half2 att_smem[];
+	half2* qs = att_smem;
+	half2* ks = att_smem + nh * ( HD / 2 );
+	const int r = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+	const float2* cs_row = rope + static_cast<size_t>( rows->pos[r] ) * ( ROPE / 2 );
+	for ( int i = tid; i < nh * ( HD / 2 ); i += ATT_THREADS ) {
+		const int h = i / ( HD / 2 ), c = i % ( HD / 2 );
+		float2 v = __half22float2( reinterpret_cast<const half2*>( q + ( static_cast<size_t>( r ) * nh + h ) * HD )[c] );
+		if ( c * 2 >= ROPE0 ) rot( v.x, v.y, cs_row[c - ROPE0 / 2], false );
+		qs[i] = __floats2half2_rn( v.x, v.y );
+	}
+	const uint8_t* wring = ring ? ring + static_cast<size_t>( slot ) * ring_slot_stride + static_cast<size_t>( layer ) * DSV4::RING * DSV4::WIN_ROW : nullptr;
+	const uint8_t* cbase = comp_kv ? comp_kv + static_cast<size_t>( slot ) * comp_slot_stride : nullptr;
+	const int n_win = wring ? max( 0, t - w0 + 1 ) : 0;
+	const int n_cmp = cbase ? nsel[0] : 0;
+	const int n_blk = blk ? ( blk_n >= 0 ? blk_n : rows->pos[r] - blk_pos0 + 1 ) : 0;
+	const int total = n_win + n_cmp + n_blk;
+	const float scale = rsqrtf( static_cast<float>( HD ) );
+	float m[HPW], l[HPW];
+	float2 acc[HPW][8];
+	#pragma unroll
+	for ( int j = 0; j < HPW; ++j ) {
+		m[j] = -1e30f;
+		l[j] = 0.0f;
+		#pragma unroll
+		for ( int i = 0; i < 8; ++i ) acc[j][i] = make_float2( 0.0f, 0.0f );
+	}
+	for ( int k0 = 0; k0 < total; k0 += ATT_TILE ) {
+		__syncthreads();
+		const int nk = min( ATT_TILE, total - k0 );
+		for ( int i = tid; i < nk * ( HD / 8 ); i += ATT_THREADS ) {
+			const int k = i / ( HD / 8 ), c = i % ( HD / 8 );
+			const int e = k0 + k;
+			uint4 v;
+			if ( e < n_win ) v = win_dims8( wring + static_cast<size_t>( ( w0 + e ) % DSV4::RING ) * DSV4::WIN_ROW, c );
+			else if ( e < n_win + n_cmp ) v = comp_dims8( cbase + static_cast<size_t>( sel[e - n_win] ) * DSV4::COMP_ROW, c );
+			else v = win_dims8( blk + static_cast<size_t>( ( blk_pos0 + e - n_win - n_cmp ) % DSV4::RING ) * DSV4::WIN_ROW, c );
+			reinterpret_cast<uint4*>( ks + k * ( HD / 2 ) )[c] = v;
+		}
+		__syncthreads();
+		for ( int k = 0; k < nk; ++k ) {
+			const int e = k0 + k;
+			float2 kv[8];
+			#pragma unroll
+			for ( int i = 0; i < 8; ++i ) kv[i] = __half22float2( ks[k * ( HD / 2 ) + lane + 32 * i] );
+			#pragma unroll
+			for ( int j = 0; j < HPW; ++j ) {
+				const int h = warp * HPW + j;
+				float dot = 0.0f;
+				#pragma unroll
+				for ( int i = 0; i < 8; ++i ) {
+					const float2 qv = __half22float2( qs[h * ( HD / 2 ) + lane + 32 * i] );
+					dot = fmaf( qv.x, kv[i].x, fmaf( qv.y, kv[i].y, dot ) );
+				}
+				dot = engine::math::warp_sum( dot ) * scale;
+				if ( bias != nullptr && e >= n_win + n_cmp ) dot += bias[h * 16 + ( rows->pos[r] - blk_pos0 - ( e - n_win - n_cmp ) )];
+				const float mn = fmaxf( m[j], dot );
+				const float corr = expf( m[j] - mn ), p = expf( dot - mn );
+				l[j] = l[j] * corr + p;
+				#pragma unroll
+				for ( int i = 0; i < 8; ++i ) {
+					acc[j][i].x = acc[j][i].x * corr + p * kv[i].x;
+					acc[j][i].y = acc[j][i].y * corr + p * kv[i].y;
+				}
+				m[j] = mn;
+			}
+		}
+	}
+	#pragma unroll
+	for ( int j = 0; j < HPW; ++j ) {
+		const int h = warp * HPW + j;
+		const float mn = fmaxf( m[j], sink[h] );
+		const float corr = expf( m[j] - mn );
+		const float f = corr / ( l[j] * corr + expf( sink[h] - mn ) );
+		half2* dst = reinterpret_cast<half2*>( o + ( static_cast<size_t>( r ) * nh + h ) * HD );
+		#pragma unroll
+		for ( int i = 0; i < 8; ++i ) dst[lane + 32 * i] = __floats2half2_rn( acc[j][i].x * f, acc[j][i].y * f );
+	}
+}
+
+// out = ctx + tanh(gate[row][h] + gate_bias[h][slot0 + row]) * blk (blk null: ctx), inverse rotation at the row's position, the E4M3 grid, group-major
+// as attend_kernel writes it. One warp a (row, head)
+__global__ __launch_bounds__( 256 )
+void dfly_finish_kernel( const half* __restrict__ ctx, const half* __restrict__ blk, const half* __restrict__ gate, const float* __restrict__ gate_bias, const float2* __restrict__ rope,
+	half* __restrict__ o, int nh, int rows_n, const pod::BatchRows* __restrict__ rows, int slot0 ) {
+	const int w = blockIdx.x * 8 + ( threadIdx.x >> 5 ), lane = threadIdx.x & 31;
+	if ( w >= rows_n * nh ) return;
+	const int r = w / nh, h = w % nh;
+	float g = 0.0f;
+	if ( blk != nullptr ) g = tanhf( __half2float( gate[static_cast<size_t>( r ) * nh + h] ) + gate_bias[h * 16 + slot0 + r] );
+	const half2* c = reinterpret_cast<const half2*>( ctx + static_cast<size_t>( w ) * HD );
+	const half2* b = blk ? reinterpret_cast<const half2*>( blk + static_cast<size_t>( w ) * HD ) : nullptr;
+	float2 v[8];
+	#pragma unroll
+	for ( int i = 0; i < 8; ++i ) {
+		float2 x = __half22float2( c[lane + 32 * i] );
+		if ( b != nullptr ) {
+			const float2 y = __half22float2( b[lane + 32 * i] );
+			x.x += g * y.x;
+			x.y += g * y.y;
+		}
+		v[i] = __half22float2( __floats2half2_rn( x.x, x.y ) );
+	}
+	rot( v[7].x, v[7].y, rope[static_cast<size_t>( rows->pos[r] ) * ( ROPE / 2 ) + lane], true );
+	const int G = DSV4::GROUP_HEADS;
+	half* dst = o + ( static_cast<size_t>( h / G ) * rows_n + r ) * ( G * HD ) + static_cast<size_t>( h % G ) * HD;
+	#pragma unroll
+	for ( int i = 0; i < 8; ++i ) {
+		const float amax = group_max<16>( fmaxf( fabsf( v[i].x ), fabsf( v[i].y ) ) );
+		const float s = e4m3_scale_pow2( amax );
+		reinterpret_cast<half2*>( dst )[lane + 32 * i] = __floats2half2_rn( q_e4m3( v[i].x, s ), q_e4m3( v[i].y, s ) );
+	}
+}
+
+__global__ void gate_add_kernel( half* __restrict__ out, const half* __restrict__ base, const half* __restrict__ gate, const half* __restrict__ delta, int n ) {
+	const int i = blockIdx.x * blockDim.x + threadIdx.x;
+	if ( i < n ) out[i] = __float2half_rn( __half2float( base[i] ) + __half2float( gate[i] ) * __half2float( delta[i] ) );
 }
 
 __global__ void concat_groups_kernel( const half* __restrict__ in, half* __restrict__ out, int groups, int n, int rows ) {
@@ -1465,6 +1603,10 @@ void DSV4::tap_store( const float* streams, half* ring, int tap, int taps, int h
 	tap_store_kernel<<<rows, 256, 0, stream>>>( streams, ring, tap, taps, hidden, scale, floor_pos, d_rows, ring_slot_stride );
 }
 
+void DSV4::row_ring_store( const void* src, void* ring, int row_bytes, int floor_pos, int rows, const pod::BatchRows* d_rows, size_t ring_slot_stride, cudaStream_t stream ) {
+	row_ring_store_kernel<<<rows, 256, 0, stream>>>( static_cast<const uint8_t*>( src ), static_cast<uint8_t*>( ring ), row_bytes, floor_pos, d_rows, ring_slot_stride );
+}
+
 void DSV4::tap_gather( const half* ring, half* out, int slot, int first, int n, int taps, int hidden, size_t ring_slot_stride, cudaStream_t stream ) {
 	tap_gather_kernel<<<n, 256, 0, stream>>>( ring, out, slot, first, taps * hidden, ring_slot_stride );
 }
@@ -1492,6 +1634,34 @@ void DSV4::dspark_attend( const half* q, const uint8_t* ring, const uint8_t* blk
 		case 2: dspark_attend_kernel<2><<<rows, ATT_THREADS, smem, stream>>>( q, ring, blk, sink, rope, o, nh, layer, rows, d_rows, slot, w0, t, ring_slot_stride ); break;
 		default: dspark_attend_kernel<4><<<rows, ATT_THREADS, smem, stream>>>( q, ring, blk, sink, rope, o, nh, layer, rows, d_rows, slot, w0, t, ring_slot_stride ); break;
 	}
+}
+
+void DSV4::dfly_attend( const half* q, const uint8_t* ring, const uint8_t* comp_kv, const int* sel, const int* nsel, const uint8_t* blk, const float* bias, const float* sink,
+	const float* rope_f, half* o, int nh, int layer, int rows, const pod::BatchRows* d_rows, int slot, int w0, int t, size_t ring_slot_stride, size_t comp_slot_stride, int blk_pos0, int blk_n,
+	cudaStream_t stream ) {
+	const float2* rope = reinterpret_cast<const float2*>( rope_f );
+	const size_t smem = static_cast<size_t>( nh + ATT_TILE ) * ( HD / 2 ) * sizeof( half2 );
+	ENGINE_ASSERT( nh == 8 || nh == 16 || nh == 32, "DSV4::dfly_attend: heads per rank must be 8, 16 or 32" );
+	if ( nh == 32 ) {
+		static bool attr[ENGINE_NUM_GPUS] = {};
+		int dev = 0;
+		cudaGetDevice( &dev );
+		if ( !attr[dev] ) { cudaFuncSetAttribute( dfly_attend_kernel<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024 ); attr[dev] = true; }
+	}
+	switch ( nh / 8 ) {
+		case 1: dfly_attend_kernel<1><<<rows, ATT_THREADS, smem, stream>>>( q, ring, comp_kv, sel, nsel, blk, bias, sink, rope, o, nh, layer, rows, d_rows, slot, w0, t, ring_slot_stride, comp_slot_stride, blk_pos0, blk_n ); break;
+		case 2: dfly_attend_kernel<2><<<rows, ATT_THREADS, smem, stream>>>( q, ring, comp_kv, sel, nsel, blk, bias, sink, rope, o, nh, layer, rows, d_rows, slot, w0, t, ring_slot_stride, comp_slot_stride, blk_pos0, blk_n ); break;
+		default: dfly_attend_kernel<4><<<rows, ATT_THREADS, smem, stream>>>( q, ring, comp_kv, sel, nsel, blk, bias, sink, rope, o, nh, layer, rows, d_rows, slot, w0, t, ring_slot_stride, comp_slot_stride, blk_pos0, blk_n ); break;
+	}
+}
+
+void DSV4::dfly_finish( const half* ctx, const half* blk, const half* gate, const float* gate_bias, const float* rope_f, half* o, int nh, int rows, const pod::BatchRows* d_rows, int slot0,
+	cudaStream_t stream ) {
+	dfly_finish_kernel<<<( rows * nh + 7 ) / 8, 256, 0, stream>>>( ctx, blk, gate, gate_bias, reinterpret_cast<const float2*>( rope_f ), o, nh, rows, d_rows, slot0 );
+}
+
+void DSV4::gate_add( backend::half_t* out, const backend::half_t* base, const backend::half_t* gate, const backend::half_t* delta, int n, cudaStream_t stream ) {
+	gate_add_kernel<<<( n + 255 ) / 256, 256, 0, stream>>>( out, base, gate, delta, n );
 }
 
 void DSV4::concat_groups( const half* in, half* out, int groups, int n, int rows, cudaStream_t stream ) {

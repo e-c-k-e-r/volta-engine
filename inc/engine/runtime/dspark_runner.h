@@ -12,7 +12,8 @@ class ModelCluster;
 // longest matching prefix. A draft offered from outside (spec_suffix) replaces drafting. A round without a draft is a plain step.
 class DSparkRunner : public Speculator {
 public:
-	bool init( ModelCluster& mc );
+	// dfly2: the DFly2 drafter (block_size - 1 draft tokens a round, no confidence head, all verified; the model keeps its per-position state while it forwards)
+	bool init( ModelCluster& mc, bool dfly2 = false );
 	void shutdown() override { mc_ = nullptr; }
 
 	void claim( int slot ) override;
@@ -24,8 +25,8 @@ public:
 	bool takes_offered_draft() const override { return true; }
 	void on_prefill_chunk( int slot, const int* tokens, int rows, int pos0 ) override;
 	// Snapshots carry the last WINDOW positions' taps: a restore re-derives the drafter's window KV from them
-	bool needs_taps() const override { return true; }
-	bool cheap_snapshot_taps() const override { return true; }
+	bool needs_taps() const override { return !dfly2_; }
+	bool cheap_snapshot_taps() const override { return !dfly2_; }
 	void on_restore( int slot, int tokens ) override;
 	void step_stats( int* attempts, int* hits ) const override;
 	void profile_dump() override;
@@ -38,11 +39,13 @@ private:
 		bool fresh = true;     // no prefill chunk seen since the claim
 		int valid_from = 0;    // first position whose taps were recorded (a prefill resumed from a restored prefix starts there)
 		int ingested = 0;      // the drafter's window KV holds the positions below this
+		bool stale = false;    // dfly2: a restore left no target state for the last committed row (one plain step records it)
 		int n = 0;             // tokens offered for the next round
 		int tok[8] = {};
 	};
 	SlotState st_[kMaxSlots];
 	int block_ = 0;
+	bool dfly2_ = false;
 	float conf_th_ = 0.5f;
 	int att_[8] = {};
 	int hit_[8] = {};

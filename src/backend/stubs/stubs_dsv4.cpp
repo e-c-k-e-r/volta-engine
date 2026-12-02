@@ -34,6 +34,11 @@ __attribute__(( weak )) void DSV4::tap_store( const float* streams, backend::hal
 	__builtin_unreachable();
 }
 
+__attribute__(( weak )) void DSV4::row_ring_store( const void*, void*, int, int, int, const pod::BatchRows*, size_t, backend::stream_t ) {
+	ENGINE_UNSUPPORTED( "DSV4::row_ring_store" );
+	__builtin_unreachable();
+}
+
 __attribute__(( weak )) void DSV4::tap_gather( const backend::half_t* ring, backend::half_t* out, int slot, int first, int n, int taps, int hidden, size_t ring_slot_stride, backend::stream_t stream ) {
 	ENGINE_UNSUPPORTED( "DSV4::tap_gather" );
 	__builtin_unreachable();
@@ -41,6 +46,21 @@ __attribute__(( weak )) void DSV4::tap_gather( const backend::half_t* ring, back
 
 __attribute__(( weak )) void DSV4::dspark_attend( const backend::half_t* q, const uint8_t* ring, const uint8_t* blk, const float* sink, const float* rope, backend::half_t* o, int nh, int layer, int rows, const pod::BatchRows* d_rows, int slot, int w0, int t, size_t ring_slot_stride, float* ws, backend::stream_t stream ) {
 	ENGINE_UNSUPPORTED( "DSV4::dspark_attend" );
+	__builtin_unreachable();
+}
+
+__attribute__(( weak )) void DSV4::dfly_attend( const backend::half_t*, const uint8_t*, const uint8_t*, const int*, const int*, const uint8_t*, const float*, const float*, const float*, backend::half_t*, int, int, int, const pod::BatchRows*, int, int, int, size_t, size_t, int, int, backend::stream_t ) {
+	ENGINE_UNSUPPORTED( "DSV4::dfly_attend" );
+	__builtin_unreachable();
+}
+
+__attribute__(( weak )) void DSV4::dfly_finish( const backend::half_t*, const backend::half_t*, const backend::half_t*, const float*, const float*, backend::half_t*, int, int, const pod::BatchRows*, int, backend::stream_t ) {
+	ENGINE_UNSUPPORTED( "DSV4::dfly_finish" );
+	__builtin_unreachable();
+}
+
+__attribute__(( weak )) void DSV4::gate_add( backend::half_t*, const backend::half_t*, const backend::half_t*, const backend::half_t*, int, backend::stream_t ) {
+	ENGINE_UNSUPPORTED( "DSV4::gate_add" );
 	__builtin_unreachable();
 }
 

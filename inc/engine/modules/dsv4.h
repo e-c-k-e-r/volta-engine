@@ -82,6 +82,9 @@ struct DSV4 {
 	// floor_pos are not stored (a long chunk would wrap onto itself)
 	static void tap_store( const float* streams, backend::half_t* ring, int tap, int taps, int hidden, float scale, int floor_pos, int rows, const pod::BatchRows* d_rows,
 		size_t ring_slot_stride, backend::stream_t stream );
+	// ring[slot][pos % WINDOW] = src[row] (row_bytes, a multiple of 4) for the rows at positions >= floor_pos (strides in bytes): the DFly2 drafter's per-position
+	// snapshots of the target's final hidden and of a paired layer's selection
+	static void row_ring_store( const void* src, void* ring, int row_bytes, int floor_pos, int rows, const pod::BatchRows* d_rows, size_t ring_slot_stride, backend::stream_t stream );
 	// out[r] = the taps row of position first + r of a slot, r < n
 	static void tap_gather( const backend::half_t* ring, backend::half_t* out, int slot, int first, int n, int taps, int hidden, size_t ring_slot_stride, backend::stream_t stream );
 	// Attention of a drafter block: nh heads, query rows `rows` (positions d_rows->pos, slot 0 of the scratch), over the window ring's positions
@@ -89,6 +92,19 @@ struct DSV4 {
 	// block is not causal). Same scaling, sink, inverse rotation and output grid as attend; ws as attend's (up to MAX_BATCH rows)
 	static void dspark_attend( const backend::half_t* q, const uint8_t* ring, const uint8_t* blk, const float* sink, const float* rope, backend::half_t* o,
 		int nh, int layer, int rows, const pod::BatchRows* d_rows, int slot, int w0, int t, size_t ring_slot_stride, float* ws, backend::stream_t stream );
+
+	// DFly2 drafter attention: q [rows, nh, HD] unrotated (roped at the rows' positions) over the window ring positions [w0, t] of `layer` of `slot` (ring null: none),
+	// the entries sel[0 .. nsel[0]) of comp_kv (null: none; one selection for all rows) and, with blk (a ring written by window_store at the rows' positions), the
+	// block's keys of rows 0 .. r (causal) or all rows, with bias [nh][16] (null: none) added by the distance r - key. sink [nh]. o [rows, nh, HD]: the latent
+	static void dfly_attend( const backend::half_t* q, const uint8_t* ring, const uint8_t* comp_kv, const int* sel, const int* nsel, const uint8_t* blk, const float* bias, const float* sink,
+		const float* rope, backend::half_t* o, int nh, int layer, int rows, const pod::BatchRows* d_rows, int slot, int w0, int t, size_t ring_slot_stride, size_t comp_slot_stride,
+		int blk_pos0, int blk_n, backend::stream_t stream );
+	// o = grouped E4M3 (as attend) of inverse-roped ctx + tanh(gate[row][h] + gate_bias[h][slot0 + row]) * blk (blk null: ctx alone)
+	static void dfly_finish( const backend::half_t* ctx, const backend::half_t* blk, const backend::half_t* gate, const float* gate_bias, const float* rope, backend::half_t* o, int nh,
+		int rows, const pod::BatchRows* d_rows, int slot0, backend::stream_t stream );
+
+	// out[i] = base[i] + gate[i] * delta[i]
+	static void gate_add( backend::half_t* out, const backend::half_t* base, const backend::half_t* gate, const backend::half_t* delta, int n, backend::stream_t stream );
 
 	// out[row][g * n + c] = in[g][row][c] for g < groups
 	static void concat_groups( const backend::half_t* in, backend::half_t* out, int groups, int n, int rows, backend::stream_t stream );

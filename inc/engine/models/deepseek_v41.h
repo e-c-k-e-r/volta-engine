@@ -2,6 +2,7 @@
 
 #include "engine/config.h"
 #include "engine/models/model.h"
+#include "engine/spec/dfly2.h"
 #include "engine/models/steer_host.h"
 #include "engine/core/tensor.h"
 #include "engine/core/arena.h"
@@ -160,6 +161,10 @@ public:
 	// Runtime steering (option steer): the edits act on the mean of the four residual streams after each layer's FFN update and shift every stream
 	// by the change (ResidualSteer::apply_streams); the DSpark drafter's forward is not steered
 	ENGINE_STEER_HOOKS( steer_ )
+	bool load_dfly2( const char* dir, backend::stream_t stream = nullptr ) override;
+	int dfly2_block() const override { return df_.cfg.block_size; }
+	void dfly2_backbone( int slot, int pos, int anchor, backend::stream_t stream = nullptr ) override;
+	void dfly2_step( int slot, int pos, int s, int prev_token, int* tok, float* val, backend::stream_t stream = nullptr ) override;
 	void dspark_forward( int slot, int pos, int from, int win_start, int anchor, backend::stream_t stream = nullptr ) override;
 	void dspark_chain( const backend::half_t* const* peer_shards, int peer_cols, int anchor, int* drafts, float* conf, backend::stream_t stream = nullptr ) override;
 	size_t seq_state_bytes( int from, int tokens, bool with_taps ) const override;
@@ -304,6 +309,29 @@ private:
 		int* d_chain = nullptr;                  // rank 0: [8] token ids of the chain
 		pod::TensorView memb, bias;              // rank 0: [8, markov_rank], [1, vocab]
 	} ds_;
+	// DFly2 drafter (speculator=dfly2, draft_model_dir = AngelSlim's DS-V4.1-Flash-DFly2-B6)
+	struct DFlyState {
+		bool enabled = false, loaded = false;
+		engine::spec::DFly2Config cfg;
+		std::vector<DeepseekV41LayerWeights> layers;            // the 3 draft layers (attention over a paired target layer, 128 MXFP4 experts)
+		std::unique_ptr<engine::loader::SafeTensorsRepo> repo;
+		pod::LinearWeight eh_proj;
+		pod::TensorView enorm, hnorm, fgate, final_norm;
+		// hidden correction
+		pod::TensorView hidden_norm, embed_norm, q_norm, kv_norm, attn_sink, block_sink, rel_bias, gate_bias;   // sinks / biases: this rank's heads (FP32)
+		pod::LinearWeight gate_proj, up_proj, down_proj, q_in, wq_b, kv_in, block_gate, wo_b;
+		std::vector<pod::LinearWeight> wo_a;
+		// the target's per-position state (ring of WINDOW positions a slot)
+		backend::half_t* hid_ring = nullptr;                     // [slot][WINDOW][hidden]: the final-norm hidden of the row
+		int* sel_ring[3] = {};                                   // [slot][WINDOW][TOPK]: a paired layer's selection of the row
+		int* nsel_ring[3] = {};                                  // [slot][WINDOW]
+		uint8_t* blk_ring = nullptr;                             // the backbone's block keys, then (cblk_ring) the correction's
+		uint8_t* cblk_ring = nullptr;
+		pod::BatchRows* d_blk_rows = nullptr;
+		pod::BatchRows* d_row = nullptr;
+		pod::TensorView hid, a_emb, prev_emb, comb, cn, cg, cu, ci, cdelta, cq, cq_n, cqb, cctx, cblk, cgate, ckv, ckvn, lat, h_out;
+		int* d_tok = nullptr;
+	} df_;
 	static constexpr float kTapScale = 1.0f / 16.0f;   // taps are stored scaled (the stream means pass FP16 at the BOS row); main_norm removes the scale
 	// Prefill truncation (prefill_truncate): layers from trunc_layer_ (the first that reads the shared compressed KV) run only the rows at
 	// positions >= prefill_end_ - trunc_keep_; the earlier rows get that layer's KV-source writes and window entries (attention_kv)

@@ -101,7 +101,7 @@ bool ModelCluster::init( const ClusterConfig& cfg ) {
 		// the speculator chosen below, after init
 		using Spec = engine::models::ModelPipeline::Speculation;
 		const Spec spec = cfg.speculate && opt.speculator == "mtp" ? Spec::Mtp
-			: cfg.speculate && ( opt.speculator == "dspark" || opt.speculator == "suffix" ) ? Spec::Other
+			: cfg.speculate && ( opt.speculator == "dspark" || opt.speculator == "dfly2" || opt.speculator == "suffix" ) ? Spec::Other
 			: !cfg.draft_model_dir.empty() ? Spec::DFlash : cfg.spec_rows ? Spec::Other : Spec::None;
 		models_[d]->set_speculation( spec );
 		models_[d]->set_model_dir( cfg.model_dir.c_str() );
@@ -167,6 +167,21 @@ bool ModelCluster::init( const ClusterConfig& cfg ) {
 		auto dspark = std::make_unique<DSparkRunner>();
 		if ( !dspark->init( *this ) ) return false;
 		runner_ = std::move( dspark );
+	}
+	else if ( opt.speculator == "dfly2" && cfg.speculate ) {
+		if ( cfg.draft_model_dir.empty() ) {
+			LOG_ERROR( "ModelCluster: speculator=dfly2 needs draft_model_dir (an AngelSlim DFly2 drafter checkpoint)\n" );
+			return false;
+		}
+		bool loaded[ENGINE_NUM_GPUS] = {};
+		pool_.run( [&]( int d ) {
+			loaded[d] = models_[d]->load_dfly2( cfg.draft_model_dir.c_str(), streams_[d] );
+			backend::stream_sync( streams_[d] );
+		} );
+		for ( int d = 0; d < tp_; ++d ) if ( !loaded[d] ) { LOG_ERROR( "ModelCluster: GPU %d could not load the DFly2 drafter from %s\n", d, cfg.draft_model_dir.c_str() ); return false; }
+		auto dfly = std::make_unique<DSparkRunner>();
+		if ( !dfly->init( *this, true ) ) return false;
+		runner_ = std::move( dfly );
 	}
 	else if ( opt.speculator == "suffix" && cfg.speculate ) {
 		if ( !models_[0]->free_rollback() ) {
@@ -420,6 +435,26 @@ void ModelCluster::dspark_draft( int slot, int pos, int from, int win_start, int
 		peer_cols = models_[d]->shard_logits_cols();
 	}
 	models_[0]->dspark_chain( peer_shards, peer_cols, anchor, drafts, conf, streams_[0] );
+}
+
+void ModelCluster::dfly2_draft( int slot, int pos, int anchor, int* drafts ) {
+	const int B = models_[0]->dfly2_block();
+	pool_.run( [&]( int d ) {
+		models_[d]->dfly2_backbone( slot, pos, anchor, streams_[d] );
+		backend::stream_sync( streams_[d] );
+	} );
+	int prev = anchor;
+	for ( int s = 1; s < B; ++s ) {
+		int toks[ENGINE_NUM_GPUS][pod::MAX_BATCH];
+		float vals[ENGINE_NUM_GPUS][pod::MAX_BATCH];
+		pool_.run( [&]( int d ) {
+			models_[d]->dfly2_step( slot, pos, s, prev, &toks[d][0], &vals[d][0], streams_[d] );
+		} );
+		int out = 0;
+		merge_shard_argmax( toks, vals, 1, &out );
+		drafts[s - 1] = out;
+		prev = out;
+	}
 }
 
 void ModelCluster::mtp_step( int slot, int pos0, int count, const int* tokens, int hidden_mode, int hist_row0, bool logits_last ) {

@@ -8,12 +8,13 @@
 
 namespace engine::runtime {
 
-bool DSparkRunner::init( ModelCluster& mc ) {
+bool DSparkRunner::init( ModelCluster& mc, bool dfly2 ) {
 	mc_ = &mc;
-	block_ = mc.model( 0 ).dspark_block();
+	dfly2_ = dfly2;
+	block_ = dfly2 ? mc.model( 0 ).dfly2_block() - 1 : mc.model( 0 ).dspark_block();
 	ENGINE_ASSERT( block_ >= 1 && block_ <= 7, "DSparkRunner: the drafter's block must be 1 to 7 tokens" );
 	conf_th_ = static_cast<float>( runtime::options().dspark_conf );
-	LOG_INFO( "DSpark speculator: blocks of %d tokens, confidence threshold %.2f\n", block_, conf_th_ );
+	LOG_INFO( "%s speculator: blocks of %d tokens, confidence threshold %.2f\n", dfly2_ ? "DFly2" : "DSpark", block_, conf_th_ );
 	return true;
 }
 
@@ -40,6 +41,7 @@ void DSparkRunner::on_prefill_chunk( int slot, const int* tokens, int rows, int 
 	( void ) rows;
 	if ( !owns( slot ) ) return;
 	SlotState& S = st_[slot];
+	S.stale = false;
 	if ( S.fresh ) {
 		S.fresh = false;
 		S.valid_from = pos0;
@@ -51,6 +53,7 @@ void DSparkRunner::on_prefill_chunk( int slot, const int* tokens, int rows, int 
 void DSparkRunner::on_restore( int slot, int tokens ) {
 	if ( !owns( slot ) ) return;
 	SlotState& S = st_[slot];
+	S.stale = true;
 	S.fresh = false;
 	S.valid_from = MAX( 0, tokens - 128 );
 	S.ingested = S.valid_from;
@@ -85,13 +88,19 @@ SpecResult DSparkRunner::speculate( int slot, int anchor, int pos, float depth_t
 		for ( int i = 0; i < active; ++i ) cands[i] = S.tok[i];
 		++offered_rounds_;
 	}
-	else if ( room >= block_ + 1 && pos >= 1 ) {
+	else if ( room >= block_ + 1 && pos >= 1 && !( dfly2_ && S.stale ) ) {
 		int drafts[8] = {};
 		float conf[8] = {};
-		mc.dspark_draft( slot, pos, MAX( S.ingested, S.valid_from ), S.valid_from, anchor, drafts, conf );
-		S.ingested = pos;
 		int n = 0;
-		while ( n < block_ && 1.0f / ( 1.0f + std::exp( -conf[n] ) ) >= conf_th_ ) ++n;
+		if ( dfly2_ ) {
+			mc.dfly2_draft( slot, pos, anchor, drafts );
+			n = block_;
+		}
+		else {
+			mc.dspark_draft( slot, pos, MAX( S.ingested, S.valid_from ), S.valid_from, anchor, drafts, conf );
+			S.ingested = pos;
+			while ( n < block_ && 1.0f / ( 1.0f + std::exp( -conf[n] ) ) >= conf_th_ ) ++n;
+		}
 		for ( int i = 0; i < n; ++i ) cands[i] = drafts[i];
 		active = n;
 		++drafted_rounds_;
@@ -101,6 +110,7 @@ SpecResult DSparkRunner::speculate( int slot, int anchor, int pos, float depth_t
 	++rounds_;
 	if ( active < 1 ) {
 		// nothing worth verifying: one plain step
+		S.stale = false;
 		mc.forward( &anchor, 1, pos, slot );
 		if ( sampled ) {
 			Candidates c1[1];
