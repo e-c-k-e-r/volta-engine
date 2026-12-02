@@ -194,6 +194,7 @@ public:
 	void commit_spec_row( int slot_id, int row, backend::stream_t stream = nullptr ) override;
 	void commit_spec_rows( int slot_id, int first_row, int last_row, backend::stream_t stream = nullptr ) override;
 	bool spec_commit_always() const override { return use_journal_; }
+	bool has_spec_state() const override { return true; }
 	void set_snapshot_taps( bool on ) override { snap_taps_ = on; }
 	// a snapshot may end inside a pool: the plane ring it saves holds the open pool's tokens, and the row that completes the pool builds it (checked at
 	// cuts 1025 and 1027, FP16 and FP8 latents, with and without kv_pool: restores equal the split prefill bit for bit)

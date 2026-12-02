@@ -292,6 +292,7 @@ public:
 		commit_spec_row( slot_id, last_row, stream );
 	}
 	virtual bool spec_commit_always() const { return false; }
+	virtual bool has_spec_state() const { return false; }   // recurrent state a verify forward must publish per row and a round repairs (set_spec_snapshot / commit_spec_rows)
 	virtual void commit_spec_row( int slot_id, int row, backend::stream_t stream = nullptr ) { (void) slot_id; (void) row; (void) stream; ENGINE_ASSERT( false, "model has no speculative state slots" ); }
 
 	// 5b. Sequence snapshots for the prefix cache: everything a slot needs to resume after `tokens` positions (recurrent

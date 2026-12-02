@@ -132,6 +132,9 @@ SpecResult DSparkRunner::speculate( int slot, int anchor, int pos, float depth_t
 	int block[pod::MAX_BATCH];
 	block[0] = anchor;
 	for ( int i = 0; i < active; ++i ) block[1 + i] = cands[i];
+	// Recurrent layers (GLM's KDA) step through every verified row: they publish per-row state to repair from
+	const bool repair = mc.has_spec_state();
+	if ( repair ) mc.set_spec_snapshot( true );
 	mc.forward( block, active + 1, pos, slot );
 	int preds[pod::MAX_BATCH];
 	Candidates cs[pod::MAX_BATCH];
@@ -163,6 +166,11 @@ SpecResult DSparkRunner::speculate( int slot, int anchor, int pos, float depth_t
 	}
 	if ( res.accepted == active ) res.emitted[res.emitted_count++] = sampled ? sample_token( cs[active], *sp, *rng ) : preds[active];
 	accepted_ += res.accepted;
+	// State repair: the next round expects exactly accepted + 1 rows consumed ([anchor, c1 .. c_accepted])
+	if ( repair ) {
+		if ( res.accepted < active || mc.spec_commit_always() ) mc.commit_spec_rows( slot, 0, res.accepted );
+		mc.set_spec_snapshot( false );
+	}
 	res.next_pos = pos + 1 + res.accepted;
 	return res;
 }

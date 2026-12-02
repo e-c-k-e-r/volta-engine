@@ -150,7 +150,7 @@ bool Glm5NextPipeline::init(
 	mla_slots_ = config_.num_mla_layers + ( mtp_on_ ? 1 : 0 );
 	// Window prefill: chunks run layer by layer, the routed experts once over all their rows (not with the MTP head, which reads every prefill row)
 	const int pw = runtime::options().prefill_window < 0 ? 8 : runtime::options().prefill_window;   // -1: GLM's default, 8 chunks
-	window_ = ( !mtp_on_ && !gf_.enabled && pw > 1 ) ? std::min( pw, 16 ) : 1;
+	window_ = ( !mtp_on_ && pw > 1 ) ? std::min( pw, 16 ) : 1;
 	// Routed experts: sharded over the ranks (every rank holds a quarter of every expert's intermediate width, moe_tp,
 	// default) or expert-parallel (72 whole experts per rank, forced by the two-tier expert cache). The sharded layout balances
 	// the load: each active expert costs every rank the same, where expert-parallel waits for the rank that drew the most.
@@ -2776,9 +2776,9 @@ bool Glm5NextPipeline::load_dfly2( const char* dir, backend::stream_t stream ) {
 	if ( !engine::spec::read_dfly2_config( dir, c, &err ) ) { LOG_ERROR( "[glm5_next] DFly2 drafter %s: %s\n", dir, err.c_str() ); return false; }
 	const int H = config_.hidden_size, tp = config_.tp_size;
 	bool fits = c.kind == engine::spec::DFly2Config::Kind::GLM && c.hidden == H && c.heads == 64 && lh_ == 16 && c.layers == 3 && c.block_size <= 16 && c.index_layers == c.kv_layers &&
-		c.index_topk == DSA::TOPK && c.kv_lora == 512 && c.nope == 256 && c.v_dim == 256 && c.corr_intermediate == H && dsa_ && !kv_shard_ && c.moe_inter == config_.intermediate_size;
+		c.index_topk == DSA::TOPK && c.kv_lora == 512 && c.nope == 256 && c.v_dim == 256 && c.corr_intermediate == H && dsa_ && c.moe_inter == config_.intermediate_size;
 	for ( int l = 0; fits && l < 3; ++l ) fits = c.kv_layers[l] % 4 == 3 && c.kv_layers[l] / 4 < config_.num_mla_layers;
-	if ( !fits ) { LOG_ERROR( "[glm5_next] DFly2 drafter %s does not fit this model (needs dsa, no kv_shard)\n", dir ); return false; }
+	if ( !fits ) { LOG_ERROR( "[glm5_next] DFly2 drafter %s does not fit this model (needs dsa)\n", dir ); return false; }
 	std::vector<std::string> problems;
 	if ( !engine::spec::dfly2_check_checkpoint( dir, c, &problems ) ) {
 		for ( const auto& p : problems ) LOG_ERROR( "[glm5_next] DFly2 drafter: %s\n", p.c_str() );
@@ -2901,7 +2901,7 @@ bool Glm5NextPipeline::load_dfly2( const char* dir, backend::stream_t stream ) {
 	need( gf_.eh_proj.is_valid() && gf_.gate_proj.is_valid() && gf_.up_proj.is_valid() && gf_.down_proj.is_valid() && gf_.q_in.is_valid() && gf_.q_b.is_valid() && gf_.kv_in.is_valid() &&
 		gf_.o_proj.is_valid() && gf_.block_gate.is_valid(), "fusion / correction projections" );
 	backend::stream_sync( stream );
-	if ( rank_ == 0 || missing > 0 || runtime::options().mem_log ) LOG_INFO( "[RANK %d] DFly2 drafter: %.2f GiB (NVFP4 experts, FP16 dense), missing %d\n", rank_, ( arena.offset_bytes - bytes0 ) / 1073741824.0, missing );
+	if ( rank_ == 0 || missing > 0 || runtime::options().mem_log ) LOG_INFO( "[RANK %d] DFly2 drafter: %.2f GiB (%s experts, FP16 dense), missing %d\n", rank_, ( arena.offset_bytes - bytes0 ) / 1073741824.0, trellis ? "EXL3" : "NVFP4", missing );
 	gf_.loaded = missing == 0;
 	return gf_.loaded;
 }
@@ -2975,6 +2975,11 @@ void Glm5NextPipeline::dfly2_backbone( int slot, int pos, int anchor, backend::s
 		o_lat.shape[0] = B;
 		MLALatent::store( latent_ref(), kv_lora_norm_buf_, mla_idx, config_.max_seq, B, kv_ref, stream );
 		MLALatent::absorb_q( q_buf_, lw.kv_b_proj, q_lat, lh_, B, stream );
+		if ( kv_shard_ ) {
+			// the block's latents written by their owners before any rank reads them (as the trunk's layers do)
+			pod::TensorView sync = shard_sync_;
+			ring_->all_reduce( sync, stream );
+		}
 		DFly2::glm_sel_build( gf_.sel_ring[l] + at * DSA::KPAD, gf_.nk_ring[l] + at, gf_.sel_buf, gf_.nk_buf, pos, B, DSA::KPAD, stream );
 		MLALatent::attend( latent_ref(), q_lat, o_lat, mla_idx, config_.max_seq, B, lh_, kv_ref, latent_ws_, key_hint_, stream, gf_.sel_buf, gf_.nk_buf, ws_seq_ );
 		MLALatent::expand_out( o_lat, lw.kv_b_proj, mla_heads_out_, lh_, B, stream );

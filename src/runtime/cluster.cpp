@@ -1083,6 +1083,10 @@ void ModelCluster::set_spec_snapshot( bool on ) {
 	} );
 }
 
+bool ModelCluster::has_spec_state() const {
+	return models_[0] && models_[0]->has_spec_state();
+}
+
 bool ModelCluster::spec_commit_always() const {
 	return models_[0] && models_[0]->spec_commit_always();
 }
