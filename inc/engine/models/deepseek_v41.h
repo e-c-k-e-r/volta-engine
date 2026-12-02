@@ -239,6 +239,7 @@ private:
 	static constexpr int kHessStride = 14;   // per layer: 0 attention input, 1 FFN input, 2 wo_b input, 3 shared w2 input, 4 wq_b input, 5 engram.wkv input, 6 + g wo_a group g input
 	void alloc_hessians( pod::MemoryArena& arena, backend::stream_t stream );
 	void route_dump( int layer, int m, backend::stream_t stream );
+	void index_dump( int layer, int m, backend::stream_t stream );
 	pod::TensorView embed_table_;          // host BF16, rank 0
 	pod::TensorView final_norm_;
 	pod::LinearWeight lm_head_;

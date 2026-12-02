@@ -383,7 +383,7 @@ per-channel scales with its scale and input gradients, a row-weighted squared-er
 [--router 0] [--route-cand 0] [--hc 0] [--hc-lr 0.1] [--gains 0] [--gains-lr 1] [--reencode L] [--reencode-steps 0,0.003,0.01,0.03,0.1] [--reencode-feedback 0]
 [--router-teacher FILES] [--router-kl 0] [--router-kl-layers A-B] [--router-margin 0] [--router-calib 0] [--steps 64] [--batch 4] [--seqs 1] [--shuffle 0]
 [--lr 1e-3] [--warmup 2] [--lr-min 0.1] [--hold 4] [--train N] [--eval-every 16] [--adam-bits 32|8] [--opt-host 0|1] [--ckpt-host -1|0|1] [--keep -1|0|1]
-[--qsa 1] [--write 0|1] [--timing 0|1] [--check-inputs N] [--check-trace FILE] [--check-routes FILE]` tunes a Flash-Next EXL3 checkpoint end to end by Adam on
+[--qsa 1] [--write 0|1] [--timing 0|1] [--check-inputs N] [--check-trace FILE] [--check-routes FILE] [--model-type deepseek_v41 --index FILE]` tunes a Flash-Next EXL3 checkpoint (and GLM-5.3-Flash and DeepSeek-V4.1-Flash ones, below) end to end by Adam on
 KL( teacher || model ) over token sequences.
 
 * **What is tuned.** Every EXL3 tensor's input and output scales (log deltas on the checkpoint's) and the norms' weights (additive deltas: the
@@ -462,3 +462,12 @@ KL( teacher || model ) over token sequences.
   form's streams after every layer, chained from the embeddings, at those rows, with the share of the engine's routed experts (the trace's `.route`
   file) it picks too. `test_train_glm5_layer` and `test_train_glm5_tp` check the layers and the head against central differences and the tensor-parallel
   form against one device ([TESTS.md](TESTS.md)).
+* **DeepSeek-V4.1-Flash.** A DeepSeek checkpoint (`config.json`'s `deepseek_v41`, or `--model-type deepseek_v41`) runs `engine/train/dsv41.h`'s
+  training form, tensor parallel only like GLM's: the streams' lagged mHC pre carried from layer to layer with its gradient, attention by heads
+  (16 a device, the `wo_a` groups 2 a device, `wo_b` by rows), the Engram gate forward and backward into the streams (the tables and projections
+  frozen), the routed experts by expert with sqrt-softplus routing and the clamp before the SiLU, the head by vocabulary. It tunes every EXL3 tensor's
+  scales and the norms' weights (`attn_norm`, `ffn_norm`, `q_norm`, `kv_norm`, `norm`) as log deltas. The indexer is not differentiable: `--index FILE`
+  (required) is the teacher pass's `index_dump` over the same sequences (`test_ppl --ids --seq S --chunk 512 --topk-out` with `index_dump` set), whose
+  picks of compressed entries the attention holds fixed; a compressed KV source's entries are differentiated in the source layer only (the layers
+  that reuse them read them detached). The output links the shards it leaves unchanged (the Engram tables). `--expert-gib` as GLM's;
+  `--check-trace` is GLM's only. `test_train_dsv41_layer` checks a layer against central differences ([TESTS.md](TESTS.md)).

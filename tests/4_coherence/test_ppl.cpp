@@ -768,7 +768,7 @@ int main( int argc, char** argv ) {
 		ss << f.rdbuf();
 		text = ss.str();
 	}
-	else {
+	else if ( ids_file.empty() ) {   // the default text: docs/ (from the repo root)
 		std::vector<std::string> paths;
 		for ( const auto& e : std::filesystem::directory_iterator( "docs" ) ) if ( e.path().extension() == ".md" ) paths.push_back( e.path().string() );
 		std::sort( paths.begin(), paths.end() );

@@ -1989,6 +1989,7 @@ void DeepseekV41Pipeline::forward_window( const int* tokens, const pod::BatchRow
 		d_topk_w_ = win_topk_w_ + static_cast<size_t>( off[c] ) * K;
 		set_rows( m );
 		key_hint_ = chunks[c].pos[m - 1] + 1;
+		cur_rows_ = &chunks[c];
 		backend::memcpy_async( d_rows_, &chunks[c], chunks[c].upload_bytes(), backend::Copy::H2D, stream );
 		return m;
 	};
@@ -2383,6 +2384,7 @@ void DeepseekV41Pipeline::attention( int layer, DeepseekV41LayerWeights& lw, int
 			const int cand_mode = layer == config_.candidate_source ? 1 : layer > config_.candidate_source ? 2 : 0;
 			DSV4::indexer( qi_.ptr<const backend::half_t>(), wi_.ptr<const backend::half_t>(), idx_k_[s], idx_scores_, idx_cand_, idx_sel_, idx_nsel_, rope, lw.ratio, src_cap_[s],
 				cand_mode, config_.candidate_blocks, config_.candidate_block, m, d_rows_, idx_slot_stride_[s], runtime::options().indexer_tc, stream );
+			index_dump( layer, m, stream );
 		}
 		comp = comp_kv_[s];
 	}
@@ -2436,6 +2438,25 @@ void DeepseekV41Pipeline::ffn_front( DeepseekV41LayerWeights& lw, int m, backend
 	DSV4::route( norm_x_.ptr<const backend::half_t>(), lw.router_w_t.ptr<const backend::half_t>(), lw.router_bias.ptr<const float>(), lw.router_bias_vl.data ? lw.router_bias_vl.ptr<const float>() : nullptr, experts > 0 ? nullptr : d_img_flag_, lw.perm, d_topk_idx_, d_topk_w_, route_scratch_,
 		H, experts > 0 ? experts : config_.num_experts, top_k > 0 ? top_k : config_.top_k, config_.route_scale / ( experts == 0 && ( lw.gguf_experts || lw.fp4_experts ) ? kOutScale : 1.0f ), m, stream );
 	if ( experts == 0 ) route_dump( layer, m, stream );
+}
+
+// Debug (index_dump): the compressed entries an index source's indexer picked for each row of a prefill chunk, rank 0: int32 {layer, rows, slot,
+// first position, TOPK}, then rows x TOPK entry ids (-1 past the row's picks); the chunk's rows are one slot's consecutive positions
+void DeepseekV41Pipeline::index_dump( int layer, int m, backend::stream_t stream ) {
+	static const std::string& path = runtime::options().index_dump;
+	if ( path.empty() || rank_ != 0 || m <= pod::MAX_BATCH || cur_rows_ == nullptr ) return;
+	std::vector<int> sel( static_cast<size_t>( m ) * DSV4::TOPK ), nsel( m );
+	backend::memcpy_async( sel.data(), idx_sel_, sel.size() * sizeof( int ), backend::Copy::D2H, stream );
+	backend::memcpy_async( nsel.data(), idx_nsel_, nsel.size() * sizeof( int ), backend::Copy::D2H, stream );
+	backend::stream_sync( stream );
+	for ( int r = 0; r < m; ++r )
+		for ( int j = std::max( nsel[r], 0 ); j < DSV4::TOPK; ++j ) sel[static_cast<size_t>( r ) * DSV4::TOPK + j] = -1;
+	if ( FILE* f = std::fopen( path.c_str(), "ab" ) ) {
+		const int hdr[5] = { layer, m, cur_rows_->slot[0], cur_rows_->pos[0], DSV4::TOPK };
+		std::fwrite( hdr, sizeof( int ), 5, f );
+		std::fwrite( sel.data(), sizeof( int ), sel.size(), f );
+		std::fclose( f );
+	}
 }
 
 // Debug (route_dump), as GLM's: {layer, rows, first position, K}, the rows' expert ids (int32), the router's input rows (FP16); the routing weights
