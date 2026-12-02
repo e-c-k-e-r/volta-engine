@@ -242,7 +242,9 @@ bool dfly2_check_checkpoint( const std::string& dir, DFly2Config& c, std::vector
 	bool ok = true;
 	for ( const auto& t : dfly2_tensors( c, experts ) ) {
 		const auto* m = repo.find( t.name.c_str() );
-		if ( !m && t.name.size() > 7 && t.name.compare( t.name.size() - 7, 7, ".weight" ) == 0 && repo.find( ( t.name.substr( 0, t.name.size() - 7 ) + ".trellis" ).c_str() ) ) continue;   // quantized by volta_quantize (EXL3)
+		// quantized by volta_quantize (EXL3): a .trellis in place of the .weight (and of a DeepSeek expert's .scale)
+		if ( !m && t.name.size() > 7 && t.name.compare( t.name.size() - 7, 7, ".weight" ) == 0 && repo.find( ( t.name.substr( 0, t.name.size() - 7 ) + ".trellis" ).c_str() ) ) continue;
+		if ( !m && t.name.size() > 6 && t.name.compare( t.name.size() - 6, 6, ".scale" ) == 0 && repo.find( ( t.name.substr( 0, t.name.size() - 6 ) + ".trellis" ).c_str() ) ) continue;
 		if ( !m ) {
 			if ( !t.optional ) { ok = false; if ( problems ) problems->push_back( "missing " + t.name ); }
 			continue;

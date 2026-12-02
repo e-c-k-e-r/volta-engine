@@ -333,7 +333,11 @@ private:
 		int* d_tok = nullptr;
 		float* ws = nullptr;                                     // split-KV partials of dfly_attend
 		static constexpr int kSplits = 8;
+		float* hess[3] = {};                                     // rank 0 with dfly2_hessian_dir: each draft layer's FFN input x^T x
+		int64_t hess_rows = 0;
 	} df_;
+	void dfly_capture( int layer, int rows, backend::stream_t stream );   // calibration of the drafter's experts (dfly2_hessian_dir, route_dump)
+	void dfly_hessian_dump();
 	static constexpr float kTapScale = 1.0f / 16.0f;   // taps are stored scaled (the stream means pass FP16 at the BOS row); main_norm removes the scale
 	// Prefill truncation (prefill_truncate): layers from trunc_layer_ (the first that reads the shared compressed KV) run only the rows at
 	// positions >= prefill_end_ - trunc_keep_; the earlier rows get that layer's KV-source writes and window entries (attention_kv)

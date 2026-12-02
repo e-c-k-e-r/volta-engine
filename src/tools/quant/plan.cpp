@@ -84,12 +84,15 @@ bool Model::read( const std::string& dir ) {
 	const auto c = nlohmann::json::parse( ss.str(), nullptr, false );
 	if ( c.is_discarded() ) return false;
 	type = c.value( "model_type", "" );
+	const bool dfly = type == "deepseek_v41" && c.contains( "dfly_config" );
+	if ( dfly ) type = "deepseek_v41_dfly2";   // AngelSlim's DFly2 drafter: the target's model type, its own tensor names
 	const auto& t = c.contains( "text_config" ) ? c["text_config"] : c;
 	layers = t.value( "num_hidden_layers", 0 );
 	hidden = t.value( "hidden_size", 0 );
 	experts = t.value( "num_experts", t.value( "n_routed_experts", 0 ) );
 	swiglu_limit = t.value( "swiglu_limit", 0.0f );
 	o_groups = t.value( "o_groups", 0 );
+	if ( dfly ) layers = static_cast<int>( c["dfly_config"].value( "target_kv_layers", nlohmann::json::array() ).size() );   // the config's layer and expert counts are the target's
 	return !type.empty();
 }
 
@@ -162,12 +165,38 @@ void glm_dfly2_sources( const Model& m, const std::string& dir, int ranks, PlanT
 	( void ) m;
 }
 
+// The DeepSeek DFly2 drafter (deepseek_v41_dfly2, "model.layers.L.ffn.experts.E.w1 / w3 / w2"; deepseek_v41.cpp's dfly2_hessian_dir capture): per draft layer
+// site 1 the FFN input, which every expert's w1 / w3 reads; w2 takes its activation's Hessian (route dump, the drafter's layers are 0 to 2)
+void deepseek_dfly2_sources( const Model& m, const std::string& dir, int ranks, PlanTensor& t ) {
+	static const std::regex re( R"(^model\.layers\.(\d+)\.ffn\.experts\.(\d+)\.(w1|w2|w3)$)" );
+	std::smatch mm;
+	if ( !std::regex_match( t.base, mm, re ) ) return;
+	const int layer = std::stoi( mm[1].str() ), e = std::stoi( mm[2].str() );
+	const std::string pre = "model.layers." + mm[1].str() + ".ffn.experts";
+	t.layer = layer;
+	if ( mm[3].str() == "w2" ) {
+		t.down_layer = layer;
+		t.down_expert = e;
+		t.src_layer_prefix = pre;
+		t.src_gate = pre + "." + mm[2].str() + ".w1";
+		t.src_up = pre + "." + mm[2].str() + ".w3";
+		return;
+	}
+	t.gate_up_expert = e;
+	t.hess = site_files( dir, layer, 1, false, ranks );
+	( void ) m;
+}
+
 } // namespace
 
 void hessian_sources( const Model& m, const std::string& dir, int ranks, PlanTensor& t ) {
 	t.hess.clear();
 	t.down_layer = t.down_expert = t.gate_up_expert = -1;
 	if ( dir.empty() ) return;
+	if ( m.type == "deepseek_v41_dfly2" ) {
+		deepseek_dfly2_sources( m, dir, ranks, t );
+		return;
+	}
 	if ( m.type == "deepseek_v41" ) {
 		deepseek_sources( m, dir, ranks, t );
 		return;

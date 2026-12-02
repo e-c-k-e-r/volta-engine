@@ -731,6 +731,16 @@ std::vector<std::string> src_candidates( const q::Model& m, q::SourceWeights& sr
 				for ( const char* w : { ".gate_proj", ".up_proj", ".down_proj" } ) out.push_back( "model.layers." + std::to_string( l ) + ".mlp.experts." + std::to_string( e ) + w );
 		return out;
 	}
+	if ( m.type == "deepseek_v41_dfly2" ) {
+		// the DeepSeek DFly2 drafter: its three layers' routed experts (MXFP4 in the original; the dense tensors stay as it has them)
+		for ( int l = 0; l < m.layers; ++l )
+			for ( int e = 0; e < m.experts; ++e ) {   // the drafter has 128 of the config's (the target's) experts: up to the last one the original holds
+				const std::string b = "model.layers." + std::to_string( l ) + ".ffn.experts." + std::to_string( e );
+				if ( !src.has( b + ".w1" ) ) break;
+				for ( const char* w : { ".w1", ".w3", ".w2" } ) out.push_back( b + w );
+			}
+		return out;
+	}
 	if ( m.type != "deepseek_v41" ) return out;
 	for ( int l = 0; l < m.layers; ++l ) {
 		const std::string p = "layers." + std::to_string( l ) + ".";

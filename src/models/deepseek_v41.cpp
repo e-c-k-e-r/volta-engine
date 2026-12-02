@@ -12,6 +12,7 @@
 #include "engine/modules/dsv4.h"
 #include "engine/modules/gguf.h"
 #include "engine/modules/fp4_moe.h"
+#include "engine/modules/hessian.h"
 #include "engine/modules/trellis_bits.h"
 #include "engine/spec/dflash.h"
 #include "engine/spec/tap_ring.h"
@@ -399,6 +400,7 @@ DeepseekV41Pipeline::DeepseekV41Pipeline() {
 }
 
 DeepseekV41Pipeline::~DeepseekV41Pipeline() {
+	dfly_hessian_dump();
 	if ( eg_.fetcher.joinable() ) eg_.fetcher.join();
 	if ( hess_.on() ) hess_.dump( runtime::options().hessian_dir, rank_ );
 	// route counts of this rank's experts since the start (checkpoint ids) to expert_heat_file.r<rank>, for the next run's placement
@@ -2495,6 +2497,63 @@ void DeepseekV41Pipeline::index_dump( int layer, int m, backend::stream_t stream
 
 // Debug (route_dump), as GLM's: {layer, rows, first position, K}, the rows' expert ids (int32), the router's input rows (FP16); the routing weights
 // (FP32, rows x K) to <route_dump>.w in the same record order. Prefill rows on rank 0, while the capture is on
+// Calibration of the DFly2 drafter's experts: the FFN input rows of a draft layer (x^T x, which every expert's w1 / w3 reads), and with route_dump the router's
+// choices (the format of the trunk's dump), from which volta_quantize derives each expert's activation Hessian for w2
+void DeepseekV41Pipeline::dfly_capture( int layer, int rows, backend::stream_t stream ) {
+	if ( df_.hess[layer] == nullptr ) return;
+	const int H = config_.hidden_size, K = df_.cfg.top_k;
+	engine::modules::Hessian::accumulate( df_.hess[layer], norm_x_.ptr<const backend::half_t>(), rows, H, stream );
+	if ( layer == 0 ) df_.hess_rows += rows;
+	static const std::string& path = runtime::options().route_dump;
+	static int64_t dumped[3] = {};
+	const int64_t cap = runtime::options().route_dump_rows;
+	if ( path.empty() || ( cap > 0 && dumped[layer] >= cap ) ) return;
+	dumped[layer] += rows;
+	std::vector<int> ids( static_cast<size_t>( rows ) * K );
+	std::vector<backend::half_t> xr( static_cast<size_t>( rows ) * H ), wr( ids.size() );
+	backend::stream_sync( stream );
+	backend::memcpy_async( ids.data(), d_topk_idx_, ids.size() * sizeof( int ), backend::Copy::D2H, stream );
+	backend::memcpy_async( wr.data(), d_topk_w_, wr.size() * sizeof( backend::half_t ), backend::Copy::D2H, stream );
+	backend::memcpy_async( xr.data(), norm_x_.data, xr.size() * sizeof( backend::half_t ), backend::Copy::D2H, stream );
+	backend::stream_sync( stream );
+	if ( FILE* f = std::fopen( path.c_str(), "ab" ) ) {
+		const int hdr[4] = { layer, rows, 0, K };
+		std::fwrite( hdr, sizeof( int ), 4, f );
+		std::fwrite( ids.data(), sizeof( int ), ids.size(), f );
+		std::fwrite( xr.data(), sizeof( backend::half_t ), xr.size(), f );
+		std::fclose( f );
+	}
+	if ( FILE* f = std::fopen( ( path + ".w" ).c_str(), "ab" ) ) {
+		std::vector<float> wf( wr.size() );
+		for ( size_t i = 0; i < wr.size(); ++i ) wf[i] = backend::to_float( wr[i] );
+		std::fwrite( wf.data(), sizeof( float ), wf.size(), f );
+		std::fclose( f );
+	}
+}
+
+void DeepseekV41Pipeline::dfly_hessian_dump() {
+	if ( df_.hess[0] == nullptr || df_.hess_rows == 0 ) return;
+	const std::string& dir = runtime::options().dfly2_hessian_dir;
+	backend::set_device( rank_ );
+	backend::stream_sync( nullptr );
+	const int H = config_.hidden_size;
+	std::vector<float> host( static_cast<size_t>( H ) * H );
+	for ( int l = 0; l < 3; ++l ) {
+		backend::memcpy_sync( host.data(), df_.hess[l], host.size() * sizeof( float ), backend::Copy::D2H );
+		char path[512];
+		std::snprintf( path, sizeof( path ), "%s/L%02d_s1_r0.f32", dir.c_str(), l );
+		if ( FILE* f = std::fopen( path, "wb" ) ) {
+			const int32_t hdr[2] = { 0x48455353, H };
+			std::fwrite( hdr, sizeof( int32_t ), 2, f );
+			std::fwrite( &df_.hess_rows, sizeof( int64_t ), 1, f );
+			std::fwrite( host.data(), sizeof( float ), host.size(), f );
+			std::fclose( f );
+		}
+		else LOG_ERROR( "dfly2 hessian: cannot write %s\n", path );
+	}
+	LOG_INFO( "DFly2 hessians (%lld rows) written to %s\n", static_cast<long long>( df_.hess_rows ), dir.c_str() );
+}
+
 void DeepseekV41Pipeline::route_dump( int layer, int m, backend::stream_t stream ) {
 	static const std::string& path = runtime::options().route_dump;
 	if ( path.empty() || rank_ != 0 || m <= pod::MAX_BATCH || !hess_.enabled() ) return;
@@ -2958,31 +3017,43 @@ bool DeepseekV41Pipeline::load_dfly2( const char* dir, backend::stream_t stream 
 		std::iota( perm.begin(), perm.end(), 0 );
 		lw.perm = dev_alloc<int>( arena, E, false );
 		backend::memcpy_sync( lw.perm, perm.data(), E * sizeof( int ), backend::Copy::H2D );
-		lw.fp4_experts = true;
+		// EXL3 (volta_quantize's output) or the MXFP4 of the checkpoint
+		const bool trellis = repo.find( ( p + "ffn.experts.0.w1.trellis" ).c_str() ) != nullptr;
+		lw.fp4_experts = !trellis;
 		const int per = E / tp, e0 = rank_ * per;
 		DeepseekV41ExpertGroup g;
 		g.first = e0;
 		g.count = per;
 		g.mw = std::make_unique<pod::MoELayerWeights>();
 		auto& mw = *g.mw;
-		mw.type = pod::QuantType::MXFP4;
+		mw.type = trellis ? pod::QuantType::TRELLIS : pod::QuantType::MXFP4;
 		mw.num_local_experts = per;
 		mw.num_experts = E;
 		mw.top_k = c.top_k;
+		auto bits_of = [&]( const std::string& base ) { const auto* m = repo.find( ( base + ".trellis" ).c_str() ); return m != nullptr && m->ndim == 3 ? engine::modules::trellis_code_from_u16( m->shape[2] ) : 0; };
 		for ( int i = 0; i < per; ++i ) {
 			const std::string b = p + "ffn.experts." + std::to_string( e0 + i );
-			mw.gate[i] = repo.load_mxfp4( ( b + ".w1" ).c_str(), arena, 1, 0, -1, stream, nullptr );
-			mw.up[i] = repo.load_mxfp4( ( b + ".w3" ).c_str(), arena, 1, 0, -1, stream, nullptr );
-			mw.down[i] = repo.load_mxfp4( ( b + ".w2" ).c_str(), arena, 0, 0, -1, stream, nullptr );
+			if ( trellis ) {
+				mw.gate[i] = repo.load_linear( ( b + ".w1" ).c_str(), arena, bits_of( b + ".w1" ), stream );
+				mw.up[i] = repo.load_linear( ( b + ".w3" ).c_str(), arena, bits_of( b + ".w3" ), stream );
+				mw.down[i] = repo.load_linear( ( b + ".w2" ).c_str(), arena, bits_of( b + ".w2" ), stream );
+				if ( mw.down[i].is_valid() ) scale_device_half( mw.down[i].w2.ptr<backend::half_t>(), static_cast<size_t>( H ), 1.0f / kOutScale, stream );   // the stream's scale, as the trunk's EXL3 experts
+			}
+			else {
+				mw.gate[i] = repo.load_mxfp4( ( b + ".w1" ).c_str(), arena, 1, 0, -1, stream, nullptr );
+				mw.up[i] = repo.load_mxfp4( ( b + ".w3" ).c_str(), arena, 1, 0, -1, stream, nullptr );
+				mw.down[i] = repo.load_mxfp4( ( b + ".w2" ).c_str(), arena, 0, 0, -1, stream, nullptr );
+			}
 			need( mw.gate[i].is_valid() && mw.up[i].is_valid() && mw.down[i].is_valid(), b );
 		}
+		if ( trellis && per > 0 ) g.bits = ( mw.gate[0].bits & 15 ) | ( ( mw.up[0].bits & 15 ) << 4 ) | ( ( mw.down[0].bits & 15 ) << 8 );
 		engine::modules::MoE::init_device_ptrs( mw, arena, stream );
 		mw.heat = dev_alloc<uint32_t>( arena, per );
 		g.resident.assign( per, 1 );
 		g.score.assign( per, 0 );
 		lw.groups.push_back( std::move( g ) );
 	}
-	if ( moe_scratch_.fp4_ws == nullptr ) moe_scratch_.fp4_ws = engine::core::arena_alloc( arena, engine::modules::FP4MoE::scratch_bytes( config_.top_k, H, config_.intermediate_size ), 256 );
+	if ( moe_scratch_.fp4_ws == nullptr && !df_.layers.empty() && df_.layers[0].fp4_experts ) moe_scratch_.fp4_ws = engine::core::arena_alloc( arena, engine::modules::FP4MoE::scratch_bytes( config_.top_k, H, config_.intermediate_size ), 256 );
 	// fusion and the hidden correction (small, replicated; the attention part sliced by heads and groups)
 	// the fusion and the correction MLP are split over the ranks (eh_proj and down_proj by inputs, gate_proj and up_proj by outputs) and meet in an all-reduce
 	const int Hs = H / tp;
@@ -3015,7 +3086,13 @@ bool DeepseekV41Pipeline::load_dfly2( const char* dir, backend::stream_t stream 
 		df_.wo_a.back().is_valid(), "correction attention" );
 	need( df_.attn_sink.data && df_.block_sink.data && df_.rel_bias.data && df_.gate_bias.data, "correction sinks / biases" );
 	backend::stream_sync( stream );
-	if ( rank_ == 0 || missing > 0 || runtime::options().mem_log ) LOG_INFO( "[RANK %d] DFly2 drafter: %.2f GiB (MXFP4 experts), missing %d\n", rank_, ( arena.offset_bytes - bytes0 ) / 1073741824.0, missing );
+	if ( rank_ == 0 || missing > 0 || runtime::options().mem_log ) LOG_INFO( "[RANK %d] DFly2 drafter: %.2f GiB (%s experts), missing %d\n", rank_, ( arena.offset_bytes - bytes0 ) / 1073741824.0, df_.layers.empty() || df_.layers[0].fp4_experts ? "MXFP4" : "EXL3", missing );
+	if ( !runtime::options().dfly2_hessian_dir.empty() && rank_ == 0 ) {
+		for ( int l = 0; l < c.layers && l < 3; ++l ) {
+			df_.hess[l] = static_cast<float*>( engine::core::arena_alloc( arena, static_cast<size_t>( H ) * H * sizeof( float ), 128 ) );
+			backend::memset_sync( df_.hess[l], 0, static_cast<size_t>( H ) * H * sizeof( float ) );
+		}
+	}
 	df_.loaded = missing == 0;
 	return df_.loaded;
 }
@@ -3079,6 +3156,7 @@ void DeepseekV41Pipeline::dfly2_backbone( int slot, int pos, int anchor, backend
 		lin_fwd( woa_cat_, lw.wo_b, attn_out_, fp8_scratch_, stream );
 		reduce_update( attn_out_, B, stream );
 		ffn_front( lw, B, stream, c.experts, c.top_k );
+		if ( df_.hess[l] != nullptr ) dfly_capture( l, B, stream );
 		ffn_experts( lw, B, stream );
 		ffn_back( lw, B, stream );
 		reduce_update( moe_out_, B, stream );
