@@ -2963,6 +2963,24 @@ bool DeepseekV41Pipeline::load_dfly2( const char* dir, backend::stream_t stream 
 	int missing = 0;
 	auto need = [&]( bool ok, const std::string& what ) { if ( !ok ) { LOG_ERROR( "[RANK %d] DFLY2 MISSING: %s\n", rank_, what.c_str() ); ++missing; } };
 	const int QH = lh_ * DSV4::HD;
+	// a dense projection (window of rows / columns, output scale): NVFP4 from the checkpoint's BF16 (round to nearest; dfly2_nvfp4_dense) when its shape suits the kernel, else FP16
+	const bool dense_fp4 = runtime::options().dfly2_nvfp4_dense;
+	auto dense = [&]( const std::string& name, int row0 = 0, int rows = -1, int col0 = 0, int cols = -1, float scale = 1.0f ) {
+		if ( dense_fp4 ) {
+			const auto* m = repo.find( ( name + ".weight" ).c_str() );
+			if ( m != nullptr && m->ndim == 2 && ( m->dtype == pod::DType::BF16 || m->dtype == pod::DType::FP16 ) ) {
+				const int n0 = row0, nc = rows < 0 ? m->shape[0] : rows, k0 = col0, kc = cols < 0 ? m->shape[1] : cols;
+				if ( nc % 32 == 0 && kc % 64 == 0 ) {
+					pod::LinearWeight q = repo.quantize_nvfp4( name.c_str(), arena, &n0, &nc, 1, k0, kc, 0, stream );
+					if ( q.is_valid() ) {
+						q.alpha *= scale;
+						return q;
+					}
+				}
+			}
+		}
+		return load_dense( repo, name, arena, stream, row0, rows, col0, cols, scale );
+	};
 	df_.layers.resize( c.layers );
 	for ( int l = 0; l < c.layers; ++l ) {
 		auto& lw = df_.layers[l];
@@ -2973,13 +2991,13 @@ bool DeepseekV41Pipeline::load_dfly2( const char* dir, backend::stream_t stream 
 		lw.kv_norm = load_vec( repo, p + "attn.kv_norm.weight", arena, pod::DType::FP16 );
 		lw.sink = load_vec( repo, p + "attn.attn_sink", arena, pod::DType::FP32, rank_ * lh_, lh_ );
 		need( lw.attn_norm.data && lw.ffn_norm.data && lw.q_norm.data && lw.kv_norm.data && lw.sink.data, p + "norms / sink" );
-		lw.wq_a = load_dense( repo, p + "attn.wq_a", arena, stream );
-		lw.wq_b = load_dense( repo, p + "attn.wq_b", arena, stream, rank_ * QH, QH );
-		lw.wkv = load_dense( repo, p + "attn.wkv", arena, stream );
-		lw.wo_b = load_dense( repo, p + "attn.wo_b", arena, stream, 0, -1, rank_ * gl_ * O, gl_ * O, 1.0f / kOutScale );
+		lw.wq_a = dense( p + "attn.wq_a" );
+		lw.wq_b = dense( p + "attn.wq_b", rank_ * QH, QH );
+		lw.wkv = dense( p + "attn.wkv" );
+		lw.wo_b = dense( p + "attn.wo_b", 0, -1, rank_ * gl_ * O, gl_ * O, 1.0f / kOutScale );
 		need( lw.wq_a.is_valid() && lw.wq_b.is_valid() && lw.wkv.is_valid() && lw.wo_b.is_valid(), p + "attention linears" );
 		for ( int g = 0; g < gl_; ++g ) {
-			lw.wo_a.push_back( load_dense( repo, p + "attn.wo_a", arena, stream, ( rank_ * gl_ + g ) * O, O ) );
+			lw.wo_a.push_back( dense( p + "attn.wo_a", ( rank_ * gl_ + g ) * O, O ) );
 			need( lw.wo_a.back().is_valid(), p + "attn.wo_a group" );
 		}
 		{
@@ -2998,9 +3016,9 @@ bool DeepseekV41Pipeline::load_dfly2( const char* dir, backend::stream_t stream 
 			need( lw.router_bias.data != nullptr, p + "ffn.gate.bias" );
 		}
 		if ( rank_ == 0 ) {
-			lw.sh_gate = load_dense( repo, p + "ffn.shared_experts.w1", arena, stream );
-			lw.sh_up = load_dense( repo, p + "ffn.shared_experts.w3", arena, stream );
-			lw.sh_down = load_dense( repo, p + "ffn.shared_experts.w2", arena, stream, 0, -1, 0, -1, 1.0f / kOutScale );
+			lw.sh_gate = dense( p + "ffn.shared_experts.w1" );
+			lw.sh_up = dense( p + "ffn.shared_experts.w3" );
+			lw.sh_down = dense( p + "ffn.shared_experts.w2", 0, -1, 0, -1, 1.0f / kOutScale );
 			need( lw.sh_gate.is_valid() && lw.sh_up.is_valid() && lw.sh_down.is_valid(), p + "shared expert" );
 			lw.sh_cols = c.moe_inter;
 		}
@@ -3057,7 +3075,7 @@ bool DeepseekV41Pipeline::load_dfly2( const char* dir, backend::stream_t stream 
 	// fusion and the hidden correction (small, replicated; the attention part sliced by heads and groups)
 	// the fusion and the correction MLP are split over the ranks (eh_proj and down_proj by inputs, gate_proj and up_proj by outputs) and meet in an all-reduce
 	const int Hs = H / tp;
-	df_.eh_proj = load_dense( repo, "model.mtp_fusion.eh_proj", arena, stream, 0, -1, rank_ * 2 * Hs, 2 * Hs );
+	df_.eh_proj = dense( "model.mtp_fusion.eh_proj", 0, -1, rank_ * 2 * Hs, 2 * Hs );
 	df_.enorm = load_vec( repo, "model.mtp_fusion.enorm.weight", arena, pod::DType::FP16 );
 	df_.hnorm = load_vec( repo, "model.mtp_fusion.hnorm.weight", arena, pod::DType::FP16 );
 	df_.fgate = load_vec( repo, "model.mtp_fusion.gate", arena, pod::DType::FP16 );
@@ -3065,17 +3083,17 @@ bool DeepseekV41Pipeline::load_dfly2( const char* dir, backend::stream_t stream 
 	const std::string hc = "model.hidden_correction.", ha = hc + "attention.";
 	df_.hidden_norm = load_vec( repo, hc + "hidden_norm.weight", arena, pod::DType::FP16 );
 	df_.embed_norm = load_vec( repo, hc + "embed_norm.weight", arena, pod::DType::FP16 );
-	df_.gate_proj = load_dense( repo, hc + "gate_proj", arena, stream, rank_ * Hs, Hs );
-	df_.up_proj = load_dense( repo, hc + "up_proj", arena, stream, rank_ * Hs, Hs );
-	df_.down_proj = load_dense( repo, hc + "down_proj", arena, stream, 0, -1, rank_ * Hs, Hs );
-	df_.q_in = load_dense( repo, ha + "q_in", arena, stream );
+	df_.gate_proj = dense( hc + "gate_proj", rank_ * Hs, Hs );
+	df_.up_proj = dense( hc + "up_proj", rank_ * Hs, Hs );
+	df_.down_proj = dense( hc + "down_proj", 0, -1, rank_ * Hs, Hs );
+	df_.q_in = dense( ha + "q_in" );
 	df_.q_norm = load_vec( repo, ha + "q_norm.weight", arena, pod::DType::FP16 );
-	df_.wq_b = load_dense( repo, ha + "wq_b", arena, stream, rank_ * QH, QH );
-	df_.kv_in = load_dense( repo, ha + "kv_in", arena, stream );
+	df_.wq_b = dense( ha + "wq_b", rank_ * QH, QH );
+	df_.kv_in = dense( ha + "kv_in" );
 	df_.kv_norm = load_vec( repo, ha + "kv_norm.weight", arena, pod::DType::FP16 );
-	df_.block_gate = load_dense( repo, ha + "block_gate", arena, stream, rank_ * lh_, lh_ );
-	df_.wo_b = load_dense( repo, ha + "wo_b", arena, stream, 0, -1, rank_ * gl_ * O, gl_ * O );
-	for ( int g = 0; g < gl_; ++g ) df_.wo_a.push_back( load_dense( repo, ha + "wo_a", arena, stream, ( rank_ * gl_ + g ) * O, O ) );
+	df_.block_gate = dense( ha + "block_gate", rank_ * lh_, lh_ );
+	df_.wo_b = dense( ha + "wo_b", 0, -1, rank_ * gl_ * O, gl_ * O );
+	for ( int g = 0; g < gl_; ++g ) df_.wo_a.push_back( dense( ha + "wo_a", ( rank_ * gl_ + g ) * O, O ) );
 	df_.attn_sink = load_vec( repo, ha + "attn_sink", arena, pod::DType::FP32, rank_ * lh_, lh_ );
 	df_.block_sink = load_vec( repo, ha + "block_sink", arena, pod::DType::FP32, rank_ * lh_, lh_ );
 	df_.rel_bias = load_vec( repo, ha + "block_rel_bias", arena, pod::DType::FP32, rank_ * lh_ * 16, lh_ * 16 );
@@ -3086,7 +3104,7 @@ bool DeepseekV41Pipeline::load_dfly2( const char* dir, backend::stream_t stream 
 		df_.wo_a.back().is_valid(), "correction attention" );
 	need( df_.attn_sink.data && df_.block_sink.data && df_.rel_bias.data && df_.gate_bias.data, "correction sinks / biases" );
 	backend::stream_sync( stream );
-	if ( rank_ == 0 || missing > 0 || runtime::options().mem_log ) LOG_INFO( "[RANK %d] DFly2 drafter: %.2f GiB (%s experts), missing %d\n", rank_, ( arena.offset_bytes - bytes0 ) / 1073741824.0, df_.layers.empty() || df_.layers[0].fp4_experts ? "MXFP4" : "EXL3", missing );
+	if ( rank_ == 0 || missing > 0 || runtime::options().mem_log ) LOG_INFO( "[RANK %d] DFly2 drafter: %.2f GiB (%s experts, %s dense), missing %d\n", rank_, ( arena.offset_bytes - bytes0 ) / 1073741824.0, df_.layers.empty() || df_.layers[0].fp4_experts ? "MXFP4" : "EXL3", dense_fp4 ? "NVFP4" : "FP16", missing );
 	if ( !runtime::options().dfly2_hessian_dir.empty() && rank_ == 0 ) {
 		for ( int l = 0; l < c.layers && l < 3; ++l ) {
 			df_.hess[l] = static_cast<float*>( engine::core::arena_alloc( arena, static_cast<size_t>( H ) * H * sizeof( float ), 128 ) );
