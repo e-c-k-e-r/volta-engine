@@ -8,6 +8,20 @@
 
 namespace engine::modules {
 
+// Where a slot's compressed KV entries (or index keys) of one source layer live: the per-slot layout [slot][capacity] when table is null, else the shared
+// pool: entry idx of a slot sits in the physical page table[slot * per_slot + (idx >> shift)] of the layer's array (2^shift entries a page; the pool's
+// pages are in tokens, so a layer of ratio r holds page_tokens / r entries a page)
+struct DSPool {
+	const int* table = nullptr;
+	int per_slot = 0;
+	int shift = 0;
+	size_t slot_rows = 0;   // per-slot layout: entries a slot owns
+	__host__ __device__ size_t row( int slot, int idx ) const {
+		if ( table == nullptr ) return static_cast<size_t>( slot ) * slot_rows + idx;
+		return ( static_cast<size_t>( table[static_cast<size_t>( slot ) * per_slot + ( idx >> shift )] ) << shift ) + ( idx & ( ( 1 << shift ) - 1 ) );
+	}
+};
+
 // DeepSeek-V4.1 attention, routing and hyper-connection pieces (reference: DeepSeek's inference/model.py, vendored in tests/tools/dsv41).
 // Every layer attends over a sliding window of its own raw KV (one 512-wide vector per token, shared by all heads as K and V) plus, on
 // compressing layers, compressed KV produced by a source layer and chosen per query by an indexer. Rotary embedding is interleaved
@@ -50,11 +64,11 @@ struct DSV4 {
 	// roped at the group's first position, on the E2M1 / E4M3-16 grid. Other rows leave latent_out untouched
 	static void compress( const backend::half_t* ckv, const backend::half_t* cscore, const backend::half_t* norm_w, float* cring_kv, float* cring_sc,
 		backend::half_t* latent_out, uint8_t* comp_kv, const float* rope, int ratio, int rows, const pod::BatchRows* d_rows,
-		size_t cring_slot_stride, size_t comp_slot_stride, float eps, backend::stream_t stream );
+		size_t cring_slot_stride, DSPool comp_pool, float eps, backend::stream_t stream );
 
 	// Index keys of the completing rows: rmsnorm(kraw) (kraw = wk latent), rope at the group's first position, E2M1 / E8M0-32 grid -> idx_k
 	static void index_key_store( const backend::half_t* kraw, const backend::half_t* knorm_w, uint8_t* idx_k, const float* rope, int ratio, int rows,
-		const pod::BatchRows* d_rows, size_t idx_slot_stride, float eps, backend::stream_t stream );
+		const pod::BatchRows* d_rows, DSPool idx_pool, float eps, backend::stream_t stream );
 
 	// Indexer of an index-source layer. q [rows, IDX_HEADS * IDX_DIM] (rope at pos, E2M1 / E8M0-32 grid here), w [rows, IDX_HEADS] (weights_proj x):
 	//   score[t] = (IDX_DIM * IDX_HEADS)^-1/2 * sum_h w[h] relu(q[h] . k[t]),   t < n = (pos + 1) / ratio
@@ -63,7 +77,7 @@ struct DSV4 {
 	// cand_blocks blocks of cand_block entries by their best score (the block holding entry n - 1 always kept); cand_mode 2: scores outside
 	// cand[row] do not compete. scores [SCORE_ROWS, cap] and cand [rows, cap / cand_block] are scratch (rows are scored in blocks of SCORE_ROWS)
 	static void indexer( const backend::half_t* q, const backend::half_t* w, const uint8_t* idx_k, float* scores, uint8_t* cand, int* sel, int* nsel,
-		const float* rope, int ratio, int cap, int cand_mode, int cand_blocks, int cand_block, int rows, const pod::BatchRows* d_rows, size_t idx_slot_stride,
+		const float* rope, int ratio, int cap, int cand_mode, int cand_blocks, int cand_block, int rows, const pod::BatchRows* d_rows, DSPool idx_pool,
 		bool tensor_cores, backend::stream_t stream );
 
 	// Attention of nh heads over the window (positions pos - WINDOW + 1 .. pos of the layer's ring) and, with comp_kv, the selected compressed
@@ -73,7 +87,7 @@ struct DSV4 {
 	// below win_floor are not attended (prefill truncation: the ring holds no entries of this layer for them)
 	static void attend( const backend::half_t* q, const uint8_t* ring, const uint8_t* comp_kv, const int* sel, const int* nsel,
 		const float* sink, const float* rope, backend::half_t* o, int nh, int layer, int rows, const pod::BatchRows* d_rows, size_t ring_slot_stride,
-		size_t comp_slot_stride, float* ws, backend::stream_t stream, int win_floor = 0 );
+		DSPool comp_pool, float* ws, backend::stream_t stream, int win_floor = 0 );
 	static constexpr int ATTEND_PARTIALS = 80;   // rows x splits of the split-KV path
 	static constexpr size_t attend_ws_floats( int nh ) { return static_cast<size_t>( ATTEND_PARTIALS ) * nh * ( HD + 2 ); }
 
@@ -97,7 +111,7 @@ struct DSV4 {
 	// the entries sel[0 .. nsel[0]) of comp_kv (null: none; one selection for all rows) and, with blk (a ring written by window_store at the rows' positions), the
 	// block's keys of rows 0 .. r (causal) or all rows, with bias [nh][16] (null: none) added by the distance r - key. sink [nh]. o [rows, nh, HD]: the latent
 	static void dfly_attend( const backend::half_t* q, const uint8_t* ring, const uint8_t* comp_kv, const int* sel, const int* nsel, const uint8_t* blk, const float* bias, const float* sink,
-		const float* rope, backend::half_t* o, int nh, int layer, int rows, const pod::BatchRows* d_rows, int slot, int w0, int t, size_t ring_slot_stride, size_t comp_slot_stride,
+		const float* rope, backend::half_t* o, int nh, int layer, int rows, const pod::BatchRows* d_rows, int slot, int w0, int t, size_t ring_slot_stride, DSPool comp_pool,
 		int blk_pos0, int blk_n, float* ws, int nsplit, backend::stream_t stream );   // ws: rows * nsplit * nh * (HD + 2) floats splits the keys over nsplit blocks (null: one block a row)
 	// o = grouped E4M3 (as attend) of inverse-roped ctx + tanh(gate[row][h] + gate_bias[h][slot0 + row]) * blk (blk null: ctx alone)
 	static void dfly_finish( const backend::half_t* ctx, const backend::half_t* blk, const backend::half_t* gate, const float* gate_bias, const float* rope, backend::half_t* o, int nh,

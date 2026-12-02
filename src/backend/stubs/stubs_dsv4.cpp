@@ -9,22 +9,22 @@ __attribute__(( weak )) void DSV4::window_store( const backend::half_t* kv, uint
 	__builtin_unreachable();
 }
 
-__attribute__(( weak )) void DSV4::compress( const backend::half_t* ckv, const backend::half_t* cscore, const backend::half_t* norm_w, float* cring_kv, float* cring_sc, backend::half_t* latent_out, uint8_t* comp_kv, const float* rope, int ratio, int rows, const pod::BatchRows* d_rows, size_t cring_slot_stride, size_t comp_slot_stride, float eps, backend::stream_t stream ) {
+__attribute__(( weak )) void DSV4::compress( const backend::half_t* ckv, const backend::half_t* cscore, const backend::half_t* norm_w, float* cring_kv, float* cring_sc, backend::half_t* latent_out, uint8_t* comp_kv, const float* rope, int ratio, int rows, const pod::BatchRows* d_rows, size_t cring_slot_stride, DSPool comp_pool, float eps, backend::stream_t stream ) {
 	ENGINE_UNSUPPORTED( "DSV4::compress" );
 	__builtin_unreachable();
 }
 
-__attribute__(( weak )) void DSV4::index_key_store( const backend::half_t* kraw, const backend::half_t* knorm_w, uint8_t* idx_k, const float* rope, int ratio, int rows, const pod::BatchRows* d_rows, size_t idx_slot_stride, float eps, backend::stream_t stream ) {
+__attribute__(( weak )) void DSV4::index_key_store( const backend::half_t* kraw, const backend::half_t* knorm_w, uint8_t* idx_k, const float* rope, int ratio, int rows, const pod::BatchRows* d_rows, DSPool idx_pool, float eps, backend::stream_t stream ) {
 	ENGINE_UNSUPPORTED( "DSV4::index_key_store" );
 	__builtin_unreachable();
 }
 
-__attribute__(( weak )) void DSV4::indexer( const backend::half_t* q, const backend::half_t* w, const uint8_t* idx_k, float* scores, uint8_t* cand, int* sel, int* nsel, const float* rope, int ratio, int cap, int cand_mode, int cand_blocks, int cand_block, int rows, const pod::BatchRows* d_rows, size_t idx_slot_stride, bool tensor_cores, backend::stream_t stream ) {
+__attribute__(( weak )) void DSV4::indexer( const backend::half_t* q, const backend::half_t* w, const uint8_t* idx_k, float* scores, uint8_t* cand, int* sel, int* nsel, const float* rope, int ratio, int cap, int cand_mode, int cand_blocks, int cand_block, int rows, const pod::BatchRows* d_rows, DSPool idx_pool, bool tensor_cores, backend::stream_t stream ) {
 	ENGINE_UNSUPPORTED( "DSV4::indexer" );
 	__builtin_unreachable();
 }
 
-__attribute__(( weak )) void DSV4::attend( const backend::half_t* q, const uint8_t* ring, const uint8_t* comp_kv, const int* sel, const int* nsel, const float* sink, const float* rope, backend::half_t* o, int nh, int layer, int rows, const pod::BatchRows* d_rows, size_t ring_slot_stride, size_t comp_slot_stride, float* ws, backend::stream_t stream, int ) {
+__attribute__(( weak )) void DSV4::attend( const backend::half_t* q, const uint8_t* ring, const uint8_t* comp_kv, const int* sel, const int* nsel, const float* sink, const float* rope, backend::half_t* o, int nh, int layer, int rows, const pod::BatchRows* d_rows, size_t ring_slot_stride, DSPool comp_pool, float* ws, backend::stream_t stream, int ) {
 	ENGINE_UNSUPPORTED( "DSV4::attend" );
 	__builtin_unreachable();
 }

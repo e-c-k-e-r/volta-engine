@@ -16,6 +16,7 @@
 #include <vector>
 
 using engine::modules::DSV4;
+using engine::modules::DSPool;
 
 int main( int argc, char** argv ) {
 	const int ctx = argc > 1 ? std::atoi( argv[1] ) : 1100, rows = argc > 2 ? std::atoi( argv[2] ) : 1, nh = argc > 3 ? std::atoi( argv[3] ) : 16;
@@ -55,7 +56,9 @@ int main( int argc, char** argv ) {
 		CUDA_CHECK( cudaMemcpy( d, h.data(), h.size(), cudaMemcpyHostToDevice ) );
 		return d;
 	};
-	const size_t ring_stride = static_cast<size_t>( DSV4::RING ) * DSV4::WIN_ROW, comp_stride = static_cast<size_t>( entries ) * DSV4::COMP_ROW;
+	const size_t ring_stride = static_cast<size_t>( DSV4::RING ) * DSV4::WIN_ROW;
+	DSPool comp_pool;
+	comp_pool.slot_rows = static_cast<size_t>( entries );
 	std::vector<half*> q( LAYERS ), o( LAYERS );
 	std::vector<uint8_t*> ring( LAYERS ), comp( LAYERS );
 	for ( int l = 0; l < LAYERS; ++l ) {
@@ -94,7 +97,7 @@ int main( int argc, char** argv ) {
 	auto run = [&]() {
 		for ( int l = 0; l < LAYERS; ++l ) {
 			if ( dspark ) DSV4::dspark_attend( q[l], ring[l], comp[l], sink, rope, o[l], nh, 0, rows, d_rows, 0, w0, t, ring_stride, ws, stream );
-			else DSV4::attend( q[l], ring[l], nsel > 0 ? comp[l] : nullptr, sel, nsel_d, sink, rope, o[l], nh, 0, rows, d_rows, ring_stride, comp_stride, ws, stream );
+			else DSV4::attend( q[l], ring[l], nsel > 0 ? comp[l] : nullptr, sel, nsel_d, sink, rope, o[l], nh, 0, rows, d_rows, ring_stride, comp_pool, ws, stream );
 		}
 	};
 	run();
@@ -125,7 +128,7 @@ int main( int argc, char** argv ) {
 	half* ref = nullptr;
 	CUDA_CHECK( cudaMalloc( &ref, ho.size() * sizeof( half ) ) );
 	if ( dspark ) DSV4::dspark_attend( q[0], ring[0], comp[0], sink, rope, ref, nh, 0, rows, d_rows, 0, w0, t, ring_stride, nullptr, stream );
-	else DSV4::attend( q[0], ring[0], nsel > 0 ? comp[0] : nullptr, sel, nsel_d, sink, rope, ref, nh, 0, rows, d_rows, ring_stride, comp_stride, nullptr, stream );
+	else DSV4::attend( q[0], ring[0], nsel > 0 ? comp[0] : nullptr, sel, nsel_d, sink, rope, ref, nh, 0, rows, d_rows, ring_stride, comp_pool, nullptr, stream );
 	std::vector<half> hr( ho.size() );
 	CUDA_CHECK( cudaMemcpy( hr.data(), ref, hr.size() * sizeof( half ), cudaMemcpyDeviceToHost ) );
 	double dot = 0.0, na = 0.0, nb = 0.0, maxd = 0.0;

@@ -229,7 +229,7 @@ void compress_stage_kernel( const half* __restrict__ ckv, const half* __restrict
 __global__ __launch_bounds__( 128 )
 void compress_pool_kernel( const half* __restrict__ ckv, const float* __restrict__ cring_kv, const float* __restrict__ cring_sc, const half* __restrict__ norm_w,
 	half* __restrict__ latent_out, uint8_t* __restrict__ comp_kv, const float2* __restrict__ rope, int ratio, const pod::BatchRows* __restrict__ rows,
-	size_t cring_slot_stride, size_t comp_slot_stride, float eps ) {
+	size_t cring_slot_stride, DSPool comp_pool, float eps ) {
 	const int r = blockIdx.x, t = threadIdx.x, d0 = t * 4;
 	const int pos = rows->pos[r];
 	if ( ( pos + 1 ) % ratio != 0 ) return;
@@ -269,7 +269,7 @@ void compress_pool_kernel( const half* __restrict__ ckv, const float* __restrict
 	float amax = fmaxf( fmaxf( fabsf( v[0] ), fabsf( v[1] ) ), fmaxf( fabsf( v[2] ), fabsf( v[3] ) ) );
 	amax = group_max<4>( amax );
 	const float s = e2m1_scale_e4m3( amax );
-	uint8_t* ent = comp_kv + static_cast<size_t>( rows->slot[r] ) * comp_slot_stride + static_cast<size_t>( pos / ratio ) * DSV4::COMP_ROW;
+	uint8_t* ent = comp_kv + comp_pool.row( rows->slot[r], pos / ratio ) * DSV4::COMP_ROW;
 	uint32_t codes = 0;
 	#pragma unroll
 	for ( int i = 0; i < 4; ++i ) codes |= e2m1_code( q_e2m1( v[i], s ) / s ) << ( 4 * i );
@@ -280,7 +280,7 @@ void compress_pool_kernel( const half* __restrict__ ckv, const float* __restrict
 // 128 threads, one dim each; a warp is one 32-block
 __global__ __launch_bounds__( 128 )
 void index_key_kernel( const half* __restrict__ kraw, const half* __restrict__ knorm_w, uint8_t* __restrict__ idx_k, const float2* __restrict__ rope, int ratio,
-	const pod::BatchRows* __restrict__ rows, size_t idx_slot_stride, float eps ) {
+	const pod::BatchRows* __restrict__ rows, DSPool idx_pool, float eps ) {
 	constexpr int D = DSV4::IDX_DIM;
 	const int r = blockIdx.x, d = threadIdx.x;
 	const int pos = rows->pos[r];
@@ -300,7 +300,7 @@ void index_key_kernel( const half* __restrict__ kraw, const half* __restrict__ k
 	const float s = e2m1_scale_pow2( group_max<32>( fabsf( x ) ) );
 	const uint32_t code = e2m1_code( q_e2m1( x, s ) / s );
 	const uint32_t next = __shfl_down_sync( 0xffffffffu, code, 1 );
-	uint8_t* key = idx_k + static_cast<size_t>( rows->slot[r] ) * idx_slot_stride + static_cast<size_t>( pos / ratio ) * DSV4::IDX_ROW;
+	uint8_t* key = idx_k + idx_pool.row( rows->slot[r], pos / ratio ) * DSV4::IDX_ROW;
 	if ( ( d & 1 ) == 0 ) key[d / 2] = static_cast<uint8_t>( code | ( next << 4 ) );
 	if ( ( d & 31 ) == 0 ) key[D / 2 + d / 32] = static_cast<uint8_t>( e8m0_code( s ) );
 }
@@ -313,7 +313,7 @@ constexpr int IDX_TILE = 64;   // keys per block
 // lane h reads q[d][h] without bank conflicts; each warp scores 8 keys, lane = head
 __global__ __launch_bounds__( 256 )
 void index_score_kernel( const half* __restrict__ q, const half* __restrict__ w, const uint8_t* __restrict__ idx_k, float* __restrict__ scores, const uint8_t* __restrict__ cand,
-	int cand_block, const float2* __restrict__ rope, int ratio, int cap, int row0, const pod::BatchRows* __restrict__ rows, size_t idx_slot_stride ) {
+	int cand_block, const float2* __restrict__ rope, int ratio, int cap, int row0, const pod::BatchRows* __restrict__ rows, DSPool idx_pool ) {
 	constexpr int NH = DSV4::IDX_HEADS, D = DSV4::IDX_DIM;
 	const int r = row0 + blockIdx.x, t0 = blockIdx.y * IDX_TILE;
 	const int pos = rows->pos[r];
@@ -348,11 +348,11 @@ void index_score_kernel( const half* __restrict__ q, const half* __restrict__ w,
 		for ( int i = 0; i < 4; ++i ) qt[d0 + i][h] = __half2float( __float2half_rn( q_e2m1( x[i], s ) ) );
 	}
 	if ( tid < NH ) ws[tid] = __half2float( w[static_cast<size_t>( r ) * NH + tid] ) * rsqrtf( static_cast<float>( D ) * NH );
-	const uint8_t* kbase = idx_k + static_cast<size_t>( rows->slot[r] ) * idx_slot_stride;
+	const int kslot = rows->slot[r];
 	for ( int i = tid; i < IDX_TILE * D / 8; i += 256 ) {
 		const int k = i / ( D / 8 ), c = i % ( D / 8 );
 		const int t = t0 + k;
-		reinterpret_cast<uint4*>( &kt[k][0] )[c] = t < n ? idx_dims8( kbase + static_cast<size_t>( t ) * DSV4::IDX_ROW, c ) : make_uint4( 0, 0, 0, 0 );
+		reinterpret_cast<uint4*>( &kt[k][0] )[c] = t < n ? idx_dims8( idx_k + idx_pool.row( kslot, t ) * DSV4::IDX_ROW, c ) : make_uint4( 0, 0, 0, 0 );
 	}
 	__syncthreads();
 	for ( int k = warp; k < IDX_TILE; k += 8 ) {
@@ -378,7 +378,7 @@ constexpr int IDX_TC_LD = DSV4::IDX_DIM + 8;   // shared-memory row stride in ha
 
 __global__ __launch_bounds__( 256 )
 void index_score_tc_kernel( const half* __restrict__ q, const half* __restrict__ w, const uint8_t* __restrict__ idx_k, float* __restrict__ scores, const uint8_t* __restrict__ cand,
-	int cand_block, const float2* __restrict__ rope, int ratio, int cap, int row0, int nr, const pod::BatchRows* __restrict__ rows, size_t idx_slot_stride ) {
+	int cand_block, const float2* __restrict__ rope, int ratio, int cap, int row0, int nr, const pod::BatchRows* __restrict__ rows, DSPool idx_pool ) {
 	constexpr int NH = DSV4::IDX_HEADS, D = DSV4::IDX_DIM;
 	const int lr0 = blockIdx.x * 2, span0 = blockIdx.y * IDX_TC_SPAN;
 	int pos[2] = { 0, 0 }, n[2] = { 0, 0 };
@@ -425,7 +425,7 @@ void index_score_tc_kernel( const half* __restrict__ q, const half* __restrict__
 		const int i = tid / NH, h = tid % NH;
 		ws[i][h] = live[i] ? __half2float( w[static_cast<size_t>( row0 + lr0 + i ) * NH + h] ) * rsqrtf( static_cast<float>( D ) * NH ) : 0.0f;
 	}
-	const uint8_t* kbase = idx_k + static_cast<size_t>( rows->slot[row0 + lr0] ) * idx_slot_stride;   // both rows are of one slot
+	const int kslot = rows->slot[row0 + lr0];   // both rows are of one slot
 	const int ri = warp >> 2, nt = ( warp >> 1 ) & 1, slab = warp & 1;
 	for ( int t0 = span0; t0 < span_end; t0 += IDX_TC_KEYS ) {
 		if ( cand != nullptr ) {   // after the candidate source: a tile whose blocks were all dropped is never read
@@ -442,7 +442,7 @@ void index_score_tc_kernel( const half* __restrict__ q, const half* __restrict__
 		for ( int i = tid; i < IDX_TC_KEYS * D / 8; i += 256 ) {
 			const int k = i / ( D / 8 ), c = i % ( D / 8 );
 			const int t = t0 + k;
-			*reinterpret_cast<uint4*>( kt + k * IDX_TC_LD + 8 * c ) = t < nmax ? idx_dims8( kbase + static_cast<size_t>( t ) * DSV4::IDX_ROW, c ) : make_uint4( 0, 0, 0, 0 );
+			*reinterpret_cast<uint4*>( kt + k * IDX_TC_LD + 8 * c ) = t < nmax ? idx_dims8( idx_k + idx_pool.row( kslot, t ) * DSV4::IDX_ROW, c ) : make_uint4( 0, 0, 0, 0 );
 		}
 		__syncthreads();
 		wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
@@ -618,7 +618,7 @@ template <int HPW>
 __global__ __launch_bounds__( ATT_THREADS )
 void attend_kernel( const half* __restrict__ q, const uint8_t* __restrict__ ring, const uint8_t* __restrict__ comp_kv, const int* __restrict__ sel, const int* __restrict__ nsel,
 	const float* __restrict__ sink, const float2* __restrict__ rope, half* __restrict__ o, int nh, int layer, int rows_n, const pod::BatchRows* __restrict__ rows,
-	size_t ring_slot_stride, size_t comp_slot_stride, float* __restrict__ ws, int win_floor ) {
+	size_t ring_slot_stride, DSPool comp_pool, float* __restrict__ ws, int win_floor ) {
 	extern __shared__ half2 att_smem[];
 	half2* qs = att_smem;                       // [nh][HD / 2]
 	half2* ks = att_smem + nh * ( HD / 2 );     // [ATT_TILE][HD / 2]
@@ -633,7 +633,8 @@ void attend_kernel( const half* __restrict__ q, const uint8_t* __restrict__ ring
 		qs[i] = __floats2half2_rn( v.x, v.y );
 	}
 	const uint8_t* wring = ring + static_cast<size_t>( rows->slot[r] ) * ring_slot_stride + static_cast<size_t>( layer ) * DSV4::RING * DSV4::WIN_ROW;
-	const uint8_t* cbase = comp_kv ? comp_kv + static_cast<size_t>( rows->slot[r] ) * comp_slot_stride : nullptr;
+	const uint8_t* cbase = comp_kv;
+	const int cslot = rows->slot[r];
 	const int w0 = max( max( 0, win_floor ), pos - DSV4::WINDOW + 1 );
 	const int n_win = pos - w0 + 1;
 	const int n_cmp = comp_kv ? nsel[r] : 0;
@@ -667,7 +668,7 @@ void attend_kernel( const half* __restrict__ q, const uint8_t* __restrict__ ring
 			const int k = i / ( HD / 8 ), c = i % ( HD / 8 );
 			const int e = k0 + k;
 			reinterpret_cast<uint4*>( ks + k * ( HD / 2 ) )[c] = e < n_win ? win_dims8( wring + static_cast<size_t>( ( w0 + e ) % DSV4::RING ) * DSV4::WIN_ROW, c )
-				: comp_dims8( cbase + static_cast<size_t>( srow[e - n_win] ) * DSV4::COMP_ROW, c );
+				: comp_dims8( cbase + comp_pool.row( cslot, srow[e - n_win] ) * DSV4::COMP_ROW, c );
 		}
 		__syncthreads();
 		if ( !q_loaded ) {   // the warp's heads' query dims in registers once q is in shared memory
@@ -833,7 +834,7 @@ template <bool DSPARK>
 __global__ __launch_bounds__( 256 )
 void attend_tc_kernel( const half* __restrict__ q, const uint8_t* __restrict__ ring, const uint8_t* __restrict__ comp_kv, const int* __restrict__ sel,
 	const int* __restrict__ nsel, const float2* __restrict__ rope, int nh, int layer, const pod::BatchRows* __restrict__ rows, size_t ring_slot_stride,
-	size_t comp_slot_stride, float* __restrict__ ws, int win_floor, int dslot, int dw0, int dt, int rows_n ) {
+	DSPool comp_pool, float* __restrict__ ws, int win_floor, int dslot, int dw0, int dt, int rows_n ) {
 	extern __shared__ __align__( 16 ) unsigned char tc_smem[];
 	half* sB = reinterpret_cast<half*>( tc_smem );
 	half* sQ = reinterpret_cast<half*>( tc_smem + TC_OFF_Q );
@@ -856,7 +857,8 @@ void attend_tc_kernel( const half* __restrict__ q, const uint8_t* __restrict__ r
 	const int w0 = DSPARK ? dw0 : max( max( 0, win_floor ), pos - DSV4::WINDOW + 1 );
 	const int n_win = ( DSPARK ? dt : pos ) - w0 + 1;
 	// the block's own keys (DSPARK) are window rows too
-	const uint8_t* cbase = DSPARK || comp_kv == nullptr ? comp_kv : comp_kv + static_cast<size_t>( rows->slot[r] ) * comp_slot_stride;
+	const uint8_t* cbase = comp_kv;
+	const int cslot = rows->slot[r];
 	const int total = n_win + ( DSPARK ? rows_n : comp_kv ? nsel[r] : 0 );
 	const int ntiles = ( total + TC_BK - 1 ) / TC_BK;
 	const int kb0 = ( blockIdx.y * ntiles / nsplit ) * TC_BK;
@@ -915,7 +917,7 @@ void attend_tc_kernel( const half* __restrict__ q, const uint8_t* __restrict__ r
 			const int j = kb + 2 * st_p + kk;
 			win[kk] = DSPARK || j < n_win;
 			kp[kk] = j >= kb1 ? nullptr : j < n_win ? wring + static_cast<size_t>( ( w0 + j ) % DSV4::RING ) * DSV4::WIN_ROW
-				: cbase + static_cast<size_t>( sI[j - kb0] ) * ( DSPARK ? DSV4::WIN_ROW : DSV4::COMP_ROW );
+				: ( DSPARK ? cbase + static_cast<size_t>( sI[j - kb0] ) * DSV4::WIN_ROW : cbase + comp_pool.row( cslot, sI[j - kb0] ) * DSV4::COMP_ROW );
 		}
 		#pragma unroll
 		for ( int j = 0; j < 4; ++j ) {
@@ -1190,7 +1192,7 @@ template <int HPW>
 __global__ __launch_bounds__( ATT_THREADS )
 void dfly_attend_kernel( const half* __restrict__ q, const uint8_t* __restrict__ ring, const uint8_t* __restrict__ comp_kv, const int* __restrict__ sel, const int* __restrict__ nsel,
 	const uint8_t* __restrict__ blk, const float* __restrict__ bias, const float* __restrict__ sink, const float2* __restrict__ rope, half* __restrict__ o, int nh, int layer,
-	int rows_n, const pod::BatchRows* __restrict__ rows, int slot, int w0, int t, size_t ring_slot_stride, size_t comp_slot_stride, int blk_pos0, int blk_n, float* __restrict__ ws ) {
+	int rows_n, const pod::BatchRows* __restrict__ rows, int slot, int w0, int t, size_t ring_slot_stride, DSPool comp_pool, int blk_pos0, int blk_n, float* __restrict__ ws ) {
 	extern __shared__ half2 att_smem[];
 	half2* qs = att_smem;
 	half2* ks = att_smem + nh * ( HD / 2 );
@@ -1203,7 +1205,7 @@ void dfly_attend_kernel( const half* __restrict__ q, const uint8_t* __restrict__
 		qs[i] = __floats2half2_rn( v.x, v.y );
 	}
 	const uint8_t* wring = ring ? ring + static_cast<size_t>( slot ) * ring_slot_stride + static_cast<size_t>( layer ) * DSV4::RING * DSV4::WIN_ROW : nullptr;
-	const uint8_t* cbase = comp_kv ? comp_kv + static_cast<size_t>( slot ) * comp_slot_stride : nullptr;
+	const uint8_t* cbase = comp_kv;
 	const int n_win = wring ? max( 0, t - w0 + 1 ) : 0;
 	const int n_cmp = cbase ? nsel[0] : 0;
 	const int n_blk = blk ? ( blk_n >= 0 ? blk_n : rows->pos[r] - blk_pos0 + 1 ) : 0;
@@ -1234,7 +1236,7 @@ void dfly_attend_kernel( const half* __restrict__ q, const uint8_t* __restrict__
 			const int e = k0 + k;
 			uint4 v;
 			if ( e < n_win ) v = win_dims8( wring + static_cast<size_t>( ( w0 + e ) % DSV4::RING ) * DSV4::WIN_ROW, c );
-			else if ( e < n_win + n_cmp ) v = comp_dims8( cbase + static_cast<size_t>( sel[e - n_win] ) * DSV4::COMP_ROW, c );
+			else if ( e < n_win + n_cmp ) v = comp_dims8( cbase + comp_pool.row( slot, sel[e - n_win] ) * DSV4::COMP_ROW, c );
 			else v = win_dims8( blk + static_cast<size_t>( ( blk_pos0 + e - n_win - n_cmp ) % DSV4::RING ) * DSV4::WIN_ROW, c );
 			reinterpret_cast<uint4*>( ks + k * ( HD / 2 ) )[c] = v;
 		}
@@ -1599,18 +1601,18 @@ void DSV4::window_store( const half* kv, uint8_t* ring, const float* rope_f, int
 }
 
 void DSV4::compress( const half* ckv, const half* cscore, const half* norm_w, float* cring_kv, float* cring_sc, half* latent_out, uint8_t* comp_kv, const float* rope_f,
-	int ratio, int rows, const pod::BatchRows* d_rows, size_t cring_slot_stride, size_t comp_slot_stride, float eps, cudaStream_t stream ) {
+	int ratio, int rows, const pod::BatchRows* d_rows, size_t cring_slot_stride, DSPool comp_pool, float eps, cudaStream_t stream ) {
 	if ( ratio > 1 ) compress_stage_kernel<<<rows, 128, 0, stream>>>( ckv, cscore, cring_kv, cring_sc, d_rows, cring_slot_stride );
-	compress_pool_kernel<<<rows, 128, 0, stream>>>( ckv, cring_kv, cring_sc, norm_w, latent_out, comp_kv, reinterpret_cast<const float2*>( rope_f ), ratio, d_rows, cring_slot_stride, comp_slot_stride, eps );
+	compress_pool_kernel<<<rows, 128, 0, stream>>>( ckv, cring_kv, cring_sc, norm_w, latent_out, comp_kv, reinterpret_cast<const float2*>( rope_f ), ratio, d_rows, cring_slot_stride, comp_pool, eps );
 }
 
 void DSV4::index_key_store( const half* kraw, const half* knorm_w, uint8_t* idx_k, const float* rope_f, int ratio, int rows, const pod::BatchRows* d_rows,
-	size_t idx_slot_stride, float eps, cudaStream_t stream ) {
-	index_key_kernel<<<rows, DSV4::IDX_DIM, 0, stream>>>( kraw, knorm_w, idx_k, reinterpret_cast<const float2*>( rope_f ), ratio, d_rows, idx_slot_stride, eps );
+	DSPool idx_pool, float eps, cudaStream_t stream ) {
+	index_key_kernel<<<rows, DSV4::IDX_DIM, 0, stream>>>( kraw, knorm_w, idx_k, reinterpret_cast<const float2*>( rope_f ), ratio, d_rows, idx_pool, eps );
 }
 
 void DSV4::indexer( const half* q, const half* w, const uint8_t* idx_k, float* scores, uint8_t* cand, int* sel, int* nsel, const float* rope_f, int ratio, int cap,
-	int cand_mode, int cand_blocks, int cand_block, int rows, const pod::BatchRows* d_rows, size_t idx_slot_stride, bool tensor_cores, cudaStream_t stream ) {
+	int cand_mode, int cand_blocks, int cand_block, int rows, const pod::BatchRows* d_rows, DSPool idx_pool, bool tensor_cores, cudaStream_t stream ) {
 	// the tensor-core scorer pairs consecutive rows of one slot: prefill chunks (decode blocks may mix slots and are a few rows anyway)
 	const bool tc = tensor_cores && rows > pod::MAX_BATCH;
 	// blocks of SCORE_ROWS rows share the score buffer
@@ -1619,12 +1621,12 @@ void DSV4::indexer( const half* q, const half* w, const uint8_t* idx_k, float* s
 		if ( tc ) {
 			const dim3 grid( ( nr + 1 ) / 2, ( cap + IDX_TC_SPAN - 1 ) / IDX_TC_SPAN );
 			index_score_tc_kernel<<<grid, 256, 0, stream>>>( q, w, idx_k, scores, cand_mode == 2 ? cand : nullptr, cand_block, reinterpret_cast<const float2*>( rope_f ), ratio, cap, row0, nr,
-				d_rows, idx_slot_stride );
+				d_rows, idx_pool );
 		}
 		else {
 			const dim3 grid( nr, ( cap + IDX_TILE - 1 ) / IDX_TILE );
 			index_score_kernel<<<grid, 256, 0, stream>>>( q, w, idx_k, scores, cand_mode == 2 ? cand : nullptr, cand_block, reinterpret_cast<const float2*>( rope_f ), ratio, cap, row0,
-				d_rows, idx_slot_stride );
+				d_rows, idx_pool );
 		}
 		index_select_kernel<<<nr, 1024, 0, stream>>>( scores, cand, sel, nsel, ratio, cap, cand_mode, cand_blocks, cand_block, row0, d_rows );
 	}
@@ -1662,14 +1664,14 @@ int att_splits( int tiles, int rows ) {
 } // namespace
 
 void DSV4::attend( const half* q, const uint8_t* ring, const uint8_t* comp_kv, const int* sel, const int* nsel, const float* sink, const float* rope_f, half* o, int nh,
-	int layer, int rows, const pod::BatchRows* d_rows, size_t ring_slot_stride, size_t comp_slot_stride, float* ws, cudaStream_t stream, int win_floor ) {
+	int layer, int rows, const pod::BatchRows* d_rows, size_t ring_slot_stride, DSPool comp_pool, float* ws, cudaStream_t stream, int win_floor ) {
 	const float2* rope = reinterpret_cast<const float2*>( rope_f );
 	const size_t smem = static_cast<size_t>( nh + ATT_TILE ) * ( HD / 2 ) * sizeof( half2 );
 	ENGINE_ASSERT( nh == 8 || nh == 16 || nh == 32, "DSV4::attend: heads per rank must be 8, 16 or 32" );
 	if ( ws != nullptr && att_tc_ok( nh ) ) {
 		const int nsplit = att_splits( ( DSV4::WINDOW + ( comp_kv ? DSV4::TOPK : 0 ) + TC_BK - 1 ) / TC_BK, rows );
 		attend_tc_kernel<false><<<dim3( rows, nsplit, nh / 16 ), 256, TC_SMEM, stream>>>( q, ring, comp_kv, sel, nsel, rope, nh, layer, d_rows, ring_slot_stride,
-			comp_slot_stride, ws, win_floor, 0, 0, 0, rows );
+			comp_pool, ws, win_floor, 0, 0, 0, rows );
 		att_combine_kernel<<<dim3( rows, nh ), ATT_THREADS, 0, stream>>>( ws, nsplit, sink, rope, o, nh, rows, d_rows );
 		return;
 	}
@@ -1687,9 +1689,9 @@ void DSV4::attend( const half* q, const uint8_t* ring, const uint8_t* comp_kv, c
 		if ( !attr[dev] ) { cudaFuncSetAttribute( attend_kernel<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024 ); attr[dev] = true; }
 	}
 	switch ( nh / 8 ) {
-		case 1: attend_kernel<1><<<grid, ATT_THREADS, smem, stream>>>( q, ring, comp_kv, sel, nsel, sink, rope, o, nh, layer, rows, d_rows, ring_slot_stride, comp_slot_stride, wsp, win_floor ); break;
-		case 2: attend_kernel<2><<<grid, ATT_THREADS, smem, stream>>>( q, ring, comp_kv, sel, nsel, sink, rope, o, nh, layer, rows, d_rows, ring_slot_stride, comp_slot_stride, wsp, win_floor ); break;
-		default: attend_kernel<4><<<grid, ATT_THREADS, smem, stream>>>( q, ring, comp_kv, sel, nsel, sink, rope, o, nh, layer, rows, d_rows, ring_slot_stride, comp_slot_stride, wsp, win_floor ); break;
+		case 1: attend_kernel<1><<<grid, ATT_THREADS, smem, stream>>>( q, ring, comp_kv, sel, nsel, sink, rope, o, nh, layer, rows, d_rows, ring_slot_stride, comp_pool, wsp, win_floor ); break;
+		case 2: attend_kernel<2><<<grid, ATT_THREADS, smem, stream>>>( q, ring, comp_kv, sel, nsel, sink, rope, o, nh, layer, rows, d_rows, ring_slot_stride, comp_pool, wsp, win_floor ); break;
+		default: attend_kernel<4><<<grid, ATT_THREADS, smem, stream>>>( q, ring, comp_kv, sel, nsel, sink, rope, o, nh, layer, rows, d_rows, ring_slot_stride, comp_pool, wsp, win_floor ); break;
 	}
 	ENGINE_ASSERT( nsplit <= 32, "DSV4::attend: the combine reads one split per lane" );
 	if ( nsplit > 1 ) att_combine_kernel<<<dim3( rows, nh ), ATT_THREADS, 0, stream>>>( wsp, nsplit, sink, rope, o, nh, rows, d_rows );
@@ -1715,7 +1717,7 @@ void DSV4::dspark_attend( const half* q, const uint8_t* ring, const uint8_t* blk
 	ENGINE_ASSERT( nh == 8 || nh == 16 || nh == 32, "DSV4::dspark_attend: heads per rank must be 8, 16 or 32" );
 	if ( ws != nullptr && rows <= pod::MAX_BATCH && att_tc_ok( nh ) ) {
 		const int nsplit = att_splits( ( t - w0 + 1 + rows + TC_BK - 1 ) / TC_BK, rows );
-		attend_tc_kernel<true><<<dim3( rows, nsplit, nh / 16 ), 256, TC_SMEM, stream>>>( q, ring, blk, nullptr, nullptr, rope, nh, layer, d_rows, ring_slot_stride, 0, ws, 0,
+		attend_tc_kernel<true><<<dim3( rows, nsplit, nh / 16 ), 256, TC_SMEM, stream>>>( q, ring, blk, nullptr, nullptr, rope, nh, layer, d_rows, ring_slot_stride, DSPool{}, ws, 0,
 			slot, w0, t, rows );
 		att_combine_kernel<<<dim3( rows, nh ), ATT_THREADS, 0, stream>>>( ws, nsplit, sink, rope, o, nh, rows, d_rows );
 		return;
@@ -1734,7 +1736,7 @@ void DSV4::dspark_attend( const half* q, const uint8_t* ring, const uint8_t* blk
 }
 
 void DSV4::dfly_attend( const half* q, const uint8_t* ring, const uint8_t* comp_kv, const int* sel, const int* nsel, const uint8_t* blk, const float* bias, const float* sink,
-	const float* rope_f, half* o, int nh, int layer, int rows, const pod::BatchRows* d_rows, int slot, int w0, int t, size_t ring_slot_stride, size_t comp_slot_stride, int blk_pos0, int blk_n,
+	const float* rope_f, half* o, int nh, int layer, int rows, const pod::BatchRows* d_rows, int slot, int w0, int t, size_t ring_slot_stride, DSPool comp_pool, int blk_pos0, int blk_n,
 	float* ws, int nsplit, cudaStream_t stream ) {
 	const float2* rope = reinterpret_cast<const float2*>( rope_f );
 	const size_t smem = static_cast<size_t>( nh + ATT_TILE ) * ( HD / 2 ) * sizeof( half2 );
@@ -1747,9 +1749,9 @@ void DSV4::dfly_attend( const half* q, const uint8_t* ring, const uint8_t* comp_
 	}
 	const dim3 grid( rows, ws != nullptr ? nsplit : 1 );
 	switch ( nh / 8 ) {
-		case 1: dfly_attend_kernel<1><<<grid, ATT_THREADS, smem, stream>>>( q, ring, comp_kv, sel, nsel, blk, bias, sink, rope, o, nh, layer, rows, d_rows, slot, w0, t, ring_slot_stride, comp_slot_stride, blk_pos0, blk_n, ws ); break;
-		case 2: dfly_attend_kernel<2><<<grid, ATT_THREADS, smem, stream>>>( q, ring, comp_kv, sel, nsel, blk, bias, sink, rope, o, nh, layer, rows, d_rows, slot, w0, t, ring_slot_stride, comp_slot_stride, blk_pos0, blk_n, ws ); break;
-		default: dfly_attend_kernel<4><<<grid, ATT_THREADS, smem, stream>>>( q, ring, comp_kv, sel, nsel, blk, bias, sink, rope, o, nh, layer, rows, d_rows, slot, w0, t, ring_slot_stride, comp_slot_stride, blk_pos0, blk_n, ws ); break;
+		case 1: dfly_attend_kernel<1><<<grid, ATT_THREADS, smem, stream>>>( q, ring, comp_kv, sel, nsel, blk, bias, sink, rope, o, nh, layer, rows, d_rows, slot, w0, t, ring_slot_stride, comp_pool, blk_pos0, blk_n, ws ); break;
+		case 2: dfly_attend_kernel<2><<<grid, ATT_THREADS, smem, stream>>>( q, ring, comp_kv, sel, nsel, blk, bias, sink, rope, o, nh, layer, rows, d_rows, slot, w0, t, ring_slot_stride, comp_pool, blk_pos0, blk_n, ws ); break;
+		default: dfly_attend_kernel<4><<<grid, ATT_THREADS, smem, stream>>>( q, ring, comp_kv, sel, nsel, blk, bias, sink, rope, o, nh, layer, rows, d_rows, slot, w0, t, ring_slot_stride, comp_pool, blk_pos0, blk_n, ws ); break;
 	}
 	if ( ws != nullptr ) dfly_combine_kernel<<<dim3( rows, nh ), 256, 0, stream>>>( ws, nsplit, sink, o, nh );
 }

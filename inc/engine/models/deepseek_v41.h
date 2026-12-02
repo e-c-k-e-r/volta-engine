@@ -10,6 +10,7 @@
 #include "engine/core/graph_cache.h"
 #include "engine/modules/linear.h"
 #include "engine/modules/moe.h"
+#include "engine/modules/dsv4.h"
 #include "engine/modules/expert_tier.h"
 #include "engine/modules/hessian.h"
 #include "engine/models/deepseek_v41_vision.h"
@@ -172,6 +173,11 @@ public:
 	bool load_seq_state( int slot_id, int from, int tokens, bool with_taps, const void* host_src, bool kv_only, backend::stream_t stream = nullptr ) override;
 	bool seq_rows_span( int from, int tokens, bool with_taps, size_t* offset, size_t* bytes ) const override;
 	bool load_seq_rows( int slot_id, int from, int tokens, const void* rows, backend::stream_t stream = nullptr ) override;
+	// Shared token pool (option kv_pool): the compressed KV and index keys of every slot come out of one pool of pages, in tokens
+	bool reserve_tokens( int slot_id, int tokens ) override;
+	void release_tokens( int slot_id ) override;
+	int pool_tokens() const override { return kv_pool_tokens_; }
+	int free_pool_tokens() const override { return static_cast<int>( kv_free_.size() ) << kKvPageShift; }
 
 	pod::TensorView& logits() override { return logits_; }
 	const pod::TensorView& logits() const override { return logits_; }
@@ -257,6 +263,18 @@ private:
 	std::vector<uint8_t*> idx_k_;    std::vector<size_t> idx_slot_stride_;
 	std::vector<float*> cring_kv_, cring_sc_; size_t cring_slot_stride_ = 0;
 	std::vector<int> src_cap_;             // compressed entries per slot of each source
+	// the shared pool: pages of 2^kKvPageShift tokens (a layer of ratio r holds 2^kKvPageShift / r entries a page); a slot's logical page p is the physical
+	// page kv_table_[slot * kv_pages_per_slot_ + p]
+	static constexpr int kKvPageShift = 9;
+	int kv_pool_tokens_ = 0, kv_pages_per_slot_ = 0;
+	std::vector<int> kv_table_, kv_slot_pages_, kv_free_;
+	int* d_kv_table_ = nullptr;
+	bool kv_dirty_ = false;
+	std::vector<int> src_shift_;           // log2 of the entries a page holds, per source
+	engine::modules::DSPool comp_pool_of( size_t i ) const;
+	engine::modules::DSPool idx_pool_of( size_t i ) const;
+	void kv_prepare( const pod::BatchRows& rows, backend::stream_t stream );
+	template <typename F> void for_pool_runs( size_t src, int slot_id, size_t e0, size_t n, F&& fn ) const;   // [e0, e0 + n) of a source's entries as (first entry, count, pool entry) runs
 
 	// per-forward buffers [MAX_ROWS, ...]
 	pod::BatchRows* d_rows_ = nullptr;

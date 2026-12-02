@@ -14,6 +14,7 @@
 #include <vector>
 
 using engine::modules::DSV4;
+using engine::modules::DSPool;
 
 static uint32_t g_seed = 12345u;
 static float rnd() { g_seed = g_seed * 1664525u + 1013904223u; return ( ( g_seed >> 8 ) / 16777216.0f ) * 2.0f - 1.0f; }
@@ -75,7 +76,7 @@ int main() {
 		const size_t cand_bytes = static_cast<size_t>( RMAX ) * ( cap / cand_block );
 		// the candidate mask for mode 2: from a scalar mode-1 pass (both variants then use the same one)
 		CUDA_CHECK( cudaMemset( d_cand[0], 0, cand_bytes ) );
-		DSV4::indexer( d_q, d_w, d_k, d_scores[0], d_cand[0], d_sel[0], d_nsel[0], d_rope, c.ratio, cap, 1, cand_blocks, cand_block, c.R, d_rows, 0, false, nullptr );
+		DSV4::indexer( d_q, d_w, d_k, d_scores[0], d_cand[0], d_sel[0], d_nsel[0], d_rope, c.ratio, cap, 1, cand_blocks, cand_block, c.R, d_rows, DSPool{}, false, nullptr );
 		CUDA_CHECK( cudaDeviceSynchronize() );
 		std::vector<uint8_t> h_cand( cand_bytes );
 		CUDA_CHECK( cudaMemcpy( h_cand.data(), d_cand[0], cand_bytes, cudaMemcpyDeviceToHost ) );
@@ -88,7 +89,7 @@ int main() {
 			else CUDA_CHECK( cudaMemset( d_cand[v], 0, cand_bytes ) );
 			for ( int rep = 0; rep < 4; ++rep ) {   // rep 0 warms up (and leaves the results), the rest are timed
 				if ( rep == 1 ) cudaEventRecord( e0 );
-				DSV4::indexer( d_q, d_w, d_k, d_scores[v], d_cand[v], d_sel[v], d_nsel[v], d_rope, c.ratio, cap, c.mode, cand_blocks, cand_block, c.R, d_rows, 0, v == 1, nullptr );
+				DSV4::indexer( d_q, d_w, d_k, d_scores[v], d_cand[v], d_sel[v], d_nsel[v], d_rope, c.ratio, cap, c.mode, cand_blocks, cand_block, c.R, d_rows, DSPool{}, v == 1, nullptr );
 			}
 			cudaEventRecord( e1 );
 			CUDA_CHECK( cudaEventSynchronize( e1 ) );

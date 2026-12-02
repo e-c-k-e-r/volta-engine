@@ -44,6 +44,7 @@
 namespace engine::models {
 
 using engine::modules::DSV4;
+using engine::modules::DSPool;
 
 namespace {
 
@@ -530,19 +531,36 @@ bool DeepseekV41Pipeline::init( int device_id, pod::MemoryArena& arena, engine::
 	win_ring_ = dev_alloc<uint8_t>( arena, S * win_slot_stride_ );
 	cring_slot_stride_ = static_cast<size_t>( DSV4::RING ) * DSV4::HD;
 	int max_cap = 0;
+	// kv_pool: the compressed KV and index keys of all slots out of one pool of pages (tokens), not max_seq tokens a slot
+	if ( const int pool_opt = runtime::options().kv_pool; pool_opt > 0 ) {
+		const int page = 1 << kKvPageShift;
+		kv_pool_tokens_ = ( pool_opt + page - 1 ) / page * page;
+		kv_pages_per_slot_ = ( config_.max_seq + page - 1 ) / page;
+		kv_table_.assign( static_cast<size_t>( S ) * kv_pages_per_slot_, 0 );
+		kv_slot_pages_.assign( S, 0 );
+		for ( int p = kv_pool_tokens_ / page - 1; p >= 0; --p ) kv_free_.push_back( p );
+		d_kv_table_ = dev_alloc<int>( arena, kv_table_.size() );
+		backend::memset_sync( d_kv_table_, 0, kv_table_.size() * sizeof( int ) );
+		if ( rank_ == 0 ) LOG_INFO( "[kv] shared token pool: %d tokens in pages of %d for %d slots of up to %d tokens\n", kv_pool_tokens_, page, S, config_.max_seq );
+	}
 	for ( int s : config_.kv_sources ) {
 		const int ratio = config_.compress_ratios[s];
 		const int cap = config_.max_seq / ratio;
 		src_cap_.push_back( cap );
 		max_cap = std::max( max_cap, cap );
+		int lg = 0;
+		while ( ( 1 << lg ) < ratio ) ++lg;
+		ENGINE_ASSERT( ( 1 << lg ) == ratio && lg <= kKvPageShift, "DeepseekV41Pipeline::init: kv_pool needs power-of-two compression ratios of at most the page" );
+		src_shift_.push_back( kKvPageShift - lg );
+		const size_t rows = kv_pool_tokens_ > 0 ? static_cast<size_t>( kv_pool_tokens_ ) / ratio : static_cast<size_t>( S ) * cap;
 		comp_slot_stride_.push_back( static_cast<size_t>( cap ) * DSV4::COMP_ROW );
-		comp_kv_.push_back( dev_alloc<uint8_t>( arena, S * comp_slot_stride_.back() ) );
+		comp_kv_.push_back( dev_alloc<uint8_t>( arena, rows * DSV4::COMP_ROW ) );
 		idx_slot_stride_.push_back( static_cast<size_t>( cap ) * DSV4::IDX_ROW );
-		idx_k_.push_back( dev_alloc<uint8_t>( arena, S * idx_slot_stride_.back() ) );
+		idx_k_.push_back( dev_alloc<uint8_t>( arena, rows * DSV4::IDX_ROW ) );
 		cring_kv_.push_back( ratio > 1 ? dev_alloc<float>( arena, S * cring_slot_stride_ ) : nullptr );
 		cring_sc_.push_back( ratio > 1 ? dev_alloc<float>( arena, S * cring_slot_stride_ ) : nullptr );
 	}
-	if ( rank_ == 0 ) LOG_INFO( "[deepseek_v41] caches for %d slots of %d tokens: %.2f GiB per rank\n", S, config_.max_seq, ( arena.offset_bytes - mark ) / 1073741824.0 );
+	if ( rank_ == 0 ) LOG_INFO( "[deepseek_v41] caches for %d slots of %d tokens%s: %.2f GiB per rank\n", S, config_.max_seq, kv_pool_tokens_ > 0 ? " (shared pool)" : "", ( arena.offset_bytes - mark ) / 1073741824.0 );
 	const size_t mb_caches = arena.offset_bytes - mark - mb_rope;
 
 	// row buffers
@@ -1953,6 +1971,73 @@ void DeepseekV41Pipeline::set_rows( int m ) {
 		t->shape[0] = m;
 }
 
+DSPool DeepseekV41Pipeline::comp_pool_of( size_t i ) const {
+	DSPool p;
+	p.slot_rows = static_cast<size_t>( src_cap_[i] );
+	if ( kv_pool_tokens_ > 0 ) {
+		p.table = d_kv_table_;
+		p.per_slot = kv_pages_per_slot_;
+		p.shift = src_shift_[i];
+	}
+	return p;
+}
+
+DSPool DeepseekV41Pipeline::idx_pool_of( size_t i ) const {
+	return comp_pool_of( i );   // the index keys have the entries' addressing
+}
+
+bool DeepseekV41Pipeline::reserve_tokens( int slot_id, int tokens ) {
+	ENGINE_ASSERT( slot_id >= 0 && slot_id < config_.max_slots, "DeepseekV41Pipeline::reserve_tokens: slot out of range" );
+	if ( kv_pool_tokens_ == 0 ) return true;
+	const int need = ( std::min( tokens, config_.max_seq ) + ( 1 << kKvPageShift ) - 1 ) >> kKvPageShift;
+	int& have = kv_slot_pages_[slot_id];
+	if ( need <= have ) return true;
+	if ( static_cast<int>( kv_free_.size() ) < need - have ) return false;
+	for ( ; have < need; ++have ) {
+		kv_table_[static_cast<size_t>( slot_id ) * kv_pages_per_slot_ + have] = kv_free_.back();
+		kv_free_.pop_back();
+	}
+	kv_dirty_ = true;
+	return true;
+}
+
+void DeepseekV41Pipeline::release_tokens( int slot_id ) {
+	ENGINE_ASSERT( slot_id >= 0 && slot_id < config_.max_slots, "DeepseekV41Pipeline::release_tokens: slot out of range" );
+	if ( kv_pool_tokens_ == 0 ) return;
+	// highest page first, so a slot that starts again takes the pool's lowest pages in order
+	for ( int i = kv_slot_pages_[slot_id] - 1; i >= 0; --i ) {
+		const size_t at = static_cast<size_t>( slot_id ) * kv_pages_per_slot_ + i;
+		kv_free_.push_back( kv_table_[at] );
+		kv_table_[at] = 0;
+	}
+	kv_slot_pages_[slot_id] = 0;
+	kv_dirty_ = true;
+}
+
+// Pages for the rows about to run, and the table on the device
+void DeepseekV41Pipeline::kv_prepare( const pod::BatchRows& rows, backend::stream_t stream ) {
+	if ( kv_pool_tokens_ == 0 ) return;
+	for ( int r = 0; r < rows.count; ++r )
+		ENGINE_ASSERT( reserve_tokens( rows.slot[r], rows.pos[r] + 1 ), "DeepseekV41Pipeline: the shared token pool (option kv_pool) is full" );
+	if ( !kv_dirty_ ) return;
+	backend::memcpy_async( d_kv_table_, kv_table_.data(), kv_table_.size() * sizeof( int ), backend::Copy::H2D, stream );
+	kv_dirty_ = false;
+}
+
+// [e0, e0 + n) of a source's entries as runs inside one page: fn( first entry, count, entry in the layer's array )
+template <typename F>
+void DeepseekV41Pipeline::for_pool_runs( size_t src, int slot_id, size_t e0, size_t n, F&& fn ) const {
+	// (the host's copy of the page table: the pool's table pointer is a device address)
+	const size_t page = kv_pool_tokens_ > 0 ? size_t( 1 ) << src_shift_[src] : n;
+	for ( size_t e = e0; e < e0 + n; ) {
+		const size_t run = kv_pool_tokens_ > 0 ? std::min( e0 + n - e, page - ( e & ( page - 1 ) ) ) : n;
+		const size_t at = kv_pool_tokens_ > 0 ? ( static_cast<size_t>( kv_table_[static_cast<size_t>( slot_id ) * kv_pages_per_slot_ + ( e >> src_shift_[src] )] ) << src_shift_[src] ) + ( e & ( page - 1 ) )
+			: static_cast<size_t>( slot_id ) * src_cap_[src] + e;
+		fn( e, run, at );
+		e += run;
+	}
+}
+
 void DeepseekV41Pipeline::forward( const pod::BatchRows& rows, backend::stream_t stream ) {
 	ENGINE_ASSERT( weights_loaded_, "DeepseekV41Pipeline::forward: weights not loaded" );
 	ENGINE_ASSERT( rows.count >= 1 && rows.count <= pod::MAX_ROWS, "DeepseekV41Pipeline::forward: row count out of range" );
@@ -1961,6 +2046,7 @@ void DeepseekV41Pipeline::forward( const pod::BatchRows& rows, backend::stream_t
 		ENGINE_ASSERT( rows.slot[r] >= 0 && rows.slot[r] < config_.max_slots, "DeepseekV41Pipeline::forward: slot out of range" );
 		ENGINE_ASSERT( rows.pos[r] >= 0 && rows.pos[r] < config_.max_seq, "DeepseekV41Pipeline::forward: position out of range" );
 	}
+	kv_prepare( rows, stream );
 	const int m = rows.count;
 	key_hint_ = rows.pos[m - 1] + 1;
 	lm_mode_ = ( m > pod::MAX_BATCH || ( steer_.capturing() && rows.logits_mode == pod::BatchRows::LOGITS_NONE ) ) ? rows.logits_mode : pod::BatchRows::LOGITS_ALL;   // a probe runs eagerly, so its blocks may skip the head (decode-size blocks otherwise compute every row's logits, which the cluster samples)
@@ -1992,6 +2078,7 @@ void DeepseekV41Pipeline::forward_window( const int* tokens, const pod::BatchRow
 				"DeepseekV41Pipeline::forward_window: slot or position out of range" );
 		}
 		off[c + 1] = off[c] + chunks[c].count;
+		kv_prepare( chunks[c], stream );
 	}
 	const int total = off[n];
 	void* const norm0 = norm_x_.data;
@@ -2353,9 +2440,9 @@ void DeepseekV41Pipeline::attention_kv( int layer, DeepseekV41LayerWeights& lw, 
 		if ( lw.ratio > 1 ) lin_fwd2( norm_x_, lw.c_wkv, ckv_, lw.c_wgate, csc_, fp8_scratch_, stream );
 		else Linear::forward( norm_x_, lw.c_wkv, ckv_, stream );
 		DSV4::compress( ckv_.ptr<const backend::half_t>(), csc_.ptr<const backend::half_t>(), lw.c_norm.ptr<const backend::half_t>(), cring_kv_[s], cring_sc_[s],
-			latent_.ptr<backend::half_t>(), comp_kv_[s], rope, lw.ratio, m, d_rows_, cring_slot_stride_, comp_slot_stride_[s], eps, stream );
+			latent_.ptr<backend::half_t>(), comp_kv_[s], rope, lw.ratio, m, d_rows_, cring_slot_stride_, comp_pool_of( s ), eps, stream );
 		Linear::forward( latent_, lw.idx_wk, kraw_, stream );
-		DSV4::index_key_store( kraw_.ptr<const backend::half_t>(), lw.idx_knorm.ptr<const backend::half_t>(), idx_k_[s], rope, lw.ratio, m, d_rows_, idx_slot_stride_[s], eps, stream );
+		DSV4::index_key_store( kraw_.ptr<const backend::half_t>(), lw.idx_knorm.ptr<const backend::half_t>(), idx_k_[s], rope, lw.ratio, m, d_rows_, idx_pool_of( s ), eps, stream );
 	}
 }
 
@@ -2404,16 +2491,16 @@ void DeepseekV41Pipeline::attention( int layer, DeepseekV41LayerWeights& lw, int
 			if ( !comp_done && lw.ratio > 1 ) lin_fwd2( norm_x_, lw.c_wkv, ckv_, lw.c_wgate, csc_, fp8_scratch_, stream );
 			else if ( !comp_done ) Linear::forward( norm_x_, lw.c_wkv, ckv_, stream );
 			DSV4::compress( ckv_.ptr<const backend::half_t>(), csc_.ptr<const backend::half_t>(), lw.c_norm.ptr<const backend::half_t>(), cring_kv_[s], cring_sc_[s],
-				latent_.ptr<backend::half_t>(), comp_kv_[s], rope, lw.ratio, m, d_rows_, cring_slot_stride_, comp_slot_stride_[s], eps, stream );
+				latent_.ptr<backend::half_t>(), comp_kv_[s], rope, lw.ratio, m, d_rows_, cring_slot_stride_, comp_pool_of( s ), eps, stream );
 			Linear::forward( latent_, lw.idx_wk, kraw_, stream );
-			DSV4::index_key_store( kraw_.ptr<const backend::half_t>(), lw.idx_knorm.ptr<const backend::half_t>(), idx_k_[s], rope, lw.ratio, m, d_rows_, idx_slot_stride_[s], eps, stream );
+			DSV4::index_key_store( kraw_.ptr<const backend::half_t>(), lw.idx_knorm.ptr<const backend::half_t>(), idx_k_[s], rope, lw.ratio, m, d_rows_, idx_pool_of( s ), eps, stream );
 		}
 		if ( lw.is_index_source ) {
 			if ( !idx_q_done ) Linear::forward( qr_n_, lw.idx_wq_b, qi_, stream );
 			Linear::forward( norm_x_, lw.idx_wproj, wi_, stream );
 			const int cand_mode = layer == config_.candidate_source ? 1 : layer > config_.candidate_source ? 2 : 0;
 			DSV4::indexer( qi_.ptr<const backend::half_t>(), wi_.ptr<const backend::half_t>(), idx_k_[s], idx_scores_, idx_cand_, idx_sel_, idx_nsel_, rope, lw.ratio, src_cap_[s],
-				cand_mode, config_.candidate_blocks, config_.candidate_block, m, d_rows_, idx_slot_stride_[s], runtime::options().indexer_tc, stream );
+				cand_mode, config_.candidate_blocks, config_.candidate_block, m, d_rows_, idx_pool_of( s ), runtime::options().indexer_tc, stream );
 			index_dump( layer, m, stream );
 			if ( df_.loaded )
 				for ( int i = 0; i < static_cast<int>( df_.cfg.index_layers.size() ); ++i ) {
@@ -2425,7 +2512,7 @@ void DeepseekV41Pipeline::attention( int layer, DeepseekV41LayerWeights& lw, int
 		comp = comp_kv_[s];
 	}
 	DSV4::attend( q_.ptr<const backend::half_t>(), win_ring_, comp, idx_sel_, idx_nsel_, lw.sink.ptr<const float>(), rope, o_g_.ptr<backend::half_t>(), lh_, layer, m, d_rows_,
-		win_slot_stride_, lw.ratio > 0 ? comp_slot_stride_[lw.kv_src] : 0, m <= pod::MAX_BATCH ? attend_ws_ : nullptr, stream, layer > trunc_layer_ ? win_floor_ : 0 );
+		win_slot_stride_, lw.ratio > 0 ? comp_pool_of( lw.kv_src ) : DSPool{}, m <= pod::MAX_BATCH ? attend_ws_ : nullptr, stream, layer > trunc_layer_ ? win_floor_ : 0 );
 	const int G = DSV4::GROUP_HEADS * DSV4::HD, O = config_.o_lora_rank;
 	if ( hess_.on() )
 		for ( int g = 0; g < gl_; ++g ) hess_.accumulate( layer, 6 + rank_ * gl_ + g, o_g_.ptr<backend::half_t>() + static_cast<size_t>( g ) * m * G, G, m, stream );
@@ -3163,7 +3250,7 @@ void DeepseekV41Pipeline::dfly2_backbone( int slot, int pos, int anchor, backend
 		DSV4::window_store( kv_n_.ptr<const backend::half_t>(), df_.blk_ring, rope_comp_, 0, B, df_.d_blk_rows, 0, stream );
 		const size_t at = static_cast<size_t>( slot ) * DSV4::WINDOW + t % DSV4::WINDOW;
 		DSV4::dfly_attend( q_.ptr<const backend::half_t>(), win_ring_, comp_kv_[src], df_.sel_ring[l] + at * DSV4::TOPK, df_.nsel_ring[l] + at, df_.blk_ring, nullptr,
-			lw.sink.ptr<const float>(), rope_comp_, df_.lat.ptr<backend::half_t>(), lh_, P, B, df_.d_blk_rows, slot, w0, t, win_slot_stride_, comp_slot_stride_[src], pos, B, df_.ws, DFlyState::kSplits, stream );
+			lw.sink.ptr<const float>(), rope_comp_, df_.lat.ptr<backend::half_t>(), lh_, P, B, df_.d_blk_rows, slot, w0, t, win_slot_stride_, comp_pool_of( src ), pos, B, df_.ws, DFlyState::kSplits, stream );
 		DSV4::dfly_finish( df_.lat.ptr<const backend::half_t>(), nullptr, nullptr, nullptr, rope_comp_, o_g_.ptr<backend::half_t>(), lh_, B, df_.d_blk_rows, 0, stream );
 		for ( int g = 0; g < gl_; ++g ) {
 			pod::TensorView in = view( o_g_, static_cast<size_t>( g ) * B * G, B, G );
@@ -3232,9 +3319,9 @@ void DeepseekV41Pipeline::dfly2_step( int slot, int pos, int s, int prev_token, 
 	const size_t at = static_cast<size_t>( slot ) * DSV4::WINDOW + t % DSV4::WINDOW;
 	const int w0 = std::max( 0, t - DSV4::WINDOW + 1 );
 	DSV4::dfly_attend( df_.cqb.ptr<const backend::half_t>(), win_ring_, comp_kv_[src], df_.sel_ring[lsrc] + at * DSV4::TOPK, df_.nsel_ring[lsrc] + at, nullptr, nullptr,
-		df_.attn_sink.ptr<const float>(), rope_comp_, df_.cctx.ptr<backend::half_t>(), lh_, P, 1, df_.d_row, slot, w0, t, win_slot_stride_, comp_slot_stride_[src], 0, 0, df_.ws, DFlyState::kSplits, stream );
+		df_.attn_sink.ptr<const float>(), rope_comp_, df_.cctx.ptr<backend::half_t>(), lh_, P, 1, df_.d_row, slot, w0, t, win_slot_stride_, comp_pool_of( src ), 0, 0, df_.ws, DFlyState::kSplits, stream );
 	DSV4::dfly_attend( df_.cqb.ptr<const backend::half_t>(), nullptr, nullptr, nullptr, nullptr, df_.cblk_ring, df_.rel_bias.ptr<const float>(), df_.block_sink.ptr<const float>(),
-		rope_comp_, df_.cblk.ptr<backend::half_t>(), lh_, 0, 1, df_.d_row, slot, 0, -1, 0, 0, pos, -1, nullptr, 1, stream );
+		rope_comp_, df_.cblk.ptr<backend::half_t>(), lh_, 0, 1, df_.d_row, slot, 0, -1, 0, DSPool{}, pos, -1, nullptr, 1, stream );
 	Linear::forward( df_.comb, df_.block_gate, df_.cgate, stream );
 	DSV4::dfly_finish( df_.cctx.ptr<const backend::half_t>(), df_.cblk.ptr<const backend::half_t>(), df_.cgate.ptr<const backend::half_t>(), df_.gate_bias.ptr<const float>(), rope_comp_,
 		o_g_.ptr<backend::half_t>(), lh_, 1, df_.d_row, s, stream );
@@ -3296,8 +3383,10 @@ void DeepseekV41Pipeline::copy_seq_rows( int slot_id, int from, int tokens, char
 		const int r = config_.compress_ratios[config_.kv_sources[i]];
 		const size_t e0 = from / r, n = static_cast<size_t>( tokens / r ) - e0;
 		const size_t kv_bytes = n * DSV4::COMP_ROW, idx_bytes = n * DSV4::IDX_ROW;
-		move( comp_kv_[i] + static_cast<size_t>( slot_id ) * comp_slot_stride_[i] + e0 * DSV4::COMP_ROW, host, kv_bytes );
-		move( idx_k_[i] + static_cast<size_t>( slot_id ) * idx_slot_stride_[i] + e0 * DSV4::IDX_ROW, host + kv_bytes, idx_bytes );
+		for_pool_runs( i, slot_id, e0, n, [&]( size_t e, size_t run, size_t at ) {
+			move( comp_kv_[i] + at * DSV4::COMP_ROW, host + ( e - e0 ) * DSV4::COMP_ROW, run * DSV4::COMP_ROW );
+			move( idx_k_[i] + at * DSV4::IDX_ROW, host + kv_bytes + ( e - e0 ) * DSV4::IDX_ROW, run * DSV4::IDX_ROW );
+		} );
 		host += kv_bytes + idx_bytes;
 	}
 	// the Engram history is host memory
@@ -3334,6 +3423,7 @@ bool DeepseekV41Pipeline::save_seq_state( int slot_id, int from, int tokens, boo
 bool DeepseekV41Pipeline::load_seq_state( int slot_id, int from, int tokens, bool with_taps, const void* host_src, bool kv_only, backend::stream_t stream ) {
 	if ( seq_state_bytes( from, tokens, with_taps ) == 0 || slot_id < 0 || slot_id >= config_.max_slots ) return false;
 	backend::set_device( rank_ );
+	if ( !reserve_tokens( slot_id, tokens ) ) return false;   // pages for the rows
 	char* src = const_cast<char*>( static_cast<const char*>( host_src ) );
 	const size_t row = DSV4::WIN_ROW;
 	if ( !kv_only ) {
@@ -3365,6 +3455,7 @@ bool DeepseekV41Pipeline::seq_rows_span( int from, int tokens, bool with_taps, s
 bool DeepseekV41Pipeline::load_seq_rows( int slot_id, int from, int tokens, const void* rows, backend::stream_t stream ) {
 	if ( seq_state_bytes( from, tokens, false ) == 0 || slot_id < 0 || slot_id >= config_.max_slots ) return false;
 	backend::set_device( rank_ );
+	if ( !reserve_tokens( slot_id, tokens ) ) return false;
 	copy_seq_rows( slot_id, from, tokens, const_cast<char*>( static_cast<const char*>( rows ) ), false, stream );
 	backend::stream_sync( stream );
 	return true;
