@@ -724,6 +724,13 @@ bool assemble( const Args& a, const std::vector<q::PlanTensor>& plan, std::vecto
 // into its output groups' slices), in layer order; empty for a model without such a list
 std::vector<std::string> src_candidates( const q::Model& m, q::SourceWeights& src ) {
 	std::vector<std::string> out;
+	if ( m.type == "glm5_next_text" ) {
+		// the GLM DFly2 drafter: its three layers' routed experts (the dense tensors stay as the original has them)
+		for ( int l = 0; l < m.layers; ++l )
+			for ( int e = 0; e < m.experts; ++e )
+				for ( const char* w : { ".gate_proj", ".up_proj", ".down_proj" } ) out.push_back( "model.layers." + std::to_string( l ) + ".mlp.experts." + std::to_string( e ) + w );
+		return out;
+	}
 	if ( m.type != "deepseek_v41" ) return out;
 	for ( int l = 0; l < m.layers; ++l ) {
 		const std::string p = "layers." + std::to_string( l ) + ".";

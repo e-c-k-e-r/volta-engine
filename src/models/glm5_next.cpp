@@ -11,6 +11,7 @@
 #include "engine/modules/gdn.h"
 #include "engine/modules/dsa.h"
 #include "engine/modules/dsv4.h"
+#include "engine/modules/trellis_bits.h"
 #include "engine/modules/gguf.h"
 #include "engine/modules/fp8_moe.h"
 #include "engine/modules/embedding.h"
@@ -420,6 +421,12 @@ bool Glm5NextPipeline::init(
 		t2( gf_.cgate, 1, lh_ );
 		t2( gf_.ckv, 1, 512 );
 		t2( gf_.ckvn, 1, 512 );
+		if ( !runtime::options().dfly2_hessian_dir.empty() && rank_ == 0 ) {
+			for ( int l = 0; l < 3; ++l ) {
+				gf_.hess[l] = static_cast<float*>( engine::core::arena_alloc( arena, static_cast<size_t>( config_.hidden_size ) * config_.hidden_size * sizeof( float ), 128 ) );
+				backend::memset_sync( gf_.hess[l], 0, static_cast<size_t>( config_.hidden_size ) * config_.hidden_size * sizeof( float ) );
+			}
+		}
 		mem( "DFly2 state" );
 	}
 	if ( window_ > 1 ) {
@@ -2796,6 +2803,8 @@ bool Glm5NextPipeline::load_dfly2( const char* dir, backend::stream_t stream ) {
 		return t.data != nullptr ? pod::LinearWeight::make_fp16( pod::make_tensor_2d( t.data, pod::DType::FP16, t.shape[1], t.shape[0] ) ) : pod::LinearWeight();
 	};
 	const int experts = c.experts;
+	const bool trellis = repo.find( "model.layers.0.mlp.experts.0.gate_proj.trellis" ) != nullptr;
+	gf_.ep = trellis;   // whole experts a rank (EXL3), else sliced like the trunk's
 	gf_.moe_tp = moe_tp_;
 	const int local = moe_tp_ ? experts : experts / tp, first = moe_tp_ ? 0 : rank_ * ( experts / tp );
 	const int e_rank = moe_tp_ ? rank_ : 0, e_parts = moe_tp_ ? tp : 1;
@@ -2829,21 +2838,37 @@ bool Glm5NextPipeline::load_dfly2( const char* dir, backend::stream_t stream ) {
 		lw.hc_ffn_fn = vec( p + "hc_ffn_fn", pod::DType::FP32 );
 		lw.hc_ffn_base = vec( p + "hc_ffn_base", pod::DType::FP32 );
 		lw.hc_ffn_scale = vec( p + "hc_ffn_scale", pod::DType::FP32 );
-		// the routed experts: round-to-nearest NVFP4 from the BF16 weights, this rank's slice of every expert (moe_tp_) or its whole experts
+		// the routed experts: EXL3 (volta_quantize's output: whole experts, a rank's quarter of them), else round-to-nearest NVFP4 from the BF16 weights,
+		// this rank's slice of every expert (moe_tp_) or its whole experts
 		auto& mw = lw.moe_weights;
-		mw.type = pod::QuantType::NVFP4;
 		mw.num_local_experts = local;
 		mw.top_k = c.top_k;
-		for ( int e = 0; e < local; ++e ) {
-			const std::string b = p + "mlp.experts." + std::to_string( first + e ) + ".";
-			mw.gate[e] = repo.quantize_nvfp4_slice( ( b + "gate_proj" ).c_str(), arena, true, e_rank, e_parts, 0, stream );
-			mw.up[e] = repo.quantize_nvfp4_slice( ( b + "up_proj" ).c_str(), arena, true, e_rank, e_parts, 0, stream );
-			mw.down[e] = repo.quantize_nvfp4_slice( ( b + "down_proj" ).c_str(), arena, false, e_rank, e_parts, 0, stream );
-			need( mw.gate[e].is_valid() && mw.up[e].is_valid() && mw.down[e].is_valid(), b );
+		if ( trellis ) {
+			const int per = experts / tp, e0 = rank_ * per;
+			mw.type = pod::QuantType::TRELLIS;
+			mw.num_local_experts = per;
+			for ( int e = 0; e < per; ++e ) {
+				const std::string b = p + "mlp.experts." + std::to_string( e0 + e ) + ".";
+				auto bits_of = [&]( const std::string& base ) { const auto* m = repo.find( ( base + ".trellis" ).c_str() ); return m != nullptr && m->ndim == 3 ? engine::modules::trellis_code_from_u16( m->shape[2] ) : 0; };
+				mw.gate[e] = repo.load_linear( ( b + "gate_proj" ).c_str(), arena, bits_of( b + "gate_proj" ), stream );
+				mw.up[e] = repo.load_linear( ( b + "up_proj" ).c_str(), arena, bits_of( b + "up_proj" ), stream );
+				mw.down[e] = repo.load_linear( ( b + "down_proj" ).c_str(), arena, bits_of( b + "down_proj" ), stream );
+				need( mw.gate[e].is_valid() && mw.up[e].is_valid() && mw.down[e].is_valid(), b );
+			}
+		}
+		else {
+			mw.type = pod::QuantType::NVFP4;
+			for ( int e = 0; e < local; ++e ) {
+				const std::string b = p + "mlp.experts." + std::to_string( first + e ) + ".";
+				mw.gate[e] = repo.quantize_nvfp4_slice( ( b + "gate_proj" ).c_str(), arena, true, e_rank, e_parts, 0, stream );
+				mw.up[e] = repo.quantize_nvfp4_slice( ( b + "up_proj" ).c_str(), arena, true, e_rank, e_parts, 0, stream );
+				mw.down[e] = repo.quantize_nvfp4_slice( ( b + "down_proj" ).c_str(), arena, false, e_rank, e_parts, 0, stream );
+				need( mw.gate[e].is_valid() && mw.up[e].is_valid() && mw.down[e].is_valid(), b );
+			}
 		}
 		engine::modules::MoE::init_device_ptrs( mw, arena, stream );
-		mw.heat = static_cast<uint32_t*>( engine::core::arena_alloc( arena, static_cast<size_t>( local ) * sizeof( uint32_t ), 128 ) );
-		backend::memset_async( mw.heat, 0, static_cast<size_t>( local ) * sizeof( uint32_t ), stream );
+		mw.heat = static_cast<uint32_t*>( engine::core::arena_alloc( arena, static_cast<size_t>( mw.num_local_experts ) * sizeof( uint32_t ), 128 ) );
+		backend::memset_async( mw.heat, 0, static_cast<size_t>( mw.num_local_experts ) * sizeof( uint32_t ), stream );
 	}
 	const std::string hc = "model.hidden_correction.", ha = hc + "attention.";
 	// the fusion and the correction MLP are split over the ranks (eh_proj and down_proj by inputs, gate_proj and up_proj by outputs) and meet in an all-reduce
@@ -2892,7 +2917,7 @@ void Glm5NextPipeline::dfly2_backbone( int slot, int pos, int anchor, backend::s
 	using engine::modules::Linear;
 	using engine::modules::MLALatent;
 	using engine::modules::RMSNorm;
-	ENGINE_ASSERT( gf_.loaded && gf_.moe_tp == moe_tp_ && slot >= 0 && slot < config_.max_slots && pos >= 1 && pos + gf_.cfg.block_size < config_.max_seq, "Glm5NextPipeline::dfly2_backbone: out of range" );
+	ENGINE_ASSERT( gf_.loaded && ( gf_.ep || gf_.moe_tp == moe_tp_ ) && slot >= 0 && slot < config_.max_slots && pos >= 1 && pos + gf_.cfg.block_size < config_.max_seq, "Glm5NextPipeline::dfly2_backbone: out of range" );
 	backend::set_device( rank_ );
 	const auto& c = gf_.cfg;
 	const int H = config_.hidden_size, B = c.block_size, t = pos - 1;
@@ -2960,6 +2985,7 @@ void Glm5NextPipeline::dfly2_backbone( int slot, int pos, int anchor, backend::s
 		sublayer_input( lw.hc_ffn_fn, lw.hc_ffn_base, lw.hc_ffn_scale, lw.post_attn_norm );
 		engine::modules::MoERouter::route_topk( norm_hidden_, lw.router_weights, lw.e_score_bias, state_.d_topk_indices, state_.d_topk_weights, H, c.experts, c.top_k, c.routed_scale,
 			stream, B );
+		if ( gf_.hess[l] != nullptr ) dfly_capture( l, B, stream );
 		if ( lw.has_shared_expert ) {
 			pod::TensorView sh_g = moe_gate_buf_, sh_u = moe_up_buf_, sh_i = moe_inter_buf_;
 			sh_g.shape[1] = sh_u.shape[1] = sh_i.shape[1] = config_.intermediate_size;
@@ -2968,7 +2994,8 @@ void Glm5NextPipeline::dfly2_backbone( int slot, int pos, int anchor, backend::s
 			engine::modules::SwiGLU::forward( sh_g, sh_u, sh_i, stream, c.swiglu_limit );
 			Linear::forward( sh_i, lw.shared_expert.down, moe_expert_out_, stream );
 		}
-		const int local = moe_tp_ ? c.experts : c.experts / config_.tp_size, start = moe_tp_ ? 0 : rank_ * local;
+		const bool sliced = moe_tp_ && !gf_.ep;
+		const int local = sliced ? c.experts : c.experts / config_.tp_size, start = sliced ? 0 : rank_ * local;
 		engine::modules::MoE::forward( norm_hidden_, lw.moe_weights, state_.d_topk_indices, state_.d_topk_weights, local_moe_out_, start, start + local, state_.moe, c.swiglu_limit, stream );
 		if ( lw.has_shared_expert ) engine::modules::MoERouter::accumulate( local_moe_out_.ptr<backend::half_t>(), moe_expert_out_.ptr<const backend::half_t>(), backend::from_float_half( 1.0f ), B * H, stream );
 		if ( ring_ ) ring_->all_reduce( local_moe_out_, stream );
@@ -3050,10 +3077,66 @@ void Glm5NextPipeline::dfly2_step( int slot, int pos, int s, int prev_token, int
 	sample_local( tok, val, 1, stream );
 }
 
+// Calibration: the FFN input rows of a draft layer (x^T x), and with route_dump the router's choices (the format of the trunk's dump)
+void Glm5NextPipeline::dfly_capture( int layer, int rows, backend::stream_t stream ) {
+	if ( gf_.hess[layer] == nullptr ) return;
+	const int H = config_.hidden_size, K = gf_.cfg.top_k;
+	engine::modules::Hessian::accumulate( gf_.hess[layer], norm_hidden_.ptr<const backend::half_t>(), rows, H, stream );
+	if ( layer == 0 ) gf_.hess_rows += rows;
+	static const std::string& path = runtime::options().route_dump;
+	static int64_t dumped[3] = {};
+	const int64_t cap = runtime::options().route_dump_rows;
+	if ( path.empty() || ( cap > 0 && dumped[layer] >= cap ) ) return;
+	dumped[layer] += rows;
+	std::vector<int> ids( static_cast<size_t>( rows ) * K );
+	std::vector<backend::half_t> xr( static_cast<size_t>( rows ) * H ), wr( ids.size() );
+	backend::stream_sync( stream );
+	backend::memcpy_async( ids.data(), state_.d_topk_indices, ids.size() * sizeof( int ), backend::Copy::D2H, stream );
+	backend::memcpy_async( wr.data(), state_.d_topk_weights, wr.size() * sizeof( backend::half_t ), backend::Copy::D2H, stream );
+	backend::memcpy_async( xr.data(), norm_hidden_.data, xr.size() * sizeof( backend::half_t ), backend::Copy::D2H, stream );
+	backend::stream_sync( stream );
+	if ( FILE* f = std::fopen( path.c_str(), "ab" ) ) {
+		const int hdr[4] = { layer, rows, 0, K };
+		std::fwrite( hdr, sizeof( int ), 4, f );
+		std::fwrite( ids.data(), sizeof( int ), ids.size(), f );
+		std::fwrite( xr.data(), sizeof( backend::half_t ), xr.size(), f );
+		std::fclose( f );
+	}
+	if ( FILE* f = std::fopen( ( path + ".w" ).c_str(), "ab" ) ) {
+		std::vector<float> wf( wr.size() );
+		for ( size_t i = 0; i < wr.size(); ++i ) wf[i] = backend::to_float( wr[i] );
+		std::fwrite( wf.data(), sizeof( float ), wf.size(), f );
+		std::fclose( f );
+	}
+}
+
+void Glm5NextPipeline::dfly_hessian_dump() {
+	if ( gf_.hess[0] == nullptr || gf_.hess_rows == 0 ) return;
+	const std::string& dir = runtime::options().dfly2_hessian_dir;
+	backend::stream_sync( nullptr );
+	const int H = config_.hidden_size;
+	std::vector<float> host( static_cast<size_t>( H ) * H );
+	for ( int l = 0; l < 3; ++l ) {
+		backend::memcpy_sync( host.data(), gf_.hess[l], host.size() * sizeof( float ), backend::Copy::D2H );
+		char path[512];
+		std::snprintf( path, sizeof( path ), "%s/L%02d_s1_r0.f32", dir.c_str(), l );
+		if ( FILE* f = std::fopen( path, "wb" ) ) {
+			const int32_t hdr[2] = { 0x48455353, H };
+			std::fwrite( hdr, sizeof( int32_t ), 2, f );
+			std::fwrite( &gf_.hess_rows, sizeof( int64_t ), 1, f );
+			std::fwrite( host.data(), sizeof( float ), host.size(), f );
+			std::fclose( f );
+		}
+		else LOG_ERROR( "dfly2 hessian: cannot write %s\n", path );
+	}
+	LOG_INFO( "DFly2 hessians (%lld rows) written to %s\n", static_cast<long long>( gf_.hess_rows ), dir.c_str() );
+}
+
 void Glm5NextPipeline::destroy() {
 	if ( arena_ != nullptr ) {
 		backend::set_device( rank_ );
 		hessian_dump();
+		dfly_hessian_dump();
 		graphs_.reset();
 		if ( side_stream_ != nullptr ) backend::stream_destroy( side_stream_ );
 		if ( side_stream2_ != nullptr ) backend::stream_destroy( side_stream2_ );

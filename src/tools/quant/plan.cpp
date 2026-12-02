@@ -143,6 +143,25 @@ void deepseek_sources( const Model& m, const std::string& dir, int ranks, PlanTe
 	if ( site >= 0 ) t.hess = site_files( dir, layer, site, per_rank, ranks );
 }
 
+// The GLM DFly2 drafter (glm5_next_text, AngelSlim's names; glm5_next.cpp's dfly2_hessian_dir capture): per draft layer site 1 the FFN input, which
+// every expert's gate / up projection reads; a down projection takes its activation's Hessian (route dump, the drafter's layers are 0 to 2)
+void glm_dfly2_sources( const Model& m, const std::string& dir, int ranks, PlanTensor& t ) {
+	static const std::regex re( R"(^model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)$)" );
+	std::smatch mm;
+	if ( !std::regex_match( t.base, mm, re ) ) return;
+	const int layer = std::stoi( mm[1].str() ), e = std::stoi( mm[2].str() );
+	t.layer = layer;
+	if ( mm[3].str() == "down_proj" ) {
+		t.down_layer = layer;
+		t.down_expert = e;
+		t.src_layer_prefix = "model.layers." + mm[1].str() + ".mlp.experts";
+		return;
+	}
+	t.gate_up_expert = e;
+	t.hess = site_files( dir, layer, 1, false, ranks );
+	( void ) m;
+}
+
 } // namespace
 
 void hessian_sources( const Model& m, const std::string& dir, int ranks, PlanTensor& t ) {
@@ -151,6 +170,10 @@ void hessian_sources( const Model& m, const std::string& dir, int ranks, PlanTen
 	if ( dir.empty() ) return;
 	if ( m.type == "deepseek_v41" ) {
 		deepseek_sources( m, dir, ranks, t );
+		return;
+	}
+	if ( m.type == "glm5_next_text" ) {
+		glm_dfly2_sources( m, dir, ranks, t );
 		return;
 	}
 	// The LM head's input: site 5 on GLM, site 4 otherwise, recorded under layer 0

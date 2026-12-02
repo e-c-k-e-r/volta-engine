@@ -332,6 +332,8 @@ private:
 	// bytes the layers loaded so far took, the checkpoint size of the layers still to come, the speculator and a margin
 	std::vector<int> plan_experts( const engine::loader::SafeTensorsRepo& repo, const std::vector<int>& layers, const std::vector<std::array<size_t, 3>>& sizes, int experts,
 		int first_expert, size_t* keep, size_t* largest ) const;   // expert_cache=auto: resident experts per tier layer
+	void dfly_hessian_dump();
+	void dfly_capture( int layer, int rows, backend::stream_t stream );   // the draft layer's FFN input rows (and its routes) into the calibration capture
 	void dfly_snapshot( int i, const int* sel, const int* nk, int m, backend::stream_t stream );
 	void kv_prepare( const pod::BatchRows& rows, backend::stream_t stream );   // pages for the rows' positions, table on the device
 	// One contiguous device range per page of the tokens [from, tokens) of a slot: fn( first token, tokens in the range )
@@ -365,7 +367,7 @@ private:
 	// selection of the row before the anchor, then a per-slot hidden correction; the target keeps, per slot and position, its final-norm hidden and those
 	// selections (rings of 128 positions)
 	struct DFlyState {
-		bool enabled = false, loaded = false, moe_tp = true;
+		bool enabled = false, loaded = false, moe_tp = true, ep = false;
 		engine::spec::DFly2Config cfg;
 		std::unique_ptr<engine::loader::SafeTensorsRepo> repo;
 		Glm5NextLayerWeights layers[3];
@@ -381,6 +383,8 @@ private:
 		float* pre[2] = {};                       // the lagged pre-mix of the sublayers [16 * 4]
 		backend::half_t* blk_keys = nullptr;      // [16][512] the correction's block keys
 		pod::BatchRows* d_blk = nullptr;
+		float* hess[3] = {};                      // dfly2_hessian_dir (rank 0): x^T x of each draft layer's FFN input
+		int64_t hess_rows = 0;
 		pod::TensorView hid, a_emb, prev_emb, comb, cdelta, cg, cu, ci, cq, cq_n, cqb, cql, cctx, cblk, cgate, ckv, ckvn, comb_o, h_out, heads_out;
 	} gf_;
 	int lm_mode_ = pod::BatchRows::LOGITS_ALL;

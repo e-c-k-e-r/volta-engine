@@ -27,6 +27,7 @@ def main():
     ap.add_argument("--url", default="http://127.0.0.1:8000")
     ap.add_argument("--max-tokens", type=int, default=400)
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--think", action="store_true", help="enable_thinking true (the chat template's reasoning mode)")
     ap.add_argument("--pause", type=float, default=0.0, help="seconds to idle between turns (lets the cards cool)")
     a = ap.parse_args()
     model = http_json(a.url + "/v1/models")["data"][0]["id"]
@@ -36,7 +37,7 @@ def main():
     res = []
     for i, t in enumerate(turns):
         body = {"model": model, "messages": t["messages"], "max_tokens": a.max_tokens, "stream": True, "stream_options": {"include_usage": True},
-                "enable_thinking": False, "temperature": 0.0}
+                "enable_thinking": a.think, "temperature": 0.0}
         req = urllib.request.Request(a.url + "/v1/chat/completions", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
         s0 = spec_stats(a.url)
         t0 = time.perf_counter()
