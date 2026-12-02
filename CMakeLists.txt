@@ -152,6 +152,7 @@ set(ENGINE_HOST_SOURCES
 	src/loader/ngram_table.cpp
 	src/models/model.cpp
 	src/models/config_check.cpp
+	src/spec/dfly2.cpp
 	src/models/qwen3_5.cpp
 	src/models/steer_host.cpp
 	src/models/sparse_head_host.cpp
@@ -859,6 +860,9 @@ set_target_properties(bench_decode PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJEC
 add_executable(test_cpu_forward tests/2_parity/test_cpu_forward.cpp)
 target_link_libraries(test_cpu_forward PRIVATE engine_kernels)
 set_target_properties(test_cpu_forward PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
+add_executable(test_dfly2_config tests/2_parity/test_dfly2_config.cpp)
+target_link_libraries(test_dfly2_config PRIVATE engine_kernels)
+set_target_properties(test_dfly2_config PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
 
 add_executable(bench_spec tests/3_bench/bench_spec.cpp)
 target_link_libraries(bench_spec PRIVATE engine_kernels)
