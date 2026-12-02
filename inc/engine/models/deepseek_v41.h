@@ -331,6 +331,8 @@ private:
 		pod::BatchRows* d_row = nullptr;
 		pod::TensorView hid, a_emb, prev_emb, comb, cn, cg, cu, ci, cdelta, cq, cq_n, cqb, cctx, cblk, cgate, ckv, ckvn, lat, h_out;
 		int* d_tok = nullptr;
+		float* ws = nullptr;                                     // split-KV partials of dfly_attend
+		static constexpr int kSplits = 8;
 	} df_;
 	static constexpr float kTapScale = 1.0f / 16.0f;   // taps are stored scaled (the stream means pass FP16 at the BOS row); main_norm removes the scale
 	// Prefill truncation (prefill_truncate): layers from trunc_layer_ (the first that reads the shared compressed KV) run only the rows at

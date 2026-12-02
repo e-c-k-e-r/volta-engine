@@ -1190,7 +1190,7 @@ template <int HPW>
 __global__ __launch_bounds__( ATT_THREADS )
 void dfly_attend_kernel( const half* __restrict__ q, const uint8_t* __restrict__ ring, const uint8_t* __restrict__ comp_kv, const int* __restrict__ sel, const int* __restrict__ nsel,
 	const uint8_t* __restrict__ blk, const float* __restrict__ bias, const float* __restrict__ sink, const float2* __restrict__ rope, half* __restrict__ o, int nh, int layer,
-	int rows_n, const pod::BatchRows* __restrict__ rows, int slot, int w0, int t, size_t ring_slot_stride, size_t comp_slot_stride, int blk_pos0, int blk_n ) {
+	int rows_n, const pod::BatchRows* __restrict__ rows, int slot, int w0, int t, size_t ring_slot_stride, size_t comp_slot_stride, int blk_pos0, int blk_n, float* __restrict__ ws ) {
 	extern __shared__ half2 att_smem[];
 	half2* qs = att_smem;
 	half2* ks = att_smem + nh * ( HD / 2 );
@@ -1209,6 +1209,14 @@ void dfly_attend_kernel( const half* __restrict__ q, const uint8_t* __restrict__
 	const int n_blk = blk ? ( blk_n >= 0 ? blk_n : rows->pos[r] - blk_pos0 + 1 ) : 0;
 	const int total = n_win + n_cmp + n_blk;
 	const float scale = rsqrtf( static_cast<float>( HD ) );
+	// split-KV (ws != null): this block takes keys [kb, ke) of the row and leaves a partial for dfly_combine_kernel
+	const int nsplit = gridDim.y;
+	int kb = 0, ke = total;
+	if ( ws != nullptr ) {
+		const int chunk = ( ( total + nsplit - 1 ) / nsplit + ATT_TILE - 1 ) / ATT_TILE * ATT_TILE;
+		kb = min( total, static_cast<int>( blockIdx.y ) * chunk );
+		ke = min( total, kb + chunk );
+	}
 	float m[HPW], l[HPW];
 	float2 acc[HPW][8];
 	#pragma unroll
@@ -1218,9 +1226,9 @@ void dfly_attend_kernel( const half* __restrict__ q, const uint8_t* __restrict__
 		#pragma unroll
 		for ( int i = 0; i < 8; ++i ) acc[j][i] = make_float2( 0.0f, 0.0f );
 	}
-	for ( int k0 = 0; k0 < total; k0 += ATT_TILE ) {
+	for ( int k0 = kb; k0 < ke; k0 += ATT_TILE ) {
 		__syncthreads();
-		const int nk = min( ATT_TILE, total - k0 );
+		const int nk = min( ATT_TILE, ke - k0 );
 		for ( int i = tid; i < nk * ( HD / 8 ); i += ATT_THREADS ) {
 			const int k = i / ( HD / 8 ), c = i % ( HD / 8 );
 			const int e = k0 + k;
@@ -1259,6 +1267,18 @@ void dfly_attend_kernel( const half* __restrict__ q, const uint8_t* __restrict__
 			}
 		}
 	}
+	if ( ws != nullptr ) {
+		#pragma unroll
+		for ( int j = 0; j < HPW; ++j ) {
+			const int h = warp * HPW + j;
+			float* p = ws + ( ( static_cast<size_t>( r ) * nsplit + blockIdx.y ) * nh + h ) * ( HD + 2 );
+			float2* pa = reinterpret_cast<float2*>( p + 2 );
+			#pragma unroll
+			for ( int i = 0; i < 8; ++i ) pa[lane + 32 * i] = acc[j][i];
+			if ( lane == 0 ) { p[0] = m[j]; p[1] = l[j]; }
+		}
+		return;
+	}
 	#pragma unroll
 	for ( int j = 0; j < HPW; ++j ) {
 		const int h = warp * HPW + j;
@@ -1269,6 +1289,25 @@ void dfly_attend_kernel( const half* __restrict__ q, const uint8_t* __restrict__
 		#pragma unroll
 		for ( int i = 0; i < 8; ++i ) dst[lane + 32 * i] = __floats2half2_rn( acc[j][i].x * f, acc[j][i].y * f );
 	}
+}
+
+// Merges the split-KV partials of dfly_attend_kernel: one block a (row, head), thread = half2 index of the latent
+__global__ __launch_bounds__( 256 )
+void dfly_combine_kernel( const float* __restrict__ ws, int nsplit, const float* __restrict__ sink, half* __restrict__ o, int nh ) {
+	const int r = blockIdx.x, h = blockIdx.y, d2 = threadIdx.x;
+	float M = sink[h];
+	for ( int sp = 0; sp < nsplit; ++sp ) M = fmaxf( M, ws[( ( static_cast<size_t>( r ) * nsplit + sp ) * nh + h ) * ( HD + 2 )] );
+	float den = expf( sink[h] - M );
+	float2 a = make_float2( 0.0f, 0.0f );
+	for ( int sp = 0; sp < nsplit; ++sp ) {
+		const float* p = ws + ( ( static_cast<size_t>( r ) * nsplit + sp ) * nh + h ) * ( HD + 2 );
+		const float w = expf( p[0] - M );
+		den += p[1] * w;
+		const float2 v = reinterpret_cast<const float2*>( p + 2 )[d2];
+		a.x += w * v.x;
+		a.y += w * v.y;
+	}
+	reinterpret_cast<half2*>( o + ( static_cast<size_t>( r ) * nh + h ) * HD )[d2] = __floats2half2_rn( a.x / den, a.y / den );
 }
 
 // out = ctx + tanh(gate[row][h] + gate_bias[h][slot0 + row]) * blk (blk null: ctx), inverse rotation at the row's position, the E4M3 grid, group-major
@@ -1696,7 +1735,7 @@ void DSV4::dspark_attend( const half* q, const uint8_t* ring, const uint8_t* blk
 
 void DSV4::dfly_attend( const half* q, const uint8_t* ring, const uint8_t* comp_kv, const int* sel, const int* nsel, const uint8_t* blk, const float* bias, const float* sink,
 	const float* rope_f, half* o, int nh, int layer, int rows, const pod::BatchRows* d_rows, int slot, int w0, int t, size_t ring_slot_stride, size_t comp_slot_stride, int blk_pos0, int blk_n,
-	cudaStream_t stream ) {
+	float* ws, int nsplit, cudaStream_t stream ) {
 	const float2* rope = reinterpret_cast<const float2*>( rope_f );
 	const size_t smem = static_cast<size_t>( nh + ATT_TILE ) * ( HD / 2 ) * sizeof( half2 );
 	ENGINE_ASSERT( nh == 8 || nh == 16 || nh == 32, "DSV4::dfly_attend: heads per rank must be 8, 16 or 32" );
@@ -1706,11 +1745,13 @@ void DSV4::dfly_attend( const half* q, const uint8_t* ring, const uint8_t* comp_
 		cudaGetDevice( &dev );
 		if ( !attr[dev] ) { cudaFuncSetAttribute( dfly_attend_kernel<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024 ); attr[dev] = true; }
 	}
+	const dim3 grid( rows, ws != nullptr ? nsplit : 1 );
 	switch ( nh / 8 ) {
-		case 1: dfly_attend_kernel<1><<<rows, ATT_THREADS, smem, stream>>>( q, ring, comp_kv, sel, nsel, blk, bias, sink, rope, o, nh, layer, rows, d_rows, slot, w0, t, ring_slot_stride, comp_slot_stride, blk_pos0, blk_n ); break;
-		case 2: dfly_attend_kernel<2><<<rows, ATT_THREADS, smem, stream>>>( q, ring, comp_kv, sel, nsel, blk, bias, sink, rope, o, nh, layer, rows, d_rows, slot, w0, t, ring_slot_stride, comp_slot_stride, blk_pos0, blk_n ); break;
-		default: dfly_attend_kernel<4><<<rows, ATT_THREADS, smem, stream>>>( q, ring, comp_kv, sel, nsel, blk, bias, sink, rope, o, nh, layer, rows, d_rows, slot, w0, t, ring_slot_stride, comp_slot_stride, blk_pos0, blk_n ); break;
+		case 1: dfly_attend_kernel<1><<<grid, ATT_THREADS, smem, stream>>>( q, ring, comp_kv, sel, nsel, blk, bias, sink, rope, o, nh, layer, rows, d_rows, slot, w0, t, ring_slot_stride, comp_slot_stride, blk_pos0, blk_n, ws ); break;
+		case 2: dfly_attend_kernel<2><<<grid, ATT_THREADS, smem, stream>>>( q, ring, comp_kv, sel, nsel, blk, bias, sink, rope, o, nh, layer, rows, d_rows, slot, w0, t, ring_slot_stride, comp_slot_stride, blk_pos0, blk_n, ws ); break;
+		default: dfly_attend_kernel<4><<<grid, ATT_THREADS, smem, stream>>>( q, ring, comp_kv, sel, nsel, blk, bias, sink, rope, o, nh, layer, rows, d_rows, slot, w0, t, ring_slot_stride, comp_slot_stride, blk_pos0, blk_n, ws ); break;
 	}
+	if ( ws != nullptr ) dfly_combine_kernel<<<dim3( rows, nh ), 256, 0, stream>>>( ws, nsplit, sink, o, nh );
 }
 
 void DSV4::dfly_finish( const half* ctx, const half* blk, const half* gate, const float* gate_bias, const float* rope_f, half* o, int nh, int rows, const pod::BatchRows* d_rows, int slot0,

@@ -2846,16 +2846,17 @@ bool Glm5NextPipeline::load_dfly2( const char* dir, backend::stream_t stream ) {
 		backend::memset_async( mw.heat, 0, static_cast<size_t>( local ) * sizeof( uint32_t ), stream );
 	}
 	const std::string hc = "model.hidden_correction.", ha = hc + "attention.";
-	gf_.eh_proj = dense( "model.mtp_fusion.eh_proj" );
+	// the fusion and the correction MLP are split over the ranks (eh_proj and down_proj by inputs, gate_proj and up_proj by outputs) and meet in an all-reduce
+	gf_.eh_proj = dense( "model.mtp_fusion.eh_proj", 1, tp );
 	gf_.enorm = vec( "model.mtp_fusion.enorm.weight", pod::DType::FP16 );
 	gf_.hnorm = vec( "model.mtp_fusion.hnorm.weight", pod::DType::FP16 );
 	gf_.fgate = vec( "model.mtp_fusion.gate", pod::DType::FP16 );
 	gf_.final_norm = vec( "model.final_norm.weight", pod::DType::FP16 );
 	gf_.hidden_norm = vec( hc + "hidden_norm.weight", pod::DType::FP16 );
 	gf_.embed_norm = vec( hc + "embed_norm.weight", pod::DType::FP16 );
-	gf_.gate_proj = dense( hc + "gate_proj" );
-	gf_.up_proj = dense( hc + "up_proj" );
-	gf_.down_proj = dense( hc + "down_proj" );
+	gf_.gate_proj = dense( hc + "gate_proj", 0, tp );
+	gf_.up_proj = dense( hc + "up_proj", 0, tp );
+	gf_.down_proj = dense( hc + "down_proj", 1, tp );
 	gf_.q_in = dense( ha + "q_in" );
 	gf_.q_a_norm = vec( ha + "q_a_layernorm.weight", pod::DType::FP16 );
 	gf_.q_b = dense( ha + "q_b_proj", 0, tp );
@@ -2913,7 +2914,9 @@ void Glm5NextPipeline::dfly2_backbone( int slot, int pos, int anchor, backend::s
 		pod::TensorView hrow = pod::make_tensor_2d( gf_.hid_ring + at * H, pod::DType::FP16, 1, H );
 		RMSNorm::forward( gf_.a_emb, gf_.enorm, c0, c.rms_eps, 0.0f, stream );
 		RMSNorm::forward( hrow, gf_.hnorm, c1, c.rms_eps, 0.0f, stream );
-		Linear::forward( gf_.comb, gf_.eh_proj, gf_.cdelta, stream );
+		pod::TensorView comb_s = pod::make_tensor_2d( gf_.comb.ptr<backend::half_t>() + static_cast<size_t>( rank_ ) * 2 * ( H / config_.tp_size ), pod::DType::FP16, 1, 2 * ( H / config_.tp_size ) );
+		Linear::forward( comb_s, gf_.eh_proj, gf_.cdelta, stream );
+		if ( ring_ ) ring_->all_reduce( gf_.cdelta, stream );
 		DSV4::gate_add( embed_rows_.ptr<backend::half_t>(), gf_.a_emb.ptr<const backend::half_t>(), gf_.fgate.ptr<const backend::half_t>(), gf_.cdelta.ptr<const backend::half_t>(), H, stream );
 	}
 	HyperConnection::init_streams( embed_rows_, hidden_streams_, H, stream, B );
@@ -3012,10 +3015,15 @@ void Glm5NextPipeline::dfly2_step( int slot, int pos, int s, int prev_token, int
 		key_row( 0 );
 	}
 	norm_in( hid_s, gf_.prev_emb );
-	Linear::forward( gf_.comb, gf_.gate_proj, gf_.cg, stream );
-	Linear::forward( gf_.comb, gf_.up_proj, gf_.cu, stream );
-	engine::modules::SwiGLU::forward( gf_.cg, gf_.cu, gf_.ci, stream, 0.0f );
-	Linear::forward( gf_.ci, gf_.down_proj, gf_.cdelta, stream );
+	{
+		// this rank's quarter of the correction MLP: a partial of its output, summed with the attention's in the all-reduce below
+		pod::TensorView g = gf_.cg, u = gf_.cu, i = gf_.ci;
+		g.shape[1] = u.shape[1] = i.shape[1] = H / config_.tp_size;
+		Linear::forward( gf_.comb, gf_.gate_proj, g, stream );
+		Linear::forward( gf_.comb, gf_.up_proj, u, stream );
+		engine::modules::SwiGLU::forward( g, u, i, stream, 0.0f );
+		Linear::forward( i, gf_.down_proj, gf_.cdelta, stream );
+	}
 	key_row( s );
 	Linear::forward( gf_.comb, gf_.q_in, gf_.cq, stream );
 	RMSNorm::forward( gf_.cq, gf_.q_a_norm, gf_.cq_n, c.rms_eps, 0.0f, stream );
@@ -3031,9 +3039,9 @@ void Glm5NextPipeline::dfly2_step( int slot, int pos, int s, int prev_token, int
 		gf_.cctx.ptr<backend::half_t>(), stream );
 	MLALatent::expand_out( gf_.cctx, gf_.kv_b_proj, mla_heads_out_, lh_, 1, stream );
 	Linear::forward( mla_heads_out_, gf_.o_proj, attn_out_, stream );
+	engine::modules::MoERouter::accumulate( attn_out_.ptr<backend::half_t>(), gf_.cdelta.ptr<const backend::half_t>(), backend::from_float_half( 1.0f ), H, stream );
 	if ( ring_ ) ring_->all_reduce( attn_out_, stream );
 	backend::memcpy_async( gf_.h_out.data, hid_s.data, static_cast<size_t>( H ) * sizeof( backend::half_t ), backend::Copy::D2D, stream );
-	engine::modules::MoERouter::accumulate( gf_.h_out.ptr<backend::half_t>(), gf_.cdelta.ptr<const backend::half_t>(), backend::from_float_half( 1.0f ), H, stream );
 	engine::modules::MoERouter::accumulate( gf_.h_out.ptr<backend::half_t>(), attn_out_.ptr<const backend::half_t>(), backend::from_float_half( 1.0f ), H, stream );
 	pod::TensorView l1 = pod::make_tensor_2d( logits_.ptr<backend::half_t>(), pod::DType::FP16, 1, lm_shard_cols_ );
 	Linear::forward( gf_.h_out, lm_head_, l1, stream );

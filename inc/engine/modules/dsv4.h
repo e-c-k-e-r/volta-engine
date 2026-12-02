@@ -98,7 +98,7 @@ struct DSV4 {
 	// block's keys of rows 0 .. r (causal) or all rows, with bias [nh][16] (null: none) added by the distance r - key. sink [nh]. o [rows, nh, HD]: the latent
 	static void dfly_attend( const backend::half_t* q, const uint8_t* ring, const uint8_t* comp_kv, const int* sel, const int* nsel, const uint8_t* blk, const float* bias, const float* sink,
 		const float* rope, backend::half_t* o, int nh, int layer, int rows, const pod::BatchRows* d_rows, int slot, int w0, int t, size_t ring_slot_stride, size_t comp_slot_stride,
-		int blk_pos0, int blk_n, backend::stream_t stream );
+		int blk_pos0, int blk_n, float* ws, int nsplit, backend::stream_t stream );   // ws: rows * nsplit * nh * (HD + 2) floats splits the keys over nsplit blocks (null: one block a row)
 	// o = grouped E4M3 (as attend) of inverse-roped ctx + tanh(gate[row][h] + gate_bias[h][slot0 + row]) * blk (blk null: ctx alone)
 	static void dfly_finish( const backend::half_t* ctx, const backend::half_t* blk, const backend::half_t* gate, const float* gate_bias, const float* rope, backend::half_t* o, int nh,
 		int rows, const pod::BatchRows* d_rows, int slot0, backend::stream_t stream );

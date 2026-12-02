@@ -649,6 +649,7 @@ bool DeepseekV41Pipeline::init( int device_id, pod::MemoryArena& arena, engine::
 		df_.ckv = dev_tensor( arena, pod::DType::FP16, 1, DSV4::HD );
 		df_.ckvn = dev_tensor( arena, pod::DType::FP16, 1, DSV4::HD );
 		df_.lat = dev_tensor( arena, pod::DType::FP16, Bc, QH );
+		df_.ws = dev_alloc<float>( arena, static_cast<size_t>( Bc ) * DFlyState::kSplits * lh_ * ( DSV4::HD + 2 ), false );
 	}
 	const size_t mb_dspark = arena.offset_bytes - mark_ds;
 	// expert_shard -1 (auto) decides once the checkpoint shows the experts' format (load_weights): sharded for GGUF experts
@@ -2983,7 +2984,9 @@ bool DeepseekV41Pipeline::load_dfly2( const char* dir, backend::stream_t stream 
 	}
 	if ( moe_scratch_.fp4_ws == nullptr ) moe_scratch_.fp4_ws = engine::core::arena_alloc( arena, engine::modules::FP4MoE::scratch_bytes( config_.top_k, H, config_.intermediate_size ), 256 );
 	// fusion and the hidden correction (small, replicated; the attention part sliced by heads and groups)
-	df_.eh_proj = load_dense( repo, "model.mtp_fusion.eh_proj", arena, stream );
+	// the fusion and the correction MLP are split over the ranks (eh_proj and down_proj by inputs, gate_proj and up_proj by outputs) and meet in an all-reduce
+	const int Hs = H / tp;
+	df_.eh_proj = load_dense( repo, "model.mtp_fusion.eh_proj", arena, stream, 0, -1, rank_ * 2 * Hs, 2 * Hs );
 	df_.enorm = load_vec( repo, "model.mtp_fusion.enorm.weight", arena, pod::DType::FP16 );
 	df_.hnorm = load_vec( repo, "model.mtp_fusion.hnorm.weight", arena, pod::DType::FP16 );
 	df_.fgate = load_vec( repo, "model.mtp_fusion.gate", arena, pod::DType::FP16 );
@@ -2991,9 +2994,9 @@ bool DeepseekV41Pipeline::load_dfly2( const char* dir, backend::stream_t stream 
 	const std::string hc = "model.hidden_correction.", ha = hc + "attention.";
 	df_.hidden_norm = load_vec( repo, hc + "hidden_norm.weight", arena, pod::DType::FP16 );
 	df_.embed_norm = load_vec( repo, hc + "embed_norm.weight", arena, pod::DType::FP16 );
-	df_.gate_proj = load_dense( repo, hc + "gate_proj", arena, stream );
-	df_.up_proj = load_dense( repo, hc + "up_proj", arena, stream );
-	df_.down_proj = load_dense( repo, hc + "down_proj", arena, stream );
+	df_.gate_proj = load_dense( repo, hc + "gate_proj", arena, stream, rank_ * Hs, Hs );
+	df_.up_proj = load_dense( repo, hc + "up_proj", arena, stream, rank_ * Hs, Hs );
+	df_.down_proj = load_dense( repo, hc + "down_proj", arena, stream, 0, -1, rank_ * Hs, Hs );
 	df_.q_in = load_dense( repo, ha + "q_in", arena, stream );
 	df_.q_norm = load_vec( repo, ha + "q_norm.weight", arena, pod::DType::FP16 );
 	df_.wq_b = load_dense( repo, ha + "wq_b", arena, stream, rank_ * QH, QH );
@@ -3041,7 +3044,9 @@ void DeepseekV41Pipeline::dfly2_backbone( int slot, int pos, int anchor, backend
 		pod::TensorView hrow = pod::make_tensor_2d( df_.hid_ring + ( static_cast<size_t>( slot ) * DSV4::WINDOW + t % DSV4::WINDOW ) * H, pod::DType::FP16, 1, H );
 		RMSNorm::forward( df_.a_emb, df_.enorm, c0, eps, 0.0f, stream );
 		RMSNorm::forward( hrow, df_.hnorm, c1, eps, 0.0f, stream );
-		Linear::forward( df_.comb, df_.eh_proj, df_.cn, stream );
+		pod::TensorView comb_s = pod::make_tensor_2d( df_.comb.ptr<backend::half_t>() + static_cast<size_t>( rank_ ) * 2 * ( H / config_.tp_size ), pod::DType::FP16, 1, 2 * ( H / config_.tp_size ) );
+		Linear::forward( comb_s, df_.eh_proj, df_.cn, stream );
+		if ( ring_ ) ring_->all_reduce( df_.cn, stream );
 		DSV4::gate_add( embed_rows_.ptr<backend::half_t>(), df_.a_emb.ptr<const backend::half_t>(), df_.fgate.ptr<const backend::half_t>(), df_.cn.ptr<const backend::half_t>(), H, stream );
 	}
 	engine::modules::HyperConnection::init_streams( embed_rows_, streams_, H, stream, B );
@@ -3063,7 +3068,7 @@ void DeepseekV41Pipeline::dfly2_backbone( int slot, int pos, int anchor, backend
 		DSV4::window_store( kv_n_.ptr<const backend::half_t>(), df_.blk_ring, rope_comp_, 0, B, df_.d_blk_rows, 0, stream );
 		const size_t at = static_cast<size_t>( slot ) * DSV4::WINDOW + t % DSV4::WINDOW;
 		DSV4::dfly_attend( q_.ptr<const backend::half_t>(), win_ring_, comp_kv_[src], df_.sel_ring[l] + at * DSV4::TOPK, df_.nsel_ring[l] + at, df_.blk_ring, nullptr,
-			lw.sink.ptr<const float>(), rope_comp_, df_.lat.ptr<backend::half_t>(), lh_, P, B, df_.d_blk_rows, slot, w0, t, win_slot_stride_, comp_slot_stride_[src], pos, B, stream );
+			lw.sink.ptr<const float>(), rope_comp_, df_.lat.ptr<backend::half_t>(), lh_, P, B, df_.d_blk_rows, slot, w0, t, win_slot_stride_, comp_slot_stride_[src], pos, B, df_.ws, DFlyState::kSplits, stream );
 		DSV4::dfly_finish( df_.lat.ptr<const backend::half_t>(), nullptr, nullptr, nullptr, rope_comp_, o_g_.ptr<backend::half_t>(), lh_, B, df_.d_blk_rows, 0, stream );
 		for ( int g = 0; g < gl_; ++g ) {
 			pod::TensorView in = view( o_g_, static_cast<size_t>( g ) * B * G, B, G );
@@ -3113,10 +3118,15 @@ void DeepseekV41Pipeline::dfly2_step( int slot, int pos, int s, int prev_token, 
 		DSV4::window_store( df_.ckvn.ptr<const backend::half_t>(), df_.cblk_ring, rope_comp_, 0, 1, df_.d_blk_rows, 0, stream );
 	}
 	norm_in( hid_s, df_.prev_emb );
-	Linear::forward( df_.comb, df_.gate_proj, df_.cg, stream );
-	Linear::forward( df_.comb, df_.up_proj, df_.cu, stream );
-	engine::modules::SwiGLU::forward( df_.cg, df_.cu, df_.ci, stream, 0.0f );
-	Linear::forward( df_.ci, df_.down_proj, df_.cdelta, stream );
+	{
+		// this rank's quarter of the correction MLP: a partial of its output, summed with the attention's in the all-reduce below
+		pod::TensorView g = df_.cg, u = df_.cu, i = df_.ci;
+		g.shape[1] = u.shape[1] = i.shape[1] = H / config_.tp_size;
+		Linear::forward( df_.comb, df_.gate_proj, g, stream );
+		Linear::forward( df_.comb, df_.up_proj, u, stream );
+		engine::modules::SwiGLU::forward( g, u, i, stream, 0.0f );
+		Linear::forward( i, df_.down_proj, df_.cdelta, stream );
+	}
 	Linear::forward( df_.comb, df_.q_in, df_.cq, stream );
 	RMSNorm::forward( df_.cq, df_.q_norm, df_.cq_n, eps, 0.0f, stream );
 	Linear::forward( df_.cq_n, df_.wq_b, df_.cqb, stream );
@@ -3126,9 +3136,9 @@ void DeepseekV41Pipeline::dfly2_step( int slot, int pos, int s, int prev_token, 
 	const size_t at = static_cast<size_t>( slot ) * DSV4::WINDOW + t % DSV4::WINDOW;
 	const int w0 = std::max( 0, t - DSV4::WINDOW + 1 );
 	DSV4::dfly_attend( df_.cqb.ptr<const backend::half_t>(), win_ring_, comp_kv_[src], df_.sel_ring[lsrc] + at * DSV4::TOPK, df_.nsel_ring[lsrc] + at, nullptr, nullptr,
-		df_.attn_sink.ptr<const float>(), rope_comp_, df_.cctx.ptr<backend::half_t>(), lh_, P, 1, df_.d_row, slot, w0, t, win_slot_stride_, comp_slot_stride_[src], 0, 0, stream );
+		df_.attn_sink.ptr<const float>(), rope_comp_, df_.cctx.ptr<backend::half_t>(), lh_, P, 1, df_.d_row, slot, w0, t, win_slot_stride_, comp_slot_stride_[src], 0, 0, df_.ws, DFlyState::kSplits, stream );
 	DSV4::dfly_attend( df_.cqb.ptr<const backend::half_t>(), nullptr, nullptr, nullptr, nullptr, df_.cblk_ring, df_.rel_bias.ptr<const float>(), df_.block_sink.ptr<const float>(),
-		rope_comp_, df_.cblk.ptr<backend::half_t>(), lh_, 0, 1, df_.d_row, slot, 0, -1, 0, 0, pos, -1, stream );
+		rope_comp_, df_.cblk.ptr<backend::half_t>(), lh_, 0, 1, df_.d_row, slot, 0, -1, 0, 0, pos, -1, nullptr, 1, stream );
 	Linear::forward( df_.comb, df_.block_gate, df_.cgate, stream );
 	DSV4::dfly_finish( df_.cctx.ptr<const backend::half_t>(), df_.cblk.ptr<const backend::half_t>(), df_.cgate.ptr<const backend::half_t>(), df_.gate_bias.ptr<const float>(), rope_comp_,
 		o_g_.ptr<backend::half_t>(), lh_, 1, df_.d_row, s, stream );
@@ -3139,9 +3149,9 @@ void DeepseekV41Pipeline::dfly2_step( int slot, int pos, int s, int prev_token, 
 	}
 	DSV4::concat_groups( woa_out_.ptr<const backend::half_t>(), woa_cat_.ptr<backend::half_t>(), gl_, O, 1, stream );
 	lin_fwd( woa_cat_, df_.wo_b, attn_out_, fp8_scratch_, stream );
+	engine::modules::MoERouter::accumulate( attn_out_.ptr<backend::half_t>(), df_.cdelta.ptr<const backend::half_t>(), backend::from_float_half( 1.0f ), H, stream );
 	if ( ring_ ) ring_->all_reduce( attn_out_, stream );
 	backend::memcpy_async( df_.h_out.data, hid_s.data, static_cast<size_t>( H ) * sizeof( backend::half_t ), backend::Copy::D2D, stream );
-	engine::modules::MoERouter::accumulate( df_.h_out.ptr<backend::half_t>(), df_.cdelta.ptr<const backend::half_t>(), backend::from_float_half( 1.0f ), H, stream );
 	engine::modules::MoERouter::accumulate( df_.h_out.ptr<backend::half_t>(), attn_out_.ptr<const backend::half_t>(), backend::from_float_half( 1.0f ), H, stream );
 	pod::TensorView l1 = view( logits_, 0, 1, lm_shard_cols_ );
 	Linear::forward( df_.h_out, lm_head_, l1, stream );
