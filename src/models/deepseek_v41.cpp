@@ -159,8 +159,10 @@ float e4m3_to_float( uint8_t b ) {
 	return s ? -v : v;
 }
 
-// (cos, sin) of pos * freq_i (FP32 product, as the reference's outer product), DeepSeek's YaRN ramp when original_len > 0
+// The rotary frequencies of one table (YaRN-corrected when original_len > 0): ROPE / 2 float2 with the frequency in x; the kernels form the (cos, sin) of
+// position * frequency where they use it (DSV4's RopeRow), so no table of max_seq positions is kept
 std::vector<float> rope_table( int max_pos, float theta, int original_len, float factor, float beta_fast, float beta_slow ) {
+	( void ) max_pos;
 	const int dim = DSV4::ROPE, half = dim / 2;
 	std::vector<float> freqs( half );
 	for ( int i = 0; i < half; ++i ) freqs[i] = 1.0f / std::pow( theta, static_cast<float>( 2 * i ) / dim );
@@ -173,14 +175,8 @@ std::vector<float> rope_table( int max_pos, float theta, int original_len, float
 			freqs[i] = freqs[i] / factor * ( 1.0f - smooth ) + freqs[i] * smooth;
 		}
 	}
-	std::vector<float> t( static_cast<size_t>( max_pos ) * half * 2 );
-	for ( int p = 0; p < max_pos; ++p ) {
-		for ( int i = 0; i < half; ++i ) {
-			const float a = static_cast<float>( p ) * freqs[i];
-			t[( static_cast<size_t>( p ) * half + i ) * 2] = static_cast<float>( std::cos( static_cast<double>( a ) ) );
-			t[( static_cast<size_t>( p ) * half + i ) * 2 + 1] = static_cast<float>( std::sin( static_cast<double>( a ) ) );
-		}
-	}
+	std::vector<float> t( static_cast<size_t>( half ) * 2, 0.0f );
+	for ( int i = 0; i < half; ++i ) t[static_cast<size_t>( i ) * 2] = freqs[i];
 	return t;
 }
 

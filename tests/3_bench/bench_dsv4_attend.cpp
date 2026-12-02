@@ -75,14 +75,10 @@ int main( int argc, char** argv ) {
 	CUDA_CHECK( cudaMalloc( &nsel_d, hn.size() * sizeof( int ) ) );
 	CUDA_CHECK( cudaMemcpy( sel, hsel.data(), hsel.size() * sizeof( int ), cudaMemcpyHostToDevice ) );
 	CUDA_CHECK( cudaMemcpy( nsel_d, hn.data(), hn.size() * sizeof( int ), cudaMemcpyHostToDevice ) );
-	std::vector<float> hsink( nh ), hrope( static_cast<size_t>( ctx + rows ) * DSV4::ROPE );
+	// the rotary frequencies (the kernels form each position's cos / sin)
+	std::vector<float> hsink( nh ), hrope( DSV4::ROPE, 0.0f );
 	for ( auto& v : hsink ) v = rnd();
-	for ( size_t p = 0; p < static_cast<size_t>( ctx + rows ); ++p )
-		for ( int i = 0; i < DSV4::ROPE / 2; ++i ) {
-			const float a = static_cast<float>( p ) * std::pow( 10000.0f, -2.0f * i / DSV4::ROPE );
-			hrope[p * DSV4::ROPE + 2 * i] = std::cos( a );
-			hrope[p * DSV4::ROPE + 2 * i + 1] = std::sin( a );
-		}
+	for ( int i = 0; i < DSV4::ROPE / 2; ++i ) hrope[2 * i] = std::pow( 10000.0f, -2.0f * i / DSV4::ROPE );
 	float *sink = nullptr, *rope = nullptr, *ws = nullptr;
 	CUDA_CHECK( cudaMalloc( &sink, nh * sizeof( float ) ) );
 	CUDA_CHECK( cudaMalloc( &rope, hrope.size() * sizeof( float ) ) );

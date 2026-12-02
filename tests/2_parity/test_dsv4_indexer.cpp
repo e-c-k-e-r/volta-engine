@@ -36,13 +36,9 @@ int main() {
 	}
 	for ( auto& v : h_q ) v = __float2half( rnd() * 3.0f );
 	for ( auto& v : h_w ) v = __float2half( rnd() );
-	std::vector<float> h_rope( static_cast<size_t>( max_pos ) * DSV4::ROPE );
-	for ( int p = 0; p < max_pos; ++p )
-		for ( int i = 0; i < DSV4::ROPE / 2; ++i ) {
-			const float a = p * std::pow( 10000.0f, -2.0f * i / DSV4::ROPE );
-			h_rope[( static_cast<size_t>( p ) * ( DSV4::ROPE / 2 ) + i ) * 2] = std::cos( a );
-			h_rope[( static_cast<size_t>( p ) * ( DSV4::ROPE / 2 ) + i ) * 2 + 1] = std::sin( a );
-		}
+	// the rotary frequencies (the kernels form each position's cos / sin)
+	std::vector<float> h_rope( DSV4::ROPE, 0.0f );
+	for ( int i = 0; i < DSV4::ROPE / 2; ++i ) h_rope[2 * i] = std::pow( 10000.0f, -2.0f * i / DSV4::ROPE );
 	uint8_t* d_k;
 	half *d_q, *d_w;
 	float *d_rope, *d_scores[2];

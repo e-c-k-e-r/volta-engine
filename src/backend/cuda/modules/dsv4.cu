@@ -172,6 +172,20 @@ __device__ __forceinline__ uint4 idx_dims8( const uint8_t* key, int c ) {
 }
 
 // interleaved pair rotation: (a, b) -> (a c - b s, a s + b c); inverse with -s
+// The rotary "table" is ROPE / 2 frequencies (x of each float2), not a (cos, sin) pair for every position of max_seq: the pair of position * frequency is
+// computed where it is read, as the table was (the float product, then cos / sin in double rounded to float). f points at the pair index of the first
+// element wanted; an element k is f[k]
+struct RopeRow {
+	const float2* f;
+	int pos;
+	__device__ __forceinline__ float2 operator[]( int k ) const {
+		const float a = static_cast<float>( pos ) * f[k].x;
+		double s, c;
+		sincos( static_cast<double>( a ), &s, &c );
+		return make_float2( static_cast<float>( c ), static_cast<float>( s ) );
+	}
+};
+
 __device__ __forceinline__ void rot( float& a, float& b, float2 cs, bool inverse ) {
 	const float s = inverse ? -cs.y : cs.y;
 	const float x = a * cs.x - b * s, y = a * s + b * cs.x;
@@ -196,7 +210,7 @@ void window_store_kernel( const half* __restrict__ kv, uint8_t* __restrict__ rin
 	#pragma unroll
 	for ( int i = 0; i < 4; ++i ) v[i] = __half2float( kv[static_cast<size_t>( r ) * HD + d0 + i] );
 	if ( d0 >= ROPE0 ) {
-		const float2* cs = rope + static_cast<size_t>( pos ) * ( ROPE / 2 ) + ( d0 - ROPE0 ) / 2;
+		const RopeRow cs{ rope + ( d0 - ROPE0 ) / 2, pos };
 		rot( v[0], v[1], cs[0], false );
 		rot( v[2], v[3], cs[1], false );
 	}
@@ -262,7 +276,7 @@ void compress_pool_kernel( const half* __restrict__ ckv, const float* __restrict
 	for ( int i = 0; i < 4; ++i ) latent_out[static_cast<size_t>( r ) * HD + d0 + i] = __float2half_rn( v[i] );
 	const int gpos = pos + 1 - ratio;   // the group's first position
 	if ( d0 >= ROPE0 ) {
-		const float2* cs = rope + static_cast<size_t>( gpos ) * ( ROPE / 2 ) + ( d0 - ROPE0 ) / 2;
+		const RopeRow cs{ rope + ( d0 - ROPE0 ) / 2, gpos };
 		rot( v[0], v[1], cs[0], false );
 		rot( v[2], v[3], cs[1], false );
 	}
@@ -292,7 +306,7 @@ void index_key_kernel( const half* __restrict__ kraw, const half* __restrict__ k
 	xs[d] = x;
 	__syncthreads();
 	if ( d >= D - ROPE ) {
-		const float2 cs = rope[static_cast<size_t>( pos + 1 - ratio ) * ( ROPE / 2 ) + ( d - ( D - ROPE ) ) / 2];
+		const float2 cs = RopeRow{ rope, pos + 1 - ratio }[( d - ( D - ROPE ) ) / 2];
 		float a = xs[d & ~1], b = xs[d | 1];
 		rot( a, b, cs, false );
 		x = ( d & 1 ) ? b : a;
@@ -337,7 +351,7 @@ void index_score_kernel( const half* __restrict__ q, const half* __restrict__ w,
 		for ( int i = 0; i < 4; ++i ) x[i] = __half2float( src[i] );
 		const int d0 = lane * 4;
 		if ( d0 >= D - ROPE ) {
-			const float2* cs = rope + static_cast<size_t>( pos ) * ( ROPE / 2 ) + ( d0 - ( D - ROPE ) ) / 2;
+			const RopeRow cs{ rope + ( d0 - ( D - ROPE ) ) / 2, pos };
 			rot( x[0], x[1], cs[0], false );
 			rot( x[2], x[3], cs[1], false );
 		}
@@ -409,7 +423,7 @@ void index_score_tc_kernel( const half* __restrict__ q, const half* __restrict__
 				#pragma unroll
 				for ( int k = 0; k < 4; ++k ) x[k] = __half2float( src[k] );
 				if ( d0 >= D - ROPE ) {
-					const float2* cs = rope + static_cast<size_t>( pos[i] ) * ( ROPE / 2 ) + ( d0 - ( D - ROPE ) ) / 2;
+					const RopeRow cs{ rope + ( d0 - ( D - ROPE ) ) / 2, pos[i] };
 					rot( x[0], x[1], cs[0], false );
 					rot( x[2], x[3], cs[1], false );
 				}
@@ -624,7 +638,7 @@ void attend_kernel( const half* __restrict__ q, const uint8_t* __restrict__ ring
 	half2* ks = att_smem + nh * ( HD / 2 );     // [ATT_TILE][HD / 2]
 	const int r = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
 	const int pos = rows->pos[r];
-	const float2* cs_row = rope + static_cast<size_t>( pos ) * ( ROPE / 2 );
+	const RopeRow cs_row{ rope, pos };
 	// q, roped
 	for ( int i = tid; i < nh * ( HD / 2 ); i += ATT_THREADS ) {
 		const int h = i / ( HD / 2 ), c = i % ( HD / 2 );
@@ -772,7 +786,7 @@ void att_combine_kernel( const float* __restrict__ ws, int nsplit, const float* 
 	const float* base = ws + ( static_cast<size_t>( r ) * nsplit * nh + h ) * ( HD + 2 );
 	// every global read the epilogue needs up front: the splits' (m, l) and warp 7's rotary pairs
 	const float2 ml = lane < nsplit ? *reinterpret_cast<const float2*>( base + lane * sstride ) : make_float2( -INFINITY, 0.0f );
-	const float2 cs = warp == 7 ? rope[static_cast<size_t>( rows->pos[r] ) * ( ROPE / 2 ) + lane] : make_float2( 0.0f, 0.0f );
+	const float2 cs = warp == 7 ? RopeRow{ rope, rows->pos[r] }[lane] : make_float2( 0.0f, 0.0f );
 	const float m_l = ml.x;
 	float m = m_l;
 	#pragma unroll
@@ -850,7 +864,7 @@ void attend_tc_kernel( const half* __restrict__ q, const uint8_t* __restrict__ r
 	const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
 	const int t = lane & 3, hi = lane >> 4, e = t + 4 * hi, qp = ( lane >> 2 ) & 3;
 	const int pos = rows->pos[r];
-	const float2* cs_row = rope + static_cast<size_t>( pos ) * ( ROPE / 2 );
+	const RopeRow cs_row{ rope, pos };
 
 	// the row's keys: the window [w0, pos] (a drafter block: [dw0, dt] of slot dslot), then the selected entries (the block's own keys)
 	const uint8_t* wring = ring + static_cast<size_t>( DSPARK ? dslot : rows->slot[r] ) * ring_slot_stride + static_cast<size_t>( layer ) * DSV4::RING * DSV4::WIN_ROW;
@@ -1107,7 +1121,7 @@ void dspark_attend_kernel( const half* __restrict__ q, const uint8_t* __restrict
 	half2* qs = att_smem;                       // [nh][HD / 2]
 	half2* ks = att_smem + nh * ( HD / 2 );     // [ATT_TILE][HD / 2]
 	const int r = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-	const float2* cs_row = rope + static_cast<size_t>( rows->pos[r] ) * ( ROPE / 2 );
+	const RopeRow cs_row{ rope, rows->pos[r] };
 	for ( int i = tid; i < nh * ( HD / 2 ); i += ATT_THREADS ) {
 		const int h = i / ( HD / 2 ), c = i % ( HD / 2 );
 		float2 v = __half22float2( reinterpret_cast<const half2*>( q + ( static_cast<size_t>( r ) * nh + h ) * HD )[c] );
@@ -1197,7 +1211,7 @@ void dfly_attend_kernel( const half* __restrict__ q, const uint8_t* __restrict__
 	half2* qs = att_smem;
 	half2* ks = att_smem + nh * ( HD / 2 );
 	const int r = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-	const float2* cs_row = rope + static_cast<size_t>( rows->pos[r] ) * ( ROPE / 2 );
+	const RopeRow cs_row{ rope, rows->pos[r] };
 	for ( int i = tid; i < nh * ( HD / 2 ); i += ATT_THREADS ) {
 		const int h = i / ( HD / 2 ), c = i % ( HD / 2 );
 		float2 v = __half22float2( reinterpret_cast<const half2*>( q + ( static_cast<size_t>( r ) * nh + h ) * HD )[c] );
@@ -1335,7 +1349,7 @@ void dfly_finish_kernel( const half* __restrict__ ctx, const half* __restrict__ 
 		}
 		v[i] = __half22float2( __floats2half2_rn( x.x, x.y ) );
 	}
-	rot( v[7].x, v[7].y, rope[static_cast<size_t>( rows->pos[r] ) * ( ROPE / 2 ) + lane], true );
+	rot( v[7].x, v[7].y, RopeRow{ rope, rows->pos[r] }[lane], true );
 	const int G = DSV4::GROUP_HEADS;
 	half* dst = o + ( static_cast<size_t>( h / G ) * rows_n + r ) * ( G * HD ) + static_cast<size_t>( h % G ) * HD;
 	#pragma unroll
