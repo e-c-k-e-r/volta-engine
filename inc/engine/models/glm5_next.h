@@ -231,7 +231,7 @@ public:
 	bool load_dfly2( const char* dir, backend::stream_t stream = nullptr ) override;
 	int dfly2_block() const override { return gf_.cfg.block_size; }
 	void dfly2_backbone( int slot, int pos, int anchor, backend::stream_t stream = nullptr ) override;
-	void dfly2_step( int slot, int pos, int s, int prev_token, int* tok, float* val, backend::stream_t stream = nullptr ) override;
+	void dfly2_step( int slot, int pos, int s, int prev_token, int* tok, float* val, float* part, backend::stream_t stream = nullptr ) override;
 
 	void destroy();
 

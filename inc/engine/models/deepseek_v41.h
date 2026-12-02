@@ -164,7 +164,7 @@ public:
 	bool load_dfly2( const char* dir, backend::stream_t stream = nullptr ) override;
 	int dfly2_block() const override { return df_.cfg.block_size; }
 	void dfly2_backbone( int slot, int pos, int anchor, backend::stream_t stream = nullptr ) override;
-	void dfly2_step( int slot, int pos, int s, int prev_token, int* tok, float* val, backend::stream_t stream = nullptr ) override;
+	void dfly2_step( int slot, int pos, int s, int prev_token, int* tok, float* val, float* part, backend::stream_t stream = nullptr ) override;
 	void dspark_forward( int slot, int pos, int from, int win_start, int anchor, backend::stream_t stream = nullptr ) override;
 	void dspark_chain( const backend::half_t* const* peer_shards, int peer_cols, int anchor, int* drafts, float* conf, backend::stream_t stream = nullptr ) override;
 	size_t seq_state_bytes( int from, int tokens, bool with_taps ) const override;

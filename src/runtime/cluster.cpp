@@ -437,24 +437,39 @@ void ModelCluster::dspark_draft( int slot, int pos, int from, int win_start, int
 	models_[0]->dspark_chain( peer_shards, peer_cols, anchor, drafts, conf, streams_[0] );
 }
 
-void ModelCluster::dfly2_draft( int slot, int pos, int anchor, int* drafts ) {
+int ModelCluster::dfly2_draft( int slot, int pos, int anchor, int* drafts, float* conf, float depth ) {
 	const int B = models_[0]->dfly2_block();
 	pool_.run( [&]( int d ) {
 		models_[d]->dfly2_backbone( slot, pos, anchor, streams_[d] );
 		backend::stream_sync( streams_[d] );
 	} );
-	int prev = anchor;
+	int prev = anchor, kept = 0;
+	double reach = 1.0;
 	for ( int s = 1; s < B; ++s ) {
 		int toks[ENGINE_NUM_GPUS][pod::MAX_BATCH];
 		float vals[ENGINE_NUM_GPUS][pod::MAX_BATCH];
+		float part[ENGINE_NUM_GPUS][2] = {};   // per rank: the max and the sum of exp( x - max ) over its vocabulary shard
 		pool_.run( [&]( int d ) {
-			models_[d]->dfly2_step( slot, pos, s, prev, &toks[d][0], &vals[d][0], streams_[d] );
+			models_[d]->dfly2_step( slot, pos, s, prev, &toks[d][0], &vals[d][0], part[d], streams_[d] );
 		} );
 		int out = 0;
 		merge_shard_argmax( toks, vals, 1, &out );
+		float top = -INFINITY, m = -INFINITY;
+		for ( int d = 0; d < tp_; ++d ) {
+			if ( vals[d][0] > top ) top = vals[d][0];
+			if ( part[d][1] > 0.0f && part[d][0] > m ) m = part[d][0];
+		}
+		double z = 0.0;
+		for ( int d = 0; d < tp_; ++d ) if ( part[d][1] > 0.0f ) z += static_cast<double>( part[d][1] ) * std::exp( static_cast<double>( part[d][0] ) - m );
+		const float p = z > 0.0 ? static_cast<float>( std::min( 1.0, std::exp( static_cast<double>( top ) - m ) / z ) ) : 1.0f;
+		conf[s - 1] = p;
+		reach *= p;
+		if ( depth > 0.0f && reach < depth ) break;
 		drafts[s - 1] = out;
+		kept = s;
 		prev = out;
 	}
+	return kept;
 }
 
 void ModelCluster::mtp_step( int slot, int pos0, int count, const int* tokens, int hidden_mode, int hist_row0, bool logits_last ) {

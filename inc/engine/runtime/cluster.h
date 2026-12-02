@@ -180,7 +180,9 @@ public:
 	// DSpark drafter round (see ModelPipeline::dspark_forward): the block's draft tokens and confidence logits, from rank 0
 	void dspark_draft( int slot, int pos, int from, int win_start, int anchor, int* drafts, float* conf );
 	// DFly2 drafter round (see ModelPipeline::dfly2_backbone): the block's block_size - 1 draft tokens for positions pos + 1 ...
-	void dfly2_draft( int slot, int pos, int anchor, int* drafts );
+	// The block drafter's tokens for the anchor at pos, and each token's softmax probability in conf (1 when the model cannot say). With depth > 0 it stops at the first slot where
+	// the chance that every draft up to it is right (the product of the probabilities) is below depth, and returns how many tokens it kept (0 .. block - 1)
+	int dfly2_draft( int slot, int pos, int anchor, int* drafts, float* conf, float depth );
 
 	// MTP head steps on all ranks (see ModelPipeline::mtp_step); positions pos0 .. pos0 + count - 1 of `slot`, tokens[j] follows position pos0 + j.
 	void mtp_step( int slot, int pos0, int count, const int* tokens, int hidden_mode, int hist_row0, bool logits_last );

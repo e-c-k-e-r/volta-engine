@@ -381,7 +381,7 @@ public:
 	virtual bool load_dfly2( const char* dir, backend::stream_t stream = nullptr ) { (void) dir; (void) stream; return false; }
 	virtual int dfly2_block() const { return 0; }
 	virtual void dfly2_backbone( int slot, int pos, int anchor, backend::stream_t stream = nullptr ) { (void) slot; (void) pos; (void) anchor; (void) stream; ENGINE_ASSERT( false, "model has no DFly2 drafter" ); }
-	virtual void dfly2_step( int slot, int pos, int s, int prev_token, int* tok, float* val, backend::stream_t stream = nullptr ) { (void) slot; (void) pos; (void) s; (void) prev_token; (void) tok; (void) val; (void) stream; ENGINE_ASSERT( false, "model has no DFly2 drafter" ); }
+	virtual void dfly2_step( int slot, int pos, int s, int prev_token, int* tok, float* val, float* part, backend::stream_t stream = nullptr ) { (void) slot; (void) pos; (void) s; (void) prev_token; (void) tok; (void) val; (void) stream; ENGINE_ASSERT( false, "model has no DFly2 drafter" ); }
 
 	// 6. Output descriptors & tapped states
 	virtual pod::TensorView& logits() = 0;

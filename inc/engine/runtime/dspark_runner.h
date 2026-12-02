@@ -48,6 +48,10 @@ private:
 	bool dfly2_ = false;
 	float conf_th_ = 0.5f;
 	int att_[8] = {};
+	// dfly2: how well the drafter's probability that a block is right up to a slot (the product of its tokens' softmax probabilities) predicts it: per tenth of that
+	// product, the verified slots and those whose drafts all held
+	long calib_n_[10] = {};
+	long calib_hit_[10] = {};
 	int hit_[8] = {};
 	// profile
 	long rounds_ = 0, drafted_rounds_ = 0, offered_rounds_ = 0, proposed_ = 0, accepted_ = 0;

@@ -74,10 +74,15 @@ void DSparkRunner::profile_dump() {
 	int at = 0;
 	for ( int i = 0; i < block_ && i < 8 && at < 140; ++i ) at += std::snprintf( line + at, sizeof( line ) - at, " %.2f", att_[i] ? static_cast<double>( hit_[i] ) / att_[i] : 0.0 );
 	LOG_INFO( "DSpark: draft token k accepted given k - 1 were (rate per position):%s\n", line );
+	if ( dfly2_ ) {
+		char cal[320] = {};
+		int cat = 0;
+		for ( int b = 0; b < 10 && cat < 290; ++b ) if ( calib_n_[b] ) cat += std::snprintf( cal + cat, sizeof( cal ) - cat, " %d0%%:%.2f(%ld)", b, static_cast<double>( calib_hit_[b] ) / calib_n_[b], calib_n_[b] );
+		LOG_INFO( "DSpark: block right up to a slot, by the drafter's probability of it (probability tenth: share that held (slots)):%s\n", cal );
+	}
 }
 
 SpecResult DSparkRunner::speculate( int slot, int anchor, int pos, float depth_threshold, const SamplingParams* sp, Rng* rng ) {
-	( void ) depth_threshold;
 	ENGINE_ASSERT( owns( slot ), "DSparkRunner::speculate: slot does not own the speculator" );
 	SlotState& S = st_[slot];
 	ModelCluster& mc = *mc_;
@@ -87,6 +92,7 @@ SpecResult DSparkRunner::speculate( int slot, int anchor, int pos, float depth_t
 	const int room = mc.metadata().max_seq_len - pos - 2;
 	int active = MIN( S.n, room );
 	int cands[8];
+	float dconf[8] = {};
 	const auto t0 = std::chrono::steady_clock::now();
 	if ( active >= 1 ) {
 		for ( int i = 0; i < active; ++i ) cands[i] = S.tok[i];
@@ -97,8 +103,10 @@ SpecResult DSparkRunner::speculate( int slot, int anchor, int pos, float depth_t
 		float conf[8] = {};
 		int n = 0;
 		if ( dfly2_ ) {
-			mc.dfly2_draft( slot, pos, anchor, drafts );
-			n = block_;
+			// a round's length follows the drafter's own confidence: slots stop once the chance that the block is right that far falls below the depth
+			const float depth = depth_threshold > 0.0f ? depth_threshold : static_cast<float>( runtime::options().spec_depth );
+			n = mc.dfly2_draft( slot, pos, anchor, drafts, conf, depth );
+			for ( int i = 0; i < block_; ++i ) dconf[i] = conf[i];
 		}
 		else {
 			mc.dspark_draft( slot, pos, MAX( S.ingested, S.valid_from ), S.valid_from, anchor, drafts, conf );
@@ -169,6 +177,15 @@ SpecResult DSparkRunner::speculate( int slot, int anchor, int pos, float depth_t
 		res.accepted++;
 	}
 	if ( res.accepted == active ) res.emitted[res.emitted_count++] = sampled ? sample_token( cs[active], *sp, *rng ) : preds[active];
+	if ( dfly2_ ) {
+		float reach = 1.0f;
+		for ( int k = 1; k <= active; ++k ) {
+			reach *= dconf[k - 1];
+			const int b = std::min( 9, static_cast<int>( reach * 10.0f ) );
+			++calib_n_[b];
+			if ( res.accepted >= k ) ++calib_hit_[b];
+		}
+	}
 	accepted_ += res.accepted;
 	// State repair: the next round expects exactly accepted + 1 rows consumed ([anchor, c1 .. c_accepted])
 	if ( repair ) {

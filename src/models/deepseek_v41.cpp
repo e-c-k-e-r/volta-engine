@@ -3089,7 +3089,7 @@ void DeepseekV41Pipeline::dfly2_backbone( int slot, int pos, int anchor, backend
 
 // The correction of block slot s: h = hid[s] + SwiGLU(norm(hid[s]), norm(previous token's embedding)) + the gated attention (the target layer's cache read
 // and the block's keys of slots 0 .. s), then this rank's share of the head's argmax
-void DeepseekV41Pipeline::dfly2_step( int slot, int pos, int s, int prev_token, int* tok, float* val, backend::stream_t stream ) {
+void DeepseekV41Pipeline::dfly2_step( int slot, int pos, int s, int prev_token, int* tok, float* val, float* part, backend::stream_t stream ) {
 	using engine::modules::Linear;
 	using engine::modules::RMSNorm;
 	ENGINE_ASSERT( df_.loaded && s >= 1 && s < df_.cfg.block_size, "DeepseekV41Pipeline::dfly2_step: out of range" );
@@ -3157,6 +3157,7 @@ void DeepseekV41Pipeline::dfly2_step( int slot, int pos, int s, int prev_token, 
 	Linear::forward( df_.h_out, lm_head_, l1, stream );
 	last_rows_ = std::max( last_rows_, 1 );
 	sample_local( tok, val, 1, stream );
+	if ( part != nullptr ) lse_local( part, 1, stream );
 }
 
 // Snapshot layout (the caches' packed rows, DSV4): [window: layers x WINDOW rows, positions tokens - WINDOW .. tokens - 1] then per kv source

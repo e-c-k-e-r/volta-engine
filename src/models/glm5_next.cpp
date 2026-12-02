@@ -3029,7 +3029,7 @@ void Glm5NextPipeline::dfly2_backbone( int slot, int pos, int anchor, backend::s
 // The correction of block slot s: h = hid[s] + SwiGLU(norm(hid[s]), norm(previous token's embedding)) + the attention over the target layer's cache (the
 // history selection of the row before the anchor) and the block's keys of slots 0 .. s (relative bias, a sink, a tanh gate per head), then this rank's
 // share of the head's argmax
-void Glm5NextPipeline::dfly2_step( int slot, int pos, int s, int prev_token, int* tok, float* val, backend::stream_t stream ) {
+void Glm5NextPipeline::dfly2_step( int slot, int pos, int s, int prev_token, int* tok, float* val, float* part, backend::stream_t stream ) {
 	using engine::modules::DFly2;
 	using engine::modules::DSA;
 	using engine::modules::DSV4;
@@ -3097,6 +3097,7 @@ void Glm5NextPipeline::dfly2_step( int slot, int pos, int s, int prev_token, int
 	logits_.shape[0] = 1;
 	last_rows_ = std::max( last_rows_, 1 );
 	sample_local( tok, val, 1, stream );
+	if ( part != nullptr ) lse_local( part, 1, stream );   // this shard's max and sum of exp( x - max ): the draft token's softmax probability once merged
 }
 
 // Calibration: the FFN input rows of a draft layer (x^T x), and with route_dump the router's choices (the format of the trunk's dump)
