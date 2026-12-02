@@ -2,6 +2,7 @@
 
 #include "engine/config.h"
 #include "engine/models/model.h"
+#include "engine/spec/dfly2.h"
 #include "engine/models/steer_host.h"
 #include "engine/models/glm5_vision.h"
 #include "engine/runtime/kv_cache.h"
@@ -225,6 +226,11 @@ public:
 	ENGINE_STEER_HOOKS( steer_ )
 	void mtp_step( const pod::BatchRows& rows, const int* tokens, int hidden_mode, int hist_row0, bool logits_last, backend::stream_t stream = nullptr ) override;
 	void mtp_save_hist( int src_row, int rows, int dst_row, backend::stream_t stream = nullptr ) override;
+	// DFly2 block drafter (speculator=dfly2): see model.h 5f
+	bool load_dfly2( const char* dir, backend::stream_t stream = nullptr ) override;
+	int dfly2_block() const override { return gf_.cfg.block_size; }
+	void dfly2_backbone( int slot, int pos, int anchor, backend::stream_t stream = nullptr ) override;
+	void dfly2_step( int slot, int pos, int s, int prev_token, int* tok, float* val, backend::stream_t stream = nullptr ) override;
 
 	void destroy();
 
@@ -326,6 +332,7 @@ private:
 	// bytes the layers loaded so far took, the checkpoint size of the layers still to come, the speculator and a margin
 	std::vector<int> plan_experts( const engine::loader::SafeTensorsRepo& repo, const std::vector<int>& layers, const std::vector<std::array<size_t, 3>>& sizes, int experts,
 		int first_expert, size_t* keep, size_t* largest ) const;   // expert_cache=auto: resident experts per tier layer
+	void dfly_snapshot( int i, const int* sel, const int* nk, int m, backend::stream_t stream );
 	void kv_prepare( const pod::BatchRows& rows, backend::stream_t stream );   // pages for the rows' positions, table on the device
 	// One contiguous device range per page of the tokens [from, tokens) of a slot: fn( first token, tokens in the range )
 	template <typename F> void for_kv_ranges( int slot_id, int from, int tokens, F&& fn ) const;
@@ -354,6 +361,28 @@ private:
 	pod::LinearWeight mtp_eh_;        // [hidden, 2 * hidden] over [normed embedding | normed hidden]
 	pod::TensorView mtp_enorm_, mtp_hnorm_, mtp_norm_;
 	pod::TensorView mtp_emb_, mtp_xe_, mtp_xh_, mtp_in_, mtp_stage_, mtp_out_, mtp_chain_, mtp_hist_;
+	// DFly2 drafter (draft_model_dir = AngelSlim's GLM-5.3-Flash-DFly2-B6): three delayed-mHC layers reading the paired target layers' latent caches with the
+	// selection of the row before the anchor, then a per-slot hidden correction; the target keeps, per slot and position, its final-norm hidden and those
+	// selections (rings of 128 positions)
+	struct DFlyState {
+		bool enabled = false, loaded = false, moe_tp = true;
+		engine::spec::DFly2Config cfg;
+		std::unique_ptr<engine::loader::SafeTensorsRepo> repo;
+		Glm5NextLayerWeights layers[3];
+		pod::LinearWeight eh_proj, gate_proj, up_proj, down_proj, q_in, q_b, kv_in, block_gate, o_proj;
+		pod::TensorView enorm, hnorm, fgate, final_norm, hidden_norm, embed_norm, q_a_norm, kv_a_norm, kv_b_proj, block_sink, rel_bias, gate_bias, no_sink;
+		backend::half_t* hid_ring = nullptr;      // [slot][128][hidden]
+		int* sel_ring[3] = {};                    // [slot][128][KPAD]
+		int* nk_ring[3] = {};                     // [slot][128]
+		int* neg = nullptr;                       // [MAX_ROWS] of -1: the snapshot of a row that took no selection (dense)
+		pod::TensorView nh;                       // [MAX_ROWS, hidden]: the final-norm rows the ring stores
+		int* sel_buf = nullptr;                   // [16][KPAD] the block rows' lists
+		int* nk_buf = nullptr;                    // [16]
+		float* pre[2] = {};                       // the lagged pre-mix of the sublayers [16 * 4]
+		backend::half_t* blk_keys = nullptr;      // [16][512] the correction's block keys
+		pod::BatchRows* d_blk = nullptr;
+		pod::TensorView hid, a_emb, prev_emb, comb, cdelta, cg, cu, ci, cq, cq_n, cqb, cql, cctx, cblk, cgate, ckv, ckvn, comb_o, h_out, heads_out;
+	} gf_;
 	int lm_mode_ = pod::BatchRows::LOGITS_ALL;
 	int key_hint_ = 0;   // keys the current chunk can attend to; sizes the prefill attention split only
 

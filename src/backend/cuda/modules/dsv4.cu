@@ -1310,6 +1310,64 @@ __global__ void gate_add_kernel( half* __restrict__ out, const half* __restrict_
 	if ( i < n ) out[i] = __float2half_rn( __half2float( base[i] ) + __half2float( gate[i] ) * __half2float( delta[i] ) );
 }
 
+// ---- DFly2 (GLM): selection lists with the block's own positions, the correction's block attention over FP16 latent keys ------------------------------
+
+// out row j: the snapshot's selection (nk >= 0) followed by the block positions pos .. pos + j; a dense snapshot (nk < 0) stays dense (the row's own
+// position bounds its range)
+__global__ __launch_bounds__( 256 )
+void glm_sel_build_kernel( const int* __restrict__ snap_sel, const int* __restrict__ snap_nk, int* __restrict__ out_sel, int* __restrict__ out_nk, int pos, int kpad ) {
+	const int j = blockIdx.x;
+	const int nk = *snap_nk;
+	int* o = out_sel + static_cast<size_t>( j ) * kpad;
+	if ( nk < 0 ) {
+		if ( threadIdx.x == 0 ) out_nk[j] = -1;
+		return;
+	}
+	for ( int i = threadIdx.x; i < nk; i += blockDim.x ) o[i] = snap_sel[i];
+	if ( threadIdx.x <= j ) o[nk + threadIdx.x] = pos + threadIdx.x;
+	if ( threadIdx.x == 0 ) out_nk[j] = nk + j + 1;
+}
+
+// One block a head: softmax over the n block keys (logit = q . k / 16 + bias[head][dist]) with a per-head sink as a null key, the weighted latent
+// into out[head]. q [heads][512], keys [n][512], row s is the query slot (dist = s - key)
+__global__ __launch_bounds__( 256 )
+void glm_block_attend_kernel( const half* __restrict__ q, const half* __restrict__ keys, int n, int s, const float* __restrict__ bias, const float* __restrict__ sink,
+	float scale, half* __restrict__ out ) {
+	const int h = blockIdx.x, tid = threadIdx.x;
+	__shared__ float red[8];
+	__shared__ float logit[16];
+	for ( int k = 0; k < n; ++k ) {
+		float d = 0.0f;
+		for ( int i = tid; i < 512; i += 256 ) d += __half2float( q[h * 512 + i] ) * __half2float( keys[k * 512 + i] );
+		d = engine::math::warp_sum( d );
+		if ( ( tid & 31 ) == 0 ) red[tid >> 5] = d;
+		__syncthreads();
+		if ( tid == 0 ) {
+			float t = 0.0f;
+			for ( int w = 0; w < 8; ++w ) t += red[w];
+			logit[k] = t * scale + bias[h * 16 + ( s - k )];
+		}
+		__syncthreads();
+	}
+	float mx = sink[h];
+	for ( int k = 0; k < n; ++k ) mx = fmaxf( mx, logit[k] );
+	float den = expf( sink[h] - mx );
+	for ( int k = 0; k < n; ++k ) den += expf( logit[k] - mx );
+	for ( int i = tid; i < 512; i += 256 ) {
+		float a = 0.0f;
+		for ( int k = 0; k < n; ++k ) a += expf( logit[k] - mx ) * __half2float( keys[k * 512 + i] );
+		out[h * 512 + i] = __float2half_rn( a / den );
+	}
+}
+
+// out = ctx + tanh(gate[h] + gate_bias[h][s]) * blk, [heads][512]
+__global__ __launch_bounds__( 256 )
+void glm_combine_kernel( const half* __restrict__ ctx, const half* __restrict__ blk, const half* __restrict__ gate, const float* __restrict__ gate_bias, int s, half* __restrict__ out ) {
+	const int h = blockIdx.x;
+	const float g = tanhf( __half2float( gate[h] ) + gate_bias[h * 16 + s] );
+	for ( int i = threadIdx.x; i < 512; i += 256 ) out[h * 512 + i] = __float2half_rn( __half2float( ctx[h * 512 + i] ) + g * __half2float( blk[h * 512 + i] ) );
+}
+
 __global__ void concat_groups_kernel( const half* __restrict__ in, half* __restrict__ out, int groups, int n, int rows ) {
 	const size_t total = static_cast<size_t>( rows ) * groups * n;
 	for ( size_t i = blockIdx.x * static_cast<size_t>( blockDim.x ) + threadIdx.x; i < total; i += static_cast<size_t>( gridDim.x ) * blockDim.x ) {
@@ -1658,6 +1716,18 @@ void DSV4::dfly_attend( const half* q, const uint8_t* ring, const uint8_t* comp_
 void DSV4::dfly_finish( const half* ctx, const half* blk, const half* gate, const float* gate_bias, const float* rope_f, half* o, int nh, int rows, const pod::BatchRows* d_rows, int slot0,
 	cudaStream_t stream ) {
 	dfly_finish_kernel<<<( rows * nh + 7 ) / 8, 256, 0, stream>>>( ctx, blk, gate, gate_bias, reinterpret_cast<const float2*>( rope_f ), o, nh, rows, d_rows, slot0 );
+}
+
+void DFly2::glm_sel_build( const int* snap_sel, const int* snap_nk, int* out_sel, int* out_nk, int pos, int rows, int kpad, cudaStream_t stream ) {
+	glm_sel_build_kernel<<<rows, 256, 0, stream>>>( snap_sel, snap_nk, out_sel, out_nk, pos, kpad );
+}
+
+void DFly2::glm_block_attend( const half* q, const half* keys, int n, int s, const float* bias, const float* sink, int heads, float scale, half* out, cudaStream_t stream ) {
+	glm_block_attend_kernel<<<heads, 256, 0, stream>>>( q, keys, n, s, bias, sink, scale, out );
+}
+
+void DFly2::glm_combine( const half* ctx, const half* blk, const half* gate, const float* gate_bias, int s, int heads, half* out, cudaStream_t stream ) {
+	glm_combine_kernel<<<heads, 256, 0, stream>>>( ctx, blk, gate, gate_bias, s, out );
 }
 
 void DSV4::gate_add( backend::half_t* out, const backend::half_t* base, const backend::half_t* gate, const backend::half_t* delta, int n, cudaStream_t stream ) {

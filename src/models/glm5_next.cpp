@@ -10,6 +10,7 @@
 #include "engine/loader/safetensors.h"
 #include "engine/modules/gdn.h"
 #include "engine/modules/dsa.h"
+#include "engine/modules/dsv4.h"
 #include "engine/modules/gguf.h"
 #include "engine/modules/fp8_moe.h"
 #include "engine/modules/embedding.h"
@@ -144,10 +145,11 @@ bool Glm5NextPipeline::init(
 	};
 	// The MTP head (speculator=mtp) is one more MLA layer with its own latent cache and indexer state
 	mtp_on_ = runtime::options().speculator == "mtp";
+	gf_.enabled = runtime::options().speculator == "dfly2";
 	mla_slots_ = config_.num_mla_layers + ( mtp_on_ ? 1 : 0 );
 	// Window prefill: chunks run layer by layer, the routed experts once over all their rows (not with the MTP head, which reads every prefill row)
 	const int pw = runtime::options().prefill_window < 0 ? 8 : runtime::options().prefill_window;   // -1: GLM's default, 8 chunks
-	window_ = ( !mtp_on_ && pw > 1 ) ? std::min( pw, 16 ) : 1;
+	window_ = ( !mtp_on_ && !gf_.enabled && pw > 1 ) ? std::min( pw, 16 ) : 1;
 	// Routed experts: sharded over the ranks (every rank holds a quarter of every expert's intermediate width, moe_tp,
 	// default) or expert-parallel (72 whole experts per rank, forced by the two-tier expert cache). The sharded layout balances
 	// the load: each active expert costs every rank the same, where expert-parallel waits for the rank that drew the most.
@@ -163,7 +165,7 @@ bool Glm5NextPipeline::init(
 	// 1. Router outputs + routed-MoE dispatch scratch
 	state_.d_topk_indices = static_cast<int*>( engine::core::arena_alloc( arena, static_cast<size_t>( R ) * config_.top_k * sizeof( int ) ) );
 	state_.d_topk_weights = static_cast<backend::half_t*>( engine::core::arena_alloc( arena, static_cast<size_t>( R ) * config_.top_k * sizeof( backend::half_t ) ) );
-	state_.moe = engine::modules::MoE::alloc_scratch( arena, E_local, config_.top_k, config_.hidden_size, config_.intermediate_size, R * window_, mtp_on_ || !runtime::options().nvfp4_expert_layers.empty() );
+	state_.moe = engine::modules::MoE::alloc_scratch( arena, E_local, config_.top_k, config_.hidden_size, config_.intermediate_size, R * window_, mtp_on_ || gf_.enabled || !runtime::options().nvfp4_expert_layers.empty() );
 	// The fused decode kernels read cold experts from host memory a little slower than the persistent kernel (6.4 vs 6.8 tok/s at a
 	// 50% tier), but with most experts resident they are far faster (the persistent kernel costs ~11 ms a token more at 99% resident): only a
 	// small resident set keeps the persistent path. expert_cache=auto decides when the fraction is known
@@ -389,6 +391,37 @@ bool Glm5NextPipeline::init(
 	ffn_out_ = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, h_shape, 2 );
 
 	mem( "FFN buffers" );
+	if ( gf_.enabled ) {
+		// the target's per-position state the DFly2 drafter reads (the last 128 positions of every slot) and the drafter's scratch
+		const size_t S = config_.max_slots, W = engine::modules::DSV4::WINDOW;
+		gf_.hid_ring = static_cast<backend::half_t*>( engine::core::arena_alloc( arena, S * W * config_.hidden_size * sizeof( backend::half_t ), 128 ) );
+		for ( int i = 0; i < 3; ++i ) {
+			gf_.sel_ring[i] = static_cast<int*>( engine::core::arena_alloc( arena, S * W * engine::modules::DSA::KPAD * sizeof( int ), 128 ) );
+			gf_.nk_ring[i] = static_cast<int*>( engine::core::arena_alloc( arena, S * W * sizeof( int ), 128 ) );
+			backend::memset_sync( gf_.nk_ring[i], 0xFF, S * W * sizeof( int ) );
+		}
+		gf_.neg = static_cast<int*>( engine::core::arena_alloc( arena, R * sizeof( int ), 128 ) );
+		backend::memset_sync( gf_.neg, 0xFF, R * sizeof( int ) );
+		int nh_shape[2] = { R, config_.hidden_size };
+		gf_.nh = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, nh_shape, 2 );
+		gf_.sel_buf = static_cast<int*>( engine::core::arena_alloc( arena, 16 * engine::modules::DSA::KPAD * sizeof( int ), 128 ) );
+		gf_.nk_buf = static_cast<int*>( engine::core::arena_alloc( arena, 16 * sizeof( int ), 128 ) );
+		for ( int i = 0; i < 2; ++i ) gf_.pre[i] = static_cast<float*>( engine::core::arena_alloc( arena, 16 * 4 * sizeof( float ), 128 ) );
+		gf_.blk_keys = static_cast<backend::half_t*>( engine::core::arena_alloc( arena, 16 * 512 * sizeof( backend::half_t ), 128 ) );
+		auto t2 = [&]( pod::TensorView& t, int rows, int cols ) { int sh[2] = { rows, cols }; t = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, sh, 2 ); };
+		const int Hh = config_.hidden_size;
+		t2( gf_.hid, 16, Hh );
+		for ( pod::TensorView* t : { &gf_.a_emb, &gf_.prev_emb, &gf_.cdelta, &gf_.cg, &gf_.cu, &gf_.ci, &gf_.h_out } ) t2( *t, 1, Hh );
+		t2( gf_.comb, 1, 2 * Hh );
+		t2( gf_.cq, 1, 1536 );
+		t2( gf_.cq_n, 1, 1536 );
+		t2( gf_.cqb, 1, lh_ * 256 );
+		for ( pod::TensorView* t : { &gf_.cql, &gf_.cctx, &gf_.cblk } ) t2( *t, 1, lh_ * 512 );
+		t2( gf_.cgate, 1, lh_ );
+		t2( gf_.ckv, 1, 512 );
+		t2( gf_.ckvn, 1, 512 );
+		mem( "DFly2 state" );
+	}
 	if ( window_ > 1 ) {
 		const size_t W = static_cast<size_t>( window_ );
 		win_hs_ = static_cast<float*>( engine::core::arena_alloc( arena, ( W - 1 ) * 4 * R * config_.hidden_size * sizeof( float ) ) );
@@ -1900,6 +1933,14 @@ void Glm5NextPipeline::forward_head( int m, backend::stream_t stream ) {
 	// The MTP head reads the final-norm hidden of every prefill row, whether or not the chunk needs logits
 	const bool norm_all = mtp_on_ && m > pod::MAX_BATCH;
 	if ( norm_all ) engine::modules::RMSNorm::forward( hidden_states_, final_norm_, norm_hidden_, 1e-5f, 0.0f, stream );
+	if ( gf_.loaded && lm_mode_ != pod::BatchRows::LOGITS_NONE ) {
+		// the DFly2 drafter's anchor row: the final-norm hidden of every row, kept per position
+		pod::TensorView nh = gf_.nh;
+		nh.shape[0] = m;
+		engine::modules::RMSNorm::forward( hidden_states_, final_norm_, nh, 1e-5f, 0.0f, stream );
+		engine::modules::DSV4::row_ring_store( nh.data, gf_.hid_ring, H * sizeof( backend::half_t ), m > pod::MAX_BATCH ? std::max( 0, key_hint_ - engine::modules::DSV4::WINDOW ) : 0, m, d_rows_,
+			static_cast<size_t>( engine::modules::DSV4::WINDOW ) * H * sizeof( backend::half_t ), stream );
+	}
 	if ( lm_mode_ == pod::BatchRows::LOGITS_NONE ) return;
 	if ( lm_mode_ == pod::BatchRows::LOGITS_LAST ) {
 		// Prefill: only the final row's logits are read
@@ -2270,6 +2311,9 @@ void Glm5NextPipeline::layer_body( int layer, Glm5NextLayerWeights& lw, int m, b
 					ring_->all_reduce( sync, stream );
 					if ( sel_merge ) engine::modules::DSA::select_merge( d_cand_ptrs_, config_.tp_size, dsa_idx_, dsa_nk_, m, d_rows_, stream );
 				}
+				if ( gf_.loaded && lw.is_mla )
+					for ( int i = 0; i < 3; ++i )
+						if ( layer == gf_.cfg.index_layers[i] ) dfly_snapshot( i, sel_idx, sel_n, m, stream );
 				engine::modules::MLALatent::attend( latent_ref(), q_lat, o_lat, mla_idx, config_.max_seq, m, lh_, kv_ref, latent_ws_, key_hint_, stream, sel_idx, sel_n, ws_seq_ );
 				static const bool dsa_diag = runtime::options().dsa_diag;
 				if ( dsa_diag && sel_idx != nullptr && m > pod::MAX_BATCH && rank_ == 0 && lh_ == 16 ) {
@@ -2699,6 +2743,303 @@ void Glm5NextPipeline::mtp_save_hist( int src_row, int rows, int dst_row, backen
 	const size_t row_bytes = static_cast<size_t>( config_.hidden_size ) * sizeof( backend::half_t );
 	backend::memcpy_async( mtp_hist_.ptr<char>() + static_cast<size_t>( dst_row ) * row_bytes, norm_hidden_.ptr<const char>() + static_cast<size_t>( src_row ) * row_bytes,
 		static_cast<size_t>( rows ) * row_bytes, backend::Copy::D2D, stream );
+}
+
+// ---- DFly2 drafter -----------------------------------------------------------------------------------------------------------------------
+
+// The row snapshots the drafter reads: this paired layer's selection of each row (nk = -1: a dense row)
+void Glm5NextPipeline::dfly_snapshot( int i, const int* sel, const int* nk, int m, backend::stream_t stream ) {
+	using engine::modules::DSA;
+	using engine::modules::DSV4;
+	const int floor_pos = m > pod::MAX_BATCH ? std::max( 0, key_hint_ - DSV4::WINDOW ) : 0;   // decode blocks never wrap the ring (and run from a graph)
+	const size_t sel_stride = static_cast<size_t>( DSV4::WINDOW ) * DSA::KPAD * sizeof( int ), nk_stride = static_cast<size_t>( DSV4::WINDOW ) * sizeof( int );
+	if ( sel != nullptr ) {
+		DSV4::row_ring_store( sel, gf_.sel_ring[i], DSA::KPAD * sizeof( int ), floor_pos, m, d_rows_, sel_stride, stream );
+		DSV4::row_ring_store( nk, gf_.nk_ring[i], sizeof( int ), floor_pos, m, d_rows_, nk_stride, stream );
+	}
+	else DSV4::row_ring_store( gf_.neg, gf_.nk_ring[i], sizeof( int ), floor_pos, m, d_rows_, nk_stride, stream );
+}
+
+bool Glm5NextPipeline::load_dfly2( const char* dir, backend::stream_t stream ) {
+	using engine::modules::DSA;
+	ENGINE_ASSERT( ( weights_loaded_ || pending_ ) && gf_.enabled, "Glm5NextPipeline::load_dfly2: the trunk is not loaded or speculator is not dfly2" );
+	backend::set_device( rank_ );
+	std::string err;
+	auto& c = gf_.cfg;
+	if ( !engine::spec::read_dfly2_config( dir, c, &err ) ) { LOG_ERROR( "[glm5_next] DFly2 drafter %s: %s\n", dir, err.c_str() ); return false; }
+	const int H = config_.hidden_size, tp = config_.tp_size;
+	bool fits = c.kind == engine::spec::DFly2Config::Kind::GLM && c.hidden == H && c.heads == 64 && lh_ == 16 && c.layers == 3 && c.block_size <= 16 && c.index_layers == c.kv_layers &&
+		c.index_topk == DSA::TOPK && c.kv_lora == 512 && c.nope == 256 && c.v_dim == 256 && c.corr_intermediate == H && dsa_ && !kv_shard_ && c.moe_inter == config_.intermediate_size;
+	for ( int l = 0; fits && l < 3; ++l ) fits = c.kv_layers[l] % 4 == 3 && c.kv_layers[l] / 4 < config_.num_mla_layers;
+	if ( !fits ) { LOG_ERROR( "[glm5_next] DFly2 drafter %s does not fit this model (needs dsa, no kv_shard)\n", dir ); return false; }
+	std::vector<std::string> problems;
+	if ( !engine::spec::dfly2_check_checkpoint( dir, c, &problems ) ) {
+		for ( const auto& p : problems ) LOG_ERROR( "[glm5_next] DFly2 drafter: %s\n", p.c_str() );
+		return false;
+	}
+	gf_.repo = std::make_unique<engine::loader::SafeTensorsRepo>();
+	if ( !gf_.repo->open( dir ) ) { LOG_ERROR( "[glm5_next] cannot open the drafter directory %s\n", dir ); return false; }
+	auto& repo = *gf_.repo;
+	auto& arena = *arena_;
+	const size_t bytes0 = arena.offset_bytes;
+	int missing = 0;
+	auto need = [&]( bool ok, const std::string& what ) { if ( !ok ) { LOG_ERROR( "[RANK %d] DFLY2 MISSING: %s\n", rank_, what.c_str() ); ++missing; } };
+	auto vec = [&]( const std::string& name, pod::DType dt, int parts = 1 ) {
+		pod::TensorView t = parts > 1 ? repo.load_slice( name.c_str(), arena, 0, rank_, parts, stream, dt ) : repo.load( name.c_str(), arena, stream, dt );
+		need( t.data != nullptr, name );
+		return t;
+	};
+	// a dense FP16 projection: whole, or a slice of its rows (dim 0) or inputs (dim 1)
+	auto dense = [&]( const std::string& name, int dim = 0, int parts = 1 ) {
+		pod::TensorView t = parts > 1 ? repo.load_slice( ( name + ".weight" ).c_str(), arena, dim, rank_, parts, stream, pod::DType::FP16 ) : repo.load( ( name + ".weight" ).c_str(), arena, stream, pod::DType::FP16 );
+		need( t.data != nullptr, name );
+		return t.data != nullptr ? pod::LinearWeight::make_fp16( pod::make_tensor_2d( t.data, pod::DType::FP16, t.shape[1], t.shape[0] ) ) : pod::LinearWeight();
+	};
+	const int experts = c.experts;
+	gf_.moe_tp = moe_tp_;
+	const int local = moe_tp_ ? experts : experts / tp, first = moe_tp_ ? 0 : rank_ * ( experts / tp );
+	const int e_rank = moe_tp_ ? rank_ : 0, e_parts = moe_tp_ ? tp : 1;
+	for ( int l = 0; l < 3; ++l ) {
+		auto& lw = gf_.layers[l];
+		const std::string p = "model.layers." + std::to_string( l ) + ".", a = p + "self_attn.";
+		lw.is_moe = true;
+		lw.is_mla = true;
+		lw.input_norm = vec( p + "input_layernorm.weight", pod::DType::FP16 );
+		lw.post_attn_norm = vec( p + "post_attention_layernorm.weight", pod::DType::FP16 );
+		lw.q_a = dense( a + "q_a_proj" );
+		lw.q_a_norm = vec( a + "q_a_layernorm.weight", pod::DType::FP16 );
+		lw.q_b = dense( a + "q_b_proj", 0, tp );
+		lw.kv_a = dense( a + "kv_a_proj_with_mqa" );
+		lw.kv_a_norm = vec( a + "kv_a_layernorm.weight", pod::DType::FP16 );
+		lw.kv_b_proj = vec( a + "kv_b_proj.weight", pod::DType::FP16, tp );
+		lw.o_proj = dense( a + "o_proj", 1, tp );
+		lw.router_weights = impl::load_router_weights_glm( repo, ( p + "mlp.gate.weight" ).c_str(), arena, stream );
+		need( lw.router_weights.data != nullptr, p + "mlp.gate.weight" );
+		lw.e_score_bias = impl::load_route_bias_glm( repo, ( p + "mlp.gate.e_score_correction_bias" ).c_str(), arena, stream );
+		need( lw.e_score_bias.data != nullptr, p + "mlp.gate.e_score_correction_bias" );
+		if ( rank_ == 0 ) {
+			lw.shared_expert.gate = dense( p + "mlp.shared_experts.gate_proj" );
+			lw.shared_expert.up = dense( p + "mlp.shared_experts.up_proj" );
+			lw.shared_expert.down = dense( p + "mlp.shared_experts.down_proj" );
+			lw.has_shared_expert = true;
+		}
+		lw.hc_attn_fn = vec( p + "hc_attn_fn", pod::DType::FP32 );
+		lw.hc_attn_base = vec( p + "hc_attn_base", pod::DType::FP32 );
+		lw.hc_attn_scale = vec( p + "hc_attn_scale", pod::DType::FP32 );
+		lw.hc_ffn_fn = vec( p + "hc_ffn_fn", pod::DType::FP32 );
+		lw.hc_ffn_base = vec( p + "hc_ffn_base", pod::DType::FP32 );
+		lw.hc_ffn_scale = vec( p + "hc_ffn_scale", pod::DType::FP32 );
+		// the routed experts: round-to-nearest NVFP4 from the BF16 weights, this rank's slice of every expert (moe_tp_) or its whole experts
+		auto& mw = lw.moe_weights;
+		mw.type = pod::QuantType::NVFP4;
+		mw.num_local_experts = local;
+		mw.top_k = c.top_k;
+		for ( int e = 0; e < local; ++e ) {
+			const std::string b = p + "mlp.experts." + std::to_string( first + e ) + ".";
+			mw.gate[e] = repo.quantize_nvfp4_slice( ( b + "gate_proj" ).c_str(), arena, true, e_rank, e_parts, 0, stream );
+			mw.up[e] = repo.quantize_nvfp4_slice( ( b + "up_proj" ).c_str(), arena, true, e_rank, e_parts, 0, stream );
+			mw.down[e] = repo.quantize_nvfp4_slice( ( b + "down_proj" ).c_str(), arena, false, e_rank, e_parts, 0, stream );
+			need( mw.gate[e].is_valid() && mw.up[e].is_valid() && mw.down[e].is_valid(), b );
+		}
+		engine::modules::MoE::init_device_ptrs( mw, arena, stream );
+		mw.heat = static_cast<uint32_t*>( engine::core::arena_alloc( arena, static_cast<size_t>( local ) * sizeof( uint32_t ), 128 ) );
+		backend::memset_async( mw.heat, 0, static_cast<size_t>( local ) * sizeof( uint32_t ), stream );
+	}
+	const std::string hc = "model.hidden_correction.", ha = hc + "attention.";
+	gf_.eh_proj = dense( "model.mtp_fusion.eh_proj" );
+	gf_.enorm = vec( "model.mtp_fusion.enorm.weight", pod::DType::FP16 );
+	gf_.hnorm = vec( "model.mtp_fusion.hnorm.weight", pod::DType::FP16 );
+	gf_.fgate = vec( "model.mtp_fusion.gate", pod::DType::FP16 );
+	gf_.final_norm = vec( "model.final_norm.weight", pod::DType::FP16 );
+	gf_.hidden_norm = vec( hc + "hidden_norm.weight", pod::DType::FP16 );
+	gf_.embed_norm = vec( hc + "embed_norm.weight", pod::DType::FP16 );
+	gf_.gate_proj = dense( hc + "gate_proj" );
+	gf_.up_proj = dense( hc + "up_proj" );
+	gf_.down_proj = dense( hc + "down_proj" );
+	gf_.q_in = dense( ha + "q_in" );
+	gf_.q_a_norm = vec( ha + "q_a_layernorm.weight", pod::DType::FP16 );
+	gf_.q_b = dense( ha + "q_b_proj", 0, tp );
+	gf_.kv_in = dense( ha + "kv_in" );
+	gf_.kv_a_norm = vec( ha + "kv_a_layernorm.weight", pod::DType::FP16 );
+	gf_.kv_b_proj = vec( ha + "kv_b_proj.weight", pod::DType::FP16, tp );
+	gf_.o_proj = dense( ha + "o_proj", 1, tp );
+	gf_.block_gate = dense( ha + "block_gate", 0, tp );
+	gf_.block_sink = vec( ha + "block_sink", pod::DType::FP32, tp );
+	gf_.rel_bias = vec( ha + "block_rel_bias", pod::DType::FP32, tp );
+	gf_.gate_bias = vec( ha + "block_gate_bias", pod::DType::FP32, tp );
+	{
+		std::vector<float> ns( lh_, -1e30f );   // the context read has no sink
+		gf_.no_sink = engine::core::arena_alloc_tensor( arena, pod::DType::FP32, std::array<int, 2>{ 1, lh_ }.data(), 2 );
+		backend::memcpy_sync( gf_.no_sink.data, ns.data(), ns.size() * sizeof( float ), backend::Copy::H2D );
+	}
+	need( gf_.eh_proj.is_valid() && gf_.gate_proj.is_valid() && gf_.up_proj.is_valid() && gf_.down_proj.is_valid() && gf_.q_in.is_valid() && gf_.q_b.is_valid() && gf_.kv_in.is_valid() &&
+		gf_.o_proj.is_valid() && gf_.block_gate.is_valid(), "fusion / correction projections" );
+	backend::stream_sync( stream );
+	if ( rank_ == 0 || missing > 0 || runtime::options().mem_log ) LOG_INFO( "[RANK %d] DFly2 drafter: %.2f GiB (NVFP4 experts, FP16 dense), missing %d\n", rank_, ( arena.offset_bytes - bytes0 ) / 1073741824.0, missing );
+	gf_.loaded = missing == 0;
+	return gf_.loaded;
+}
+
+// The block's rows [anchor, mask ...] at positions pos .. pos + B - 1: slot 0 fuses the anchor with the target's final hidden of position pos - 1, the draft
+// layers (delayed hyper-connections) attend over the paired layer's latent cache with the selection of that row plus the block's own latents (written to the
+// cache at the block's positions, which the next verify rewrites), and leave hid [B, hidden]
+void Glm5NextPipeline::dfly2_backbone( int slot, int pos, int anchor, backend::stream_t stream ) {
+	using engine::modules::DFly2;
+	using engine::modules::DSA;
+	using engine::modules::DSV4;
+	using engine::modules::HyperConnection;
+	using engine::modules::Linear;
+	using engine::modules::MLALatent;
+	using engine::modules::RMSNorm;
+	ENGINE_ASSERT( gf_.loaded && gf_.moe_tp == moe_tp_ && slot >= 0 && slot < config_.max_slots && pos >= 1 && pos + gf_.cfg.block_size < config_.max_seq, "Glm5NextPipeline::dfly2_backbone: out of range" );
+	backend::set_device( rank_ );
+	const auto& c = gf_.cfg;
+	const int H = config_.hidden_size, B = c.block_size, t = pos - 1;
+	pod::BatchRows br = pod::BatchRows::causal( B, pos, slot );
+	key_hint_ = pos + B;
+	lm_mode_ = pod::BatchRows::LOGITS_ALL;
+	set_rows( B );
+	kv_prepare( br, stream );
+	backend::memcpy_async( d_rows_, &br, br.upload_bytes(), backend::Copy::H2D, stream );
+	int tokens[16];
+	tokens[0] = anchor;
+	for ( int i = 1; i < B; ++i ) tokens[i] = c.mask_token_id;
+	embed_tokens( tokens, B, stream );
+	backend::memcpy_async( gf_.a_emb.data, embed_rows_.data, static_cast<size_t>( H ) * sizeof( backend::half_t ), backend::Copy::D2D, stream );
+	const size_t at = static_cast<size_t>( slot ) * DSV4::WINDOW + t % DSV4::WINDOW;
+	{
+		// slot 0: anchor + gate * eh_proj([enorm(anchor embedding); hnorm(the final hidden of the row before it)])
+		pod::TensorView c0 = pod::make_tensor_2d( gf_.comb.ptr<backend::half_t>(), pod::DType::FP16, 1, H ), c1 = pod::make_tensor_2d( gf_.comb.ptr<backend::half_t>() + H, pod::DType::FP16, 1, H );
+		pod::TensorView hrow = pod::make_tensor_2d( gf_.hid_ring + at * H, pod::DType::FP16, 1, H );
+		RMSNorm::forward( gf_.a_emb, gf_.enorm, c0, c.rms_eps, 0.0f, stream );
+		RMSNorm::forward( hrow, gf_.hnorm, c1, c.rms_eps, 0.0f, stream );
+		Linear::forward( gf_.comb, gf_.eh_proj, gf_.cdelta, stream );
+		DSV4::gate_add( embed_rows_.ptr<backend::half_t>(), gf_.a_emb.ptr<const backend::half_t>(), gf_.fgate.ptr<const backend::half_t>(), gf_.cdelta.ptr<const backend::half_t>(), H, stream );
+	}
+	HyperConnection::init_streams( embed_rows_, hidden_streams_, H, stream, B );
+	DSV4::hc_identity_pre( gf_.pre[0], B, stream );
+	int cur = 0;
+	const pod::SlotRef kv_ref{ d_rows_, 0, latent_slot_stride_ };
+	// a sublayer's mHC mixes (post, comb, the new pre) and its input: the streams collapsed with the lagged pre of the sublayer before, normed
+	auto sublayer_input = [&]( const pod::TensorView& fn, const pod::TensorView& base, const pod::TensorView& scale, const pod::TensorView& norm ) {
+		float* pre_new = gf_.pre[cur ^ 1];
+		if ( !HyperConnection::collapse_lagged_norm( hidden_streams_.ptr<const float>(), fn.ptr<const float>(), base.ptr<const float>(), scale.ptr<const float>(), gf_.pre[cur],
+			norm.ptr<const backend::half_t>(), norm_hidden_.ptr<backend::half_t>(), mhc_post_.ptr<float>(), mhc_comb_.ptr<float>(), mhc_inv_rms_.ptr<float>(),
+			mhc_mix_logits_.ptr<float>(), pre_new, H, c.hc_iters, c.hc_eps, c.rms_eps, 1.0f, stream, B ) ) {
+			pod::TensorView pre_view = pod::make_tensor_2d( pre_new, pod::DType::FP32, 1, 4 * B );
+			HyperConnection::collapse( hidden_streams_, fn, base, scale, mhc_collapsed_, mhc_post_, mhc_comb_, mhc_inv_rms_, mhc_mix_logits_, pre_view, H, c.hc_iters, c.hc_eps, stream, B );
+			DSV4::hc_collapse_norm( hidden_streams_.ptr<const float>(), gf_.pre[cur], norm.ptr<const backend::half_t>(), norm_hidden_.ptr<backend::half_t>(), mhc_post_.ptr<float>(), 1.0f, H,
+				c.rms_eps, B, stream );
+		}
+		cur ^= 1;
+	};
+	for ( int l = 0; l < c.layers; ++l ) {
+		auto& lw = gf_.layers[l];
+		const int mla_idx = c.kv_layers[l] / 4;
+		sublayer_input( lw.hc_attn_fn, lw.hc_attn_base, lw.hc_attn_scale, lw.input_norm );
+		Linear::forward( norm_hidden_, lw.q_a, q_lora_buf_, stream );
+		RMSNorm::forward( q_lora_buf_, lw.q_a_norm, q_lora_norm_buf_, c.rms_eps, 0.0f, stream );
+		Linear::forward( q_lora_norm_buf_, lw.q_b, q_buf_, stream );
+		Linear::forward( norm_hidden_, lw.kv_a, kv_lora_buf_, stream );
+		RMSNorm::forward( kv_lora_buf_, lw.kv_a_norm, kv_lora_norm_buf_, c.rms_eps, 0.0f, stream );
+		pod::TensorView q_lat = q_lat_, o_lat = o_lat_;
+		q_lat.shape[0] = B;
+		o_lat.shape[0] = B;
+		MLALatent::store( latent_ref(), kv_lora_norm_buf_, mla_idx, config_.max_seq, B, kv_ref, stream );
+		MLALatent::absorb_q( q_buf_, lw.kv_b_proj, q_lat, lh_, B, stream );
+		DFly2::glm_sel_build( gf_.sel_ring[l] + at * DSA::KPAD, gf_.nk_ring[l] + at, gf_.sel_buf, gf_.nk_buf, pos, B, DSA::KPAD, stream );
+		MLALatent::attend( latent_ref(), q_lat, o_lat, mla_idx, config_.max_seq, B, lh_, kv_ref, latent_ws_, key_hint_, stream, gf_.sel_buf, gf_.nk_buf, ws_seq_ );
+		MLALatent::expand_out( o_lat, lw.kv_b_proj, mla_heads_out_, lh_, B, stream );
+		Linear::forward( mla_heads_out_, lw.o_proj, attn_out_, stream );
+		if ( ring_ ) ring_->all_reduce( attn_out_, stream );
+		HyperConnection::update( hidden_streams_, attn_out_, mhc_post_, mhc_comb_, H, stream, B );
+		// the MoE: 128 experts, 3 a row
+		sublayer_input( lw.hc_ffn_fn, lw.hc_ffn_base, lw.hc_ffn_scale, lw.post_attn_norm );
+		engine::modules::MoERouter::route_topk( norm_hidden_, lw.router_weights, lw.e_score_bias, state_.d_topk_indices, state_.d_topk_weights, H, c.experts, c.top_k, c.routed_scale,
+			stream, B );
+		if ( lw.has_shared_expert ) {
+			pod::TensorView sh_g = moe_gate_buf_, sh_u = moe_up_buf_, sh_i = moe_inter_buf_;
+			sh_g.shape[1] = sh_u.shape[1] = sh_i.shape[1] = config_.intermediate_size;
+			Linear::forward( norm_hidden_, lw.shared_expert.gate, sh_g, stream );
+			Linear::forward( norm_hidden_, lw.shared_expert.up, sh_u, stream );
+			engine::modules::SwiGLU::forward( sh_g, sh_u, sh_i, stream, c.swiglu_limit );
+			Linear::forward( sh_i, lw.shared_expert.down, moe_expert_out_, stream );
+		}
+		const int local = moe_tp_ ? c.experts : c.experts / config_.tp_size, start = moe_tp_ ? 0 : rank_ * local;
+		engine::modules::MoE::forward( norm_hidden_, lw.moe_weights, state_.d_topk_indices, state_.d_topk_weights, local_moe_out_, start, start + local, state_.moe, c.swiglu_limit, stream );
+		if ( lw.has_shared_expert ) engine::modules::MoERouter::accumulate( local_moe_out_.ptr<backend::half_t>(), moe_expert_out_.ptr<const backend::half_t>(), backend::from_float_half( 1.0f ), B * H, stream );
+		if ( ring_ ) ring_->all_reduce( local_moe_out_, stream );
+		HyperConnection::update( hidden_streams_, local_moe_out_, mhc_post_, mhc_comb_, H, stream, B );
+	}
+	DSV4::hc_collapse_norm( hidden_streams_.ptr<const float>(), gf_.pre[cur], gf_.final_norm.ptr<const backend::half_t>(), gf_.hid.ptr<backend::half_t>(), nullptr, 1.0f, H, c.rms_eps, B, stream );
+}
+
+// The correction of block slot s: h = hid[s] + SwiGLU(norm(hid[s]), norm(previous token's embedding)) + the attention over the target layer's cache (the
+// history selection of the row before the anchor) and the block's keys of slots 0 .. s (relative bias, a sink, a tanh gate per head), then this rank's
+// share of the head's argmax
+void Glm5NextPipeline::dfly2_step( int slot, int pos, int s, int prev_token, int* tok, float* val, backend::stream_t stream ) {
+	using engine::modules::DFly2;
+	using engine::modules::DSA;
+	using engine::modules::DSV4;
+	using engine::modules::Linear;
+	using engine::modules::MLALatent;
+	using engine::modules::RMSNorm;
+	ENGINE_ASSERT( gf_.loaded && s >= 1 && s < gf_.cfg.block_size, "Glm5NextPipeline::dfly2_step: out of range" );
+	backend::set_device( rank_ );
+	const auto& c = gf_.cfg;
+	const int H = config_.hidden_size, t = pos - 1, lsrc = c.attentive_source, mla_idx = c.kv_layers[lsrc] / 4;
+	set_rows( 1 );
+	// the context read's query row sits at position t: a dense history ends there
+	pod::BatchRows br = pod::BatchRows::causal( 1, t, slot );
+	key_hint_ = pos;
+	backend::memcpy_async( d_rows_, &br, br.upload_bytes(), backend::Copy::H2D, stream );
+	embed_tokens( &prev_token, 1, stream );
+	backend::memcpy_async( gf_.prev_emb.data, embed_rows_.data, static_cast<size_t>( H ) * sizeof( backend::half_t ), backend::Copy::D2D, stream );
+	pod::TensorView c0 = pod::make_tensor_2d( gf_.comb.ptr<backend::half_t>(), pod::DType::FP16, 1, H ), c1 = pod::make_tensor_2d( gf_.comb.ptr<backend::half_t>() + H, pod::DType::FP16, 1, H );
+	auto norm_in = [&]( const pod::TensorView& h, const pod::TensorView& e ) {
+		RMSNorm::forward( h, gf_.hidden_norm, c0, c.rms_eps, 0.0f, stream );
+		RMSNorm::forward( e, gf_.embed_norm, c1, c.rms_eps, 0.0f, stream );
+	};
+	auto key_row = [&]( int row ) {
+		Linear::forward( gf_.comb, gf_.kv_in, gf_.ckv, stream );
+		RMSNorm::forward( gf_.ckv, gf_.kv_a_norm, gf_.ckvn, c.rms_eps, 0.0f, stream );
+		backend::memcpy_async( gf_.blk_keys + static_cast<size_t>( row ) * 512, gf_.ckvn.data, 512 * sizeof( backend::half_t ), backend::Copy::D2D, stream );
+	};
+	pod::TensorView hid_s = pod::make_tensor_2d( gf_.hid.ptr<backend::half_t>() + static_cast<size_t>( s ) * H, pod::DType::FP16, 1, H );
+	if ( s == 1 ) {
+		pod::TensorView hid_0 = pod::make_tensor_2d( gf_.hid.ptr<backend::half_t>(), pod::DType::FP16, 1, H );
+		norm_in( hid_0, gf_.a_emb );
+		key_row( 0 );
+	}
+	norm_in( hid_s, gf_.prev_emb );
+	Linear::forward( gf_.comb, gf_.gate_proj, gf_.cg, stream );
+	Linear::forward( gf_.comb, gf_.up_proj, gf_.cu, stream );
+	engine::modules::SwiGLU::forward( gf_.cg, gf_.cu, gf_.ci, stream, 0.0f );
+	Linear::forward( gf_.ci, gf_.down_proj, gf_.cdelta, stream );
+	key_row( s );
+	Linear::forward( gf_.comb, gf_.q_in, gf_.cq, stream );
+	RMSNorm::forward( gf_.cq, gf_.q_a_norm, gf_.cq_n, c.rms_eps, 0.0f, stream );
+	Linear::forward( gf_.cq_n, gf_.q_b, gf_.cqb, stream );
+	MLALatent::absorb_q( gf_.cqb, gf_.kv_b_proj, gf_.cql, lh_, 1, stream );
+	const size_t at = static_cast<size_t>( slot ) * DSV4::WINDOW + t % DSV4::WINDOW;
+	const pod::SlotRef kv_ref{ d_rows_, 0, latent_slot_stride_ };
+	MLALatent::attend( latent_ref(), gf_.cql, gf_.cctx, mla_idx, config_.max_seq, 1, lh_, kv_ref, latent_ws_, key_hint_, stream, gf_.sel_ring[lsrc] + at * DSA::KPAD, gf_.nk_ring[lsrc] + at, ws_seq_ );
+	DFly2::glm_block_attend( gf_.cql.ptr<const backend::half_t>(), gf_.blk_keys, s + 1, s, gf_.rel_bias.ptr<const float>(), gf_.block_sink.ptr<const float>(), lh_, 1.0f / 16.0f,
+		gf_.cblk.ptr<backend::half_t>(), stream );
+	Linear::forward( gf_.comb, gf_.block_gate, gf_.cgate, stream );
+	DFly2::glm_combine( gf_.cctx.ptr<const backend::half_t>(), gf_.cblk.ptr<const backend::half_t>(), gf_.cgate.ptr<const backend::half_t>(), gf_.gate_bias.ptr<const float>(), s, lh_,
+		gf_.cctx.ptr<backend::half_t>(), stream );
+	MLALatent::expand_out( gf_.cctx, gf_.kv_b_proj, mla_heads_out_, lh_, 1, stream );
+	Linear::forward( mla_heads_out_, gf_.o_proj, attn_out_, stream );
+	if ( ring_ ) ring_->all_reduce( attn_out_, stream );
+	backend::memcpy_async( gf_.h_out.data, hid_s.data, static_cast<size_t>( H ) * sizeof( backend::half_t ), backend::Copy::D2D, stream );
+	engine::modules::MoERouter::accumulate( gf_.h_out.ptr<backend::half_t>(), gf_.cdelta.ptr<const backend::half_t>(), backend::from_float_half( 1.0f ), H, stream );
+	engine::modules::MoERouter::accumulate( gf_.h_out.ptr<backend::half_t>(), attn_out_.ptr<const backend::half_t>(), backend::from_float_half( 1.0f ), H, stream );
+	pod::TensorView l1 = pod::make_tensor_2d( logits_.ptr<backend::half_t>(), pod::DType::FP16, 1, lm_shard_cols_ );
+	Linear::forward( gf_.h_out, lm_head_, l1, stream );
+	logits_.shape[0] = 1;
+	last_rows_ = std::max( last_rows_, 1 );
+	sample_local( tok, val, 1, stream );
 }
 
 void Glm5NextPipeline::destroy() {

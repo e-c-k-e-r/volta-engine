@@ -137,4 +137,17 @@ struct DSV4 {
 
 };
 
+// The GLM DFly2 drafter's small kernels (GLM-5.3-Flash-DFly2-B6)
+struct DFly2 {
+	// out_sel[j] = snapshot selection (nk entries; stride kpad) then the block positions pos .. pos + j, out_nk[j] = nk + j + 1; nk < 0 (dense) stays -1
+	static void glm_sel_build( const int* snap_sel, const int* snap_nk, int* out_sel, int* out_nk, int pos, int rows, int kpad, backend::stream_t stream );
+	// the block's gated attention of slot s over keys [n][512] (latent, FP16): q [heads][512] absorbed, logits q . k * scale + bias[head][s - key], per-head sink;
+	// out [heads][512]
+	static void glm_block_attend( const backend::half_t* q, const backend::half_t* keys, int n, int s, const float* bias, const float* sink, int heads, float scale,
+		backend::half_t* out, backend::stream_t stream );
+	// out = ctx + tanh(gate[h] + gate_bias[h][s]) * blk
+	static void glm_combine( const backend::half_t* ctx, const backend::half_t* blk, const backend::half_t* gate, const float* gate_bias, int s, int heads, backend::half_t* out,
+		backend::stream_t stream );
+};
+
 } // namespace engine::modules

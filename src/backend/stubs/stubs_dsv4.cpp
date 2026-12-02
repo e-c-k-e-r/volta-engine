@@ -59,6 +59,21 @@ __attribute__(( weak )) void DSV4::dfly_finish( const backend::half_t*, const ba
 	__builtin_unreachable();
 }
 
+__attribute__(( weak )) void DFly2::glm_sel_build( const int*, const int*, int*, int*, int, int, int, backend::stream_t ) {
+	ENGINE_UNSUPPORTED( "DFly2::glm_sel_build" );
+	__builtin_unreachable();
+}
+
+__attribute__(( weak )) void DFly2::glm_block_attend( const backend::half_t*, const backend::half_t*, int, int, const float*, const float*, int, float, backend::half_t*, backend::stream_t ) {
+	ENGINE_UNSUPPORTED( "DFly2::glm_block_attend" );
+	__builtin_unreachable();
+}
+
+__attribute__(( weak )) void DFly2::glm_combine( const backend::half_t*, const backend::half_t*, const backend::half_t*, const float*, int, int, backend::half_t*, backend::stream_t ) {
+	ENGINE_UNSUPPORTED( "DFly2::glm_combine" );
+	__builtin_unreachable();
+}
+
 __attribute__(( weak )) void DSV4::gate_add( backend::half_t*, const backend::half_t*, const backend::half_t*, const backend::half_t*, int, backend::stream_t ) {
 	ENGINE_UNSUPPORTED( "DSV4::gate_add" );
 	__builtin_unreachable();
