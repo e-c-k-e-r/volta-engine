@@ -201,7 +201,8 @@ SpecResult DSparkRunner::speculate( int slot, int anchor, int pos, float depth_t
 }
 
 bool DSparkRunner::joint() const {
-	return dfly2_ && mc_ != nullptr && !mc_->has_spec_state();
+	// a model with recurrent state (GLM's KDA layers) needs the verify to journal its rows and every round to commit each slot's accepted ones
+	return dfly2_ && mc_ != nullptr && ( !mc_->has_spec_state() || mc_->spec_commit_always() );
 }
 
 int DSparkRunner::joint_max() const {
@@ -209,7 +210,7 @@ int DSparkRunner::joint_max() const {
 }
 
 void DSparkRunner::speculate_joint( int n, const int* slots, const int* anchors, const int* poss, const SamplingParams* const* sps, Rng* const* rngs, SpecResult* out ) {
-	ENGINE_ASSERT( joint() && n >= 1 && n <= pod::MAX_BATCH, "DSparkRunner::speculate_joint: DFly2 rounds on a model without recurrent state only" );
+	ENGINE_ASSERT( joint() && n >= 1 && n <= pod::MAX_BATCH, "DSparkRunner::speculate_joint: DFly2 rounds only, and on a model with recurrent state only with a verify journal" );
 	ModelCluster& mc = *mc_;
 	const float depth = static_cast<float>( runtime::options().spec_depth );
 	const int max_seq = mc.metadata().max_seq_len;
@@ -276,6 +277,8 @@ void DSparkRunner::speculate_joint( int n, const int* slots, const int* anchors,
 		}
 		any_sampled = any_sampled || ( sps[i] != nullptr && sps[i]->host() );
 	}
+	const bool repair = mc.has_spec_state();
+	if ( repair ) mc.set_spec_snapshot( true );
 	mc.forward( vtok, pod::BatchRows::batched( total, vslot, vpos ) );
 	int vpred[pod::MAX_BATCH];
 	Candidates cs[pod::MAX_BATCH];
@@ -328,8 +331,10 @@ void DSparkRunner::speculate_joint( int n, const int* slots, const int* anchors,
 			}
 		}
 		accepted_ += res.accepted;
+		if ( repair ) mc.commit_spec_rows( slots[i], b, b + res.accepted );   // the slot's state is the one after its last accepted row
 		res.next_pos = poss[i] + 1 + res.accepted;
 	}
+	if ( repair ) mc.set_spec_snapshot( false );
 }
 
 } // namespace engine::runtime
