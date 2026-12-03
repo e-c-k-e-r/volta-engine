@@ -73,7 +73,7 @@ int main( int argc, char** argv ) {
 		const auto it = ad.core.find( name );
 		if ( it == ad.core.end() ) { check( false, name, 1 ); continue; }
 		const Lora& l = it->second;
-		for ( int rows : { 1, 5, 64 } ) {
+		for ( int rows : { 1, 5, 16, 17, 64 } ) {
 			std::vector<float> xf( static_cast<size_t>( rows ) * l.in ), yf( static_cast<size_t>( rows ) * l.out ), delta( yf.size() );
 			std::vector<__half> xh( xf.size() ), yh( yf.size() );
 			for ( size_t i = 0; i < xf.size(); ++i ) { xh[i] = __float2half( nd( rng ) ); xf[i] = __half2float( xh[i] ); }
@@ -140,6 +140,42 @@ int main( int argc, char** argv ) {
 			const double e2 = rel( down( df, sp.size() ), cd );
 			check( e2 < 3e-4, "loop_cd (whole row)", e2 );
 		}
+	}
+	if ( argc >= 4 ) {   // decode-sized timings (one row), per call
+		Adapter q;
+		load_qwen4_exp( argv[2], argv[3], 2, q, &err );
+		const int QH = q.hidden, QD = q.stream_dim(), r = q.entry.rank, hc = q.hc;
+		std::vector<float> an( QD ), sp( QD );
+		for ( auto& v : an ) v = nd( rng );
+		for ( auto& v : sp ) v = nd( rng );
+		const EntryPass& e = q.entry.pass[0];
+		const Mixer& mx = q.mixers.at( 16 );
+		float *da = up( an ), *ds = up( sp ), *dout = nullptr, *dA = up( *e.a ), *dB = up( *e.b ), *dgs = up( e.gs_tanh ), *dgm = up( e.gm ), *dns = up( q.entry.norm_s ), *dna = up( q.entry.norm_a ), *scr = nullptr;
+		float *dn = up( mx.norm ), *mA = up( *mx.a ), *mB = up( *mx.b ), *dg = up( mx.gamma[0] ), *dk = up( mx.one_plus_dkappa[0] );
+		CUDA_CHECK( cudaMalloc( &dout, an.size() * sizeof( float ) ) );
+		CUDA_CHECK( cudaMalloc( &scr, Loop::entry_flat_scratch_floats( hc, QH, r ) * sizeof( float ) ) );
+		cudaEvent_t e0, e1;
+		cudaEventCreate( &e0 ); cudaEventCreate( &e1 );
+		auto time = [&]( const char* what, auto&& fn ) {
+			for ( int i = 0; i < 20; ++i ) fn();
+			cudaEventRecord( e0, stream );
+			for ( int i = 0; i < 200; ++i ) fn();
+			cudaEventRecord( e1, stream );
+			cudaEventSynchronize( e1 );
+			float ms = 0;
+			cudaEventElapsedTime( &ms, e0, e1 );
+			std::printf( "   %-34s %7.1f us\n", what, ms * 1000.0 / 200 );
+		};
+		time( "mixer (1 row)", [&]() { Loop::mixer( dout, ds, dn, mA, mB, dg, dk, scr, 1, hc, QH, r, q.eps, stream ); } );
+		time( "entry_flat (1 row)", [&]() { Loop::entry_flat( da, ds, dout, dns, dna, dA, dB, dgs, dgm, scr, 1, hc, QH, r, q.eps, stream ); } );
+		const Lora& l = q.core.at( "layers.16.linear_attn.in_proj_qkv" );
+		std::vector<__half> xh( l.in );
+		for ( auto& v : xh ) v = __float2half( nd( rng ) );
+		std::vector<__half> yh( l.out );
+		__half *lx = up( xh ), *ly = up( yh );
+		float *lA = up( l.a ), *lB = up( l.b_for( 1 ) ), *lscr = nullptr;
+		CUDA_CHECK( cudaMalloc( &lscr, Loop::lora_scratch_floats( 16, l.rank ) * sizeof( float ) ) );
+		time( "lora_add qkv (1 row)", [&]() { Loop::lora_add( reinterpret_cast<const half*>( lx ), lA, lB, reinterpret_cast<half*>( ly ), lscr, 1, l.in, l.rank, l.out, stream ); } );
 	}
 	std::printf( fails ? "%d FAILED\n" : "all passed\n", fails );
 	return fails ? 1 : 0;
