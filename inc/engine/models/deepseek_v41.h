@@ -356,6 +356,8 @@ private:
 	} df_;
 	void dfly_capture( int layer, int rows, backend::stream_t stream );   // calibration of the drafter's experts (dfly2_hessian_dir, route_dump)
 	void dfly_hessian_dump();
+	double dec_eg_ms_ = 0, dec_launch_ms_ = 0;   // spec_profile: host time of the decode forwards' Engram lookups and of the rest up to the graph launch returning
+	long dec_calls_ = 0;
 	static constexpr float kTapScale = 1.0f / 16.0f;   // taps are stored scaled (the stream means pass FP16 at the BOS row); main_norm removes the scale
 	// Prefill truncation (prefill_truncate): layers from trunc_layer_ (the first that reads the shared compressed KV) run only the rows at
 	// positions >= prefill_end_ - trunc_keep_; the earlier rows get that layer's KV-source writes and window entries (attention_kv)

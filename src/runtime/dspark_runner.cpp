@@ -75,6 +75,10 @@ void DSparkRunner::profile_dump() {
 	for ( int i = 0; i < block_ && i < 8 && at < 140; ++i ) at += std::snprintf( line + at, sizeof( line ) - at, " %.2f", att_[i] ? static_cast<double>( hit_[i] ) / att_[i] : 0.0 );
 	LOG_INFO( "DSpark: draft token k accepted given k - 1 were (rate per position):%s\n", line );
 	if ( dfly2_ ) {
+		const auto& t = mc_->dfly2_timing();
+		if ( t.drafts > 0 && t.step_count > 0 )
+			LOG_INFO( "DSpark: DFly2 draft, per draft: backbone %.2f ms, steps %.2f ms (%.2f a step, %.2f steps), merge after each step %.3f ms\n", t.backbone / t.drafts, t.steps / t.drafts,
+				t.steps / t.step_count, static_cast<double>( t.step_count ) / t.drafts, t.merge / t.step_count );
 		char cal[320] = {};
 		int cat = 0;
 		for ( int b = 0; b < 10 && cat < 290; ++b ) if ( calib_n_[b] ) cat += std::snprintf( cal + cat, sizeof( cal ) - cat, " %d0%%:%.2f(%ld)", b, static_cast<double>( calib_hit_[b] ) / calib_n_[b], calib_n_[b] );

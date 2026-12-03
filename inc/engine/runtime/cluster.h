@@ -183,6 +183,9 @@ public:
 	// The block drafter's tokens for the anchor at pos, and each token's softmax probability in conf (1 when the model cannot say). With depth > 0 it stops at the first slot where
 	// the chance that every draft up to it is right (the product of the probabilities) is below depth, and returns how many tokens it kept (0 .. block - 1)
 	int dfly2_draft( int slot, int pos, int anchor, int* drafts, float* conf, float depth );
+	// host time of the draft's parts since the start (ms): the backbone, the slots' steps (device time, ending at each step's sync) and the merge after each
+	struct Dfly2Timing { double backbone = 0, steps = 0, merge = 0; long drafts = 0, step_count = 0; };
+	const Dfly2Timing& dfly2_timing() const { return dfly2_t_; }
 
 	// MTP head steps on all ranks (see ModelPipeline::mtp_step); positions pos0 .. pos0 + count - 1 of `slot`, tokens[j] follows position pos0 + j.
 	void mtp_step( int slot, int pos0, int count, const int* tokens, int hidden_mode, int hist_row0, bool logits_last );
@@ -212,6 +215,7 @@ public:
 	int tp() const { return tp_; }
 
 private:
+	Dfly2Timing dfly2_t_;
 	std::unique_ptr<engine::models::VisionTower> host_vision_;   // vision_cpu: the image encoder on the host CPU
 	bool created_ = false;
 	bool initialized_ = false;

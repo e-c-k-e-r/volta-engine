@@ -398,6 +398,7 @@ DeepseekV41Pipeline::DeepseekV41Pipeline() {
 
 DeepseekV41Pipeline::~DeepseekV41Pipeline() {
 	dfly_hessian_dump();
+	if ( dec_calls_ > 0 ) LOG_INFO( "[RANK %d] decode forwards (%ld): Engram lookups %.3f ms each, the rest up to the launch returning %.3f ms each (Engram phases per forward since the last window log: hashes + page requests %.3f, wait %.3f, gather + dequantize %.3f, upload %.3f)\n", rank_, dec_calls_, dec_eg_ms_ / dec_calls_, dec_launch_ms_ / dec_calls_, eg_.t_ms[0] / dec_calls_, eg_.t_ms[1] / dec_calls_, eg_.t_ms[2] / dec_calls_, eg_.t_ms[3] / dec_calls_ );
 	if ( eg_.fetcher.joinable() ) eg_.fetcher.join();
 	if ( hess_.on() ) hess_.dump( runtime::options().hessian_dir, rank_ );
 	// route counts of this rank's experts since the start (checkpoint ids) to expert_heat_file.r<rank>, for the next run's placement
@@ -2053,11 +2054,19 @@ void DeepseekV41Pipeline::forward( const pod::BatchRows& rows, backend::stream_t
 	cur_rows_ = &rows;
 	trunc_k0_ = trunc_from( rows );
 	ENGINE_ASSERT( trunc_k0_ < m || lm_mode_ == pod::BatchRows::LOGITS_NONE, "DeepseekV41Pipeline::forward: a truncated chunk dropped the row that wants logits" );
+	const auto tf0 = std::chrono::steady_clock::now();
 	sync_image_flags( stream );
 	engram_prepare( rows, stream );
+	const auto tf1 = std::chrono::steady_clock::now();
 	backend::memcpy_async( d_rows_, &rows, rows.upload_bytes(), backend::Copy::H2D, stream );
 	if ( steer_.capturing() ) forward_body( m, stream );   // a probe: the capture list is host state a graph would freeze
 	else graphs_.run( m, stream, [&]( backend::stream_t s ) { forward_body( m, s ); } );
+	if ( m <= pod::MAX_BATCH && runtime::options().spec_profile ) {
+		const auto tf2 = std::chrono::steady_clock::now();
+		dec_eg_ms_ += std::chrono::duration<double, std::milli>( tf1 - tf0 ).count();
+		dec_launch_ms_ += std::chrono::duration<double, std::milli>( tf2 - tf1 ).count();
+		++dec_calls_;
+	}
 }
 
 void DeepseekV41Pipeline::forward_window( const int* tokens, const pod::BatchRows* chunks, int n, backend::stream_t stream ) {
