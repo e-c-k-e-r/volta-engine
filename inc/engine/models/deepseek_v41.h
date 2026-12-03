@@ -209,7 +209,8 @@ private:
 	void ffn( int layer, DeepseekV41LayerWeights& lw, int m, backend::stream_t stream );
 	void ffn_front( DeepseekV41LayerWeights& lw, int m, backend::stream_t stream, int experts = 0, int top_k = 0 );     // mHC collapse, norm, router (the drafter's has fewer experts)
 	void dspark_ingest( int slot, int from, int to, backend::stream_t stream );
-	void engram_hash( const int64_t* toks, int64_t* out ) const;                       // the table rows of one position: out [layers][(ngram - 1) * heads]
+	void engram_hash( const int64_t* toks, int64_t* out ) const;
+	void engram_hint( int slot, int pos, int token );                                  // a drafted token's table pages requested ahead of the verify forward (the history entry is the one that forward writes anyway)                       // the table rows of one position: out [layers][(ngram - 1) * heads]
 	void engram_stage_start( const pod::BatchRows* chunks, int n );                    // rank 0: reads the window's table rows (and the next window's, from the hint) into shared staging
 	void copy_taps( int slot_id, int tokens, char* host, bool to_host, backend::stream_t stream );
 	void embed_raw( const int* token_ids, int count, backend::stream_t stream );

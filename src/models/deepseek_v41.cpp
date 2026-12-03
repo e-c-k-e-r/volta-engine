@@ -1812,6 +1812,30 @@ void DeepseekV41Pipeline::engram_prepare( const pod::BatchRows& rows, backend::s
 	}
 }
 
+// A DFly2 draft step knows the token of one more row of the block: its n-gram's table rows are requested now, while the GPU runs the step, so the verify
+// forward finds the pages resident (the row is written to the history as that forward writes it, so a rejected draft leaves nothing to undo)
+void DeepseekV41Pipeline::engram_hint( int slot, int pos, int token ) {
+	if ( eg_.layers == 0 || eg_.hist.empty() || slot < 0 || slot >= static_cast<int>( eg_.hist.size() ) || pos < 0 || pos >= config_.max_seq ) return;
+	const int N = eg_.ngram, NH = eg_.heads, per = ( N - 1 ) * NH;
+	eg_.hist[slot][pos] = ( token >= 0 && token < eg_.vocab ) ? eg_.token_map[token] : eg_.pad;
+	int64_t toks[8];
+	bool blocked = false;
+	for ( int k = 0; k < N; ++k ) {
+		const int hv = pos - k >= 0 ? eg_.hist[slot][pos - k] : -1;
+		blocked = blocked || hv < 0;
+		toks[k] = blocked ? eg_.pad : hv;
+	}
+	std::vector<int64_t> idx( static_cast<size_t>( eg_.layers ) * per );
+	engram_hash( toks, idx.data() );
+	const uintptr_t pg = static_cast<uintptr_t>( eg_.page );
+	for ( size_t k = 0; k < idx.size(); ++k ) {
+		const int e = static_cast<int>( k / per );
+		const size_t rb = eg_.row_bytes;
+		const uintptr_t w = reinterpret_cast<uintptr_t>( eg_.table[e] + static_cast<size_t>( idx[k] ) * rb );
+		madvise( reinterpret_cast<void*>( w & ~( pg - 1 ) ), ( ( w + rb - 1 ) & ~( pg - 1 ) ) - ( w & ~( pg - 1 ) ) + pg, MADV_WILLNEED );
+	}
+}
+
 // The table rows of one position from its N compressed ids (the rolling hash of the n-grams, one prime and offset per head)
 void DeepseekV41Pipeline::engram_hash( const int64_t* toks, int64_t* out ) const {
 	const int N = eg_.ngram, NH = eg_.heads, per = ( N - 1 ) * NH;
@@ -3344,6 +3368,7 @@ void DeepseekV41Pipeline::dfly2_step( int slot, int pos, int s, int prev_token, 
 	pod::TensorView l1 = view( logits_, 0, 1, lm_shard_cols_ );
 	Linear::forward( df_.h_out, lm_head_, l1, stream );
 	last_rows_ = std::max( last_rows_, 1 );
+	engram_hint( slot, pos + s - 1, prev_token );   // while the GPU runs this step
 	sample_local( tok, val, 1, stream );
 	if ( part != nullptr ) lse_local( part, 1, stream );
 }
