@@ -137,6 +137,7 @@ set(ENGINE_HOST_SOURCES
 	src/loader/gguf_dsv41.cpp
 	src/loader/gguf_types.cpp
 	src/loader/nvfp4.cpp
+	src/loader/loop_adapter.cpp
 	src/loader/tokenizer.cpp
 	src/video/h3_vae_config.cpp
 	src/video/h3_image.cpp
@@ -864,6 +865,10 @@ set_target_properties(test_cpu_forward PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PR
 add_executable(test_dfly2_config tests/2_parity/test_dfly2_config.cpp)
 target_link_libraries(test_dfly2_config PRIVATE engine_kernels)
 set_target_properties(test_dfly2_config PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
+
+add_executable(test_loop_adapter tests/2_parity/test_loop_adapter.cpp)
+target_link_libraries(test_loop_adapter PRIVATE engine_kernels)
+set_target_properties(test_loop_adapter PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
 
 add_executable(bench_spec tests/3_bench/bench_spec.cpp)
 target_link_libraries(bench_spec PRIVATE engine_kernels)
