@@ -26,13 +26,14 @@ struct LoopLora {
 
 struct Loop {
 	static constexpr int kEntryTile = 32;   // rows an entry launch group handles at once
-	static size_t lora_scratch_floats( int rows, int rank ) { return static_cast<size_t>( rows ) * rank; }
-	static size_t entry_scratch_floats( int hidden, int rank ) { return static_cast<size_t>( kEntryTile ) * 4 * ( 2 * static_cast<size_t>( hidden ) + rank ); }
+	static constexpr int kPartialRows = 1024;   // rows of rank floats the k-split partial sums of a skinny product may take (after its result rows)
+	static size_t lora_scratch_floats( int rows, int rank ) { return static_cast<size_t>( rows + kPartialRows ) * rank; }
+	static size_t entry_scratch_floats( int hidden, int rank ) { return static_cast<size_t>( kEntryTile ) * 4 * ( 2 * static_cast<size_t>( hidden ) + rank ) + static_cast<size_t>( kPartialRows ) * rank; }
 
 	static void lora_add( const backend::half_t* x, const float* a, const float* b, backend::half_t* y, float* scratch, int rows, int in, int rank, int out, backend::stream_t stream );
 	static void entry( const float* anchor, const float* s_prev, float* out, const float* a, const float* b, const float* gs_tanh, const float* gm, float* scratch, int rows,
 		int hidden, int rank, float eps, backend::stream_t stream );
-	static size_t entry_flat_scratch_floats( int hc, int hidden, int rank ) { return static_cast<size_t>( kEntryTile ) * ( 2 * static_cast<size_t>( hc ) * hidden + rank ); }
+	static size_t entry_flat_scratch_floats( int hc, int hidden, int rank ) { return static_cast<size_t>( kEntryTile ) * ( 2 * static_cast<size_t>( hc ) * hidden + rank ) + static_cast<size_t>( kPartialRows ) * rank; }
 	static void entry_flat( const float* anchor, const float* s_prev, float* out, const float* norm_s, const float* norm_a, const float* a, const float* b, const float* gs_tanh,
 		const float* gm, float* scratch, int rows, int hc, int hidden, int rank, float eps, backend::stream_t stream );
 	static void mixer( float* x, const float* m_src, const float* norm, const float* a, const float* b, const float* gamma, const float* one_plus_dkappa, float* scratch, int rows,

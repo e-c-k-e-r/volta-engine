@@ -10,18 +10,21 @@ namespace {
 
 constexpr int kRT = 4;   // rows a skinny_mm block accumulates at once
 
-// T[M, N] = X[M, K] @ W[K, N] (N <= 128, W row stride ldw): one block per kRT rows, 256 threads laid out as (k slice) x (output column); the slices'
-// partial sums meet in shared memory. X is fp16 or fp32, the accumulation fp32.
+// T[M, N] = X[M, K] @ W[K, N] (N <= 128, W row stride ldw): grid (row tiles of kRT, k splits), 256 threads laid out as (k slice) x (output column); the slices'
+// partial sums meet in shared memory. X is fp16 or fp32, the accumulation fp32. With k splits the block writes its partial rows to t + split * M * N and
+// skinny_reduce sums them in split order (decode-sized M would otherwise leave one block reading the whole weight)
 template<typename TX>
 __global__ __launch_bounds__( 256 )
-void skinny_mm_kernel( const TX* __restrict__ x, const float* __restrict__ w, float* __restrict__ t, int M, int K, int N, int ldw, int np ) {
+void skinny_mm_kernel( const TX* __restrict__ x, const float* __restrict__ w, float* __restrict__ t, int M, int K, int N, int ldw, int np, int kchunk ) {
 	extern __shared__ float part[];   // [slices][kRT][np]
 	const int slices = 256 / np;
 	const int n = threadIdx.x % np, ks = threadIdx.x / np;
 	const int row0 = blockIdx.x * kRT;
+	const int k0 = blockIdx.y * kchunk, k1 = min( K, k0 + kchunk );
+	t += static_cast<size_t>( blockIdx.y ) * M * N;
 	float acc[kRT] = {};
 	if ( n < N ) {
-		for ( int k = ks; k < K; k += slices ) {
+		for ( int k = k0 + ks; k < k1; k += slices ) {
 			const float wv = w[static_cast<size_t>( k ) * ldw + n];
 			#pragma unroll
 			for ( int r = 0; r < kRT; ++r )
@@ -41,12 +44,32 @@ void skinny_mm_kernel( const TX* __restrict__ x, const float* __restrict__ w, fl
 	}
 }
 
+__global__ void skinny_reduce_kernel( const float* __restrict__ part, float* __restrict__ t, int count, int splits ) {
+	const int i = blockIdx.x * blockDim.x + threadIdx.x;
+	if ( i >= count ) return;
+	float s = 0.0f;
+	for ( int q = 0; q < splits; ++q ) s += part[static_cast<size_t>( q ) * count + i];
+	t[i] = s;
+}
+
+// scratch_part: room for Loop::kPartialRows rows of N floats (the splits' partial sums), t: M x N
 template<typename TX>
-void skinny_mm( const TX* x, const float* w, float* t, int M, int K, int N, int ldw, cudaStream_t stream ) {
+void skinny_mm( const TX* x, const float* w, float* t, float* scratch_part, int M, int K, int N, int ldw, cudaStream_t stream ) {
 	int np = 16;
 	while ( np < N ) np <<= 1;
 	const int slices = 256 / np;
-	skinny_mm_kernel<TX><<<( M + kRT - 1 ) / kRT, 256, static_cast<size_t>( slices ) * kRT * np * sizeof( float ), stream>>>( x, w, t, M, K, N, ldw, np );
+	const int tiles = ( M + kRT - 1 ) / kRT;
+	int splits = std::max( 1, 160 / tiles );
+	splits = std::min( { splits, std::max( 1, K / 256 ), std::max( 1, Loop::kPartialRows / M ) } );
+	const int kchunk = ( K + splits - 1 ) / splits;
+	splits = ( K + kchunk - 1 ) / kchunk;
+	const size_t smem = static_cast<size_t>( slices ) * kRT * np * sizeof( float );
+	if ( splits == 1 ) {
+		skinny_mm_kernel<TX><<<dim3( tiles, 1 ), 256, smem, stream>>>( x, w, t, M, K, N, ldw, np, kchunk );
+		return;
+	}
+	skinny_mm_kernel<TX><<<dim3( tiles, splits ), 256, smem, stream>>>( x, w, scratch_part, M, K, N, ldw, np, kchunk );
+	skinny_reduce_kernel<<<( M * N + 255 ) / 256, 256, 0, stream>>>( scratch_part, t, M * N, splits );
 }
 
 // y[r, o] = half( y + half( sum_j t[r, j] * b[j, o] ) ), grid (ceil(out / 256), rows)
@@ -185,28 +208,25 @@ void mixer_norm_kernel( const float* __restrict__ m, const float* __restrict__ w
 	for ( int i = threadIdx.x; i < hidden; i += blockDim.x ) o[i] = x[i] * inv * ( 1.0f + w[s * hidden + i] );
 }
 
-// x = opk * x + gamma * delta, in place; grid (rows, hc)
+// x = opk * x + gamma * delta, in place; grid (rows, ceil(hc * hidden / 256)): one output element a thread (the weight read is coalesced and spread over many blocks)
 __global__ __launch_bounds__( 256 )
-void mixer_out_kernel( float* __restrict__ x, const float* __restrict__ t, const float* __restrict__ b, const float* __restrict__ gamma, const float* __restrict__ opk, int hc, int hidden,
-	int rank ) {
+void mixer_out_kernel( float* __restrict__ x, const float* __restrict__ t, const float* __restrict__ b, const float* __restrict__ gamma, const float* __restrict__ opk, int D, int rank ) {
 	__shared__ float tr[128];
-	const int r = blockIdx.x, s = blockIdx.y;
-	const size_t D = static_cast<size_t>( hc ) * hidden;
+	const int r = blockIdx.x;
 	if ( threadIdx.x < rank ) tr[threadIdx.x] = t[static_cast<size_t>( r ) * rank + threadIdx.x];
 	__syncthreads();
-	for ( int i = threadIdx.x; i < hidden; i += blockDim.x ) {
-		const size_t g = static_cast<size_t>( s ) * hidden + i;
-		float d = 0.0f;
-		for ( int j = 0; j < rank; ++j ) d += tr[j] * b[static_cast<size_t>( j ) * D + g];
-		float* p = x + r * D + g;
-		*p = opk[g] * *p + gamma[g] * d;
-	}
+	const int g = blockIdx.y * blockDim.x + threadIdx.x;
+	if ( g >= D ) return;
+	float d = 0.0f;
+	for ( int j = 0; j < rank; ++j ) d += tr[j] * b[static_cast<size_t>( j ) * D + g];
+	float* p = x + static_cast<size_t>( r ) * D + g;
+	*p = opk[g] * *p + gamma[g] * d;
 }
 
 } // namespace
 
 void Loop::lora_add( const half* x, const float* a, const float* b, half* y, float* scratch, int rows, int in, int rank, int out, cudaStream_t stream ) {
-	skinny_mm<half>( x, a, scratch, rows, in, rank, rank, stream );
+	skinny_mm<half>( x, a, scratch, scratch + static_cast<size_t>( rows ) * rank, rows, in, rank, rank, stream );
 	lora_out_kernel<<<dim3( ( out + 255 ) / 256, rows ), 256, 0, stream>>>( scratch, b, y, rank, out );
 }
 
@@ -218,7 +238,7 @@ void Loop::entry( const float* anchor, const float* s_prev, float* out, const fl
 		const int n = std::min( kEntryTile, rows - r0 );
 		const size_t off = static_cast<size_t>( r0 ) * 4 * hidden;
 		entry_norm_kernel<<<dim3( n, 4 ), 256, 0, stream>>>( anchor + off, s_prev + off, cat, hidden, eps );
-		skinny_mm<float>( cat, a, t, n * 4, 2 * hidden, rank, rank, stream );
+		skinny_mm<float>( cat, a, t, t + static_cast<size_t>( n ) * 4 * rank, n * 4, 2 * hidden, rank, rank, stream );
 		entry_out_kernel<<<dim3( n, 4 ), 256, 0, stream>>>( anchor + off, cat, t, b, gs_tanh, gm, out + off, hidden, rank, eps );
 	}
 }
@@ -231,7 +251,7 @@ void Loop::entry_flat( const float* anchor, const float* s_prev, float* out, con
 	for ( int r0 = 0; r0 < rows; r0 += kEntryTile ) {
 		const int n = std::min( kEntryTile, rows - r0 );
 		entry_flat_norm_kernel<<<dim3( n, hc ), 256, 0, stream>>>( anchor + r0 * D, s_prev + r0 * D, norm_s, norm_a, cat, hc, hidden, eps );
-		skinny_mm<float>( cat, a, t, n, static_cast<int>( 2 * D ), rank, rank, stream );
+		skinny_mm<float>( cat, a, t, t + static_cast<size_t>( n ) * rank, n, static_cast<int>( 2 * D ), rank, rank, stream );
 		entry_flat_out_kernel<<<dim3( n, hc ), 256, 0, stream>>>( anchor + r0 * D, cat, t, b, gs_tanh, gm, out + r0 * D, hc, hidden, rank, eps );
 	}
 }
@@ -244,8 +264,8 @@ void Loop::mixer( float* x, const float* m_src, const float* norm, const float* 
 	for ( int r0 = 0; r0 < rows; r0 += kEntryTile ) {
 		const int n = std::min( kEntryTile, rows - r0 );
 		mixer_norm_kernel<<<dim3( n, hc ), 256, 0, stream>>>( m_src + r0 * D, norm, u, hc, hidden, eps );
-		skinny_mm<float>( u, a, t, n, static_cast<int>( D ), rank, rank, stream );
-		mixer_out_kernel<<<dim3( n, hc ), 256, 0, stream>>>( x + r0 * D, t, b, gamma, one_plus_dkappa, hc, hidden, rank );
+		skinny_mm<float>( u, a, t, t + static_cast<size_t>( n ) * rank, n, static_cast<int>( D ), rank, rank, stream );
+		mixer_out_kernel<<<dim3( n, static_cast<unsigned>( ( D + 255 ) / 256 ) ), 256, 0, stream>>>( x + r0 * D, t, b, gamma, one_plus_dkappa, static_cast<int>( D ), rank );
 	}
 }
 
