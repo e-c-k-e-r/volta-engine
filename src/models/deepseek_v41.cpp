@@ -1,4 +1,5 @@
 #include "engine/models/deepseek_v41.h"
+#include "engine/modules/loop.h"
 #include "engine/models/config_check.h"
 #include "engine/core/log.h"
 #include "engine/runtime/options.h"
@@ -524,6 +525,7 @@ bool DeepseekV41Pipeline::init( int device_id, pod::MemoryArena& arena, engine::
 	if ( rank_ == 0 && !runtime::options().kv_format.empty() ) LOG_WARN( "[deepseek_v41] kv_format ignored: the caches keep the checkpoint's FP8 / FP4 codes\n" );
 	ds_.enabled = runtime::options().speculator == "dspark";
 	win_layers_ = L + ( ds_.enabled ? ds_.blocks : 0 );   // the drafter's blocks keep the main-KV rows of the window in the layers after the trunk's
+	loop_init( arena );   // a looped core adds the extra passes' window rows after those
 	win_slot_stride_ = static_cast<size_t>( win_layers_ ) * DSV4::RING * DSV4::WIN_ROW;
 	win_ring_ = dev_alloc<uint8_t>( arena, S * win_slot_stride_ );
 	cring_slot_stride_ = static_cast<size_t>( DSV4::RING ) * DSV4::HD;
@@ -600,7 +602,7 @@ bool DeepseekV41Pipeline::init( int device_id, pod::MemoryArena& arena, engine::
 	// prefill truncation: from the first layer that reads the shared compressed KV of a ratio-1 source on, nothing a later row needs comes from an
 	// earlier row except that source's KV and index keys and each layer's window; it needs no KV source and no Engram layer after that layer
 	// (a calibration capture or a route dump needs every row in every layer)
-	if ( runtime::options().prefill_truncate != 0 && runtime::options().hessian_dir.empty() && runtime::options().route_dump.empty() ) {
+	if ( runtime::options().prefill_truncate != 0 && runtime::options().hessian_dir.empty() && runtime::options().route_dump.empty() && !loop_.on ) {
 		const auto& cr = config_.compress_ratios;
 		int b = -1;
 		for ( int l = 0; l < config_.num_layers && b < 0; ++l ) if ( cr[l] == 1 ) b = l;
@@ -1033,6 +1035,7 @@ bool DeepseekV41Pipeline::load_weights( const char* model_dir, backend::stream_t
 			lw.sh_down = lin( p + "ffn.shared_experts.w2", 4, si, 1.0f / kOutScale, s0 * span, sn * span );
 			need( lw.sh_gate.is_valid() && lw.sh_up.is_valid() && lw.sh_down.is_valid(), p + "shared expert" );
 			lw.sh_cols = sn * span;
+			lw.sh_col0 = s0 * span;
 			need( lw.sh_gate.type != pod::QuantType::TRELLIS || static_cast<int>( lw.sh_gate.w2.numel() ) == lw.sh_cols, p + "shared expert width" );
 		}
 		took( kShared );
@@ -1089,6 +1092,7 @@ bool DeepseekV41Pipeline::load_weights( const char* model_dir, backend::stream_t
 			"routers %.0f, shared expert %.0f, Engram projections %.0f, norms + hyper-connections %.0f, FP8 scratch %.0f\n", rank_, dense_bytes_ / M, wb[kHead] / M, wb[kAttnRep] / M,
 			wb[kAttnSlice] / M, wb[kCompIdx] / M, wb[kRouter] / M, wb[kShared] / M, wb[kEngram] / M, wb[kNorms] / M, ( arena.offset_bytes - wmark ) / M );
 	}
+	if ( missing == 0 && loop_.on ) loop_upload( stream );
 	backend::stream_sync( stream );
 	weights_loaded_ = missing == 0;
 	if ( !weights_loaded_ || defer_experts_ ) return weights_loaded_;
@@ -2350,8 +2354,18 @@ void DeepseekV41Pipeline::forward_body( int m, backend::stream_t stream ) {
 	DSV4::hc_identity_pre( pre_[0], m, stream );
 	pre_cur_ = 0;
 	const int k0 = trunc_k0_;
+	lora_ = nullptr;
+	win_layer_ = -1;
 	for ( int l = 0; l < config_.num_layers; ++l ) {
 		auto& lw = layers_[l];
+		if ( loop_.on ) {
+			if ( l == loop_.core0 ) {
+				core_passes( m, stream );
+				l = loop_.core1 - 1;
+				continue;
+			}
+			lora_ = loop_.passes > 1 && l >= loop_.core1 ? &loop_.coda[l - loop_.core1] : nullptr;
+		}
 		if ( l == trunc_layer_ && k0 > 0 ) {
 			// prefill truncation: the rows before the kept tail stop here, after writing what the kept rows read of this layer
 			upload_sub_rows( *cur_rows_, 0, k0, stream );
@@ -2376,6 +2390,7 @@ void DeepseekV41Pipeline::forward_body( int m, backend::stream_t stream ) {
 		steer_layer( l, m, stream );
 		trace( l, m, stream );
 	}
+	lora_ = nullptr;
 	forward_head( m, stream );
 	if ( k0 > 0 ) {
 		shift_rows( -k0 );
@@ -2499,6 +2514,10 @@ void DeepseekV41Pipeline::attention( int layer, DeepseekV41LayerWeights& lw, int
 		comp_done = n > 2 && lin_trellis_multi( norm_x_, n, w, o, stream );
 		if ( !comp_done ) lin_fwd2( norm_x_, lw.wq_a, qr_, lw.wkv, kv_, fp8_scratch_, stream );
 	}
+	if ( lora_ ) {
+		lora_site( lora_->wq_a, norm_x_, qr_, m, stream );
+		lora_site( lora_->wkv, norm_x_, kv_, m, stream );
+	}
 	RMSNorm::forward( qr_, lw.q_norm, qr_n_, eps, 0.0f, stream );
 	hess_.accumulate( layer, 4, qr_n_.data, static_cast<int>( qr_n_.shape[1] ), m, stream );
 	// the queries' up-projection and an index source's (both of qr_n)
@@ -2509,10 +2528,12 @@ void DeepseekV41Pipeline::attention( int layer, DeepseekV41LayerWeights& lw, int
 		idx_q_done = lin_trellis_multi( qr_n_, 2, w, o, stream );
 	}
 	if ( !idx_q_done ) lin_fwd( qr_n_, lw.wq_b, q_, fp8_scratch_, stream );
+	if ( lora_ ) lora_site( lora_->wq_b, qr_n_, q_, m, stream );
 	RMSNorm::forward( kv_, lw.kv_norm, kv_n_, eps, 0.0f, stream );
 	trace_tensor( 3000 + layer, kv_n_, m, DSV4::HD, stream );
 	trace_tensor( 6000 + layer, q_, m, lh_ * DSV4::HD, stream );
-	DSV4::window_store( kv_n_.ptr<const backend::half_t>(), win_ring_, rope, layer, m, d_rows_, win_slot_stride_, stream );
+	const int wl = win_layer_ >= 0 ? win_layer_ : layer;   // a looped core's extra pass keeps its own window rows
+	DSV4::window_store( kv_n_.ptr<const backend::half_t>(), win_ring_, rope, wl, m, d_rows_, win_slot_stride_, stream );
 	const uint8_t* comp = nullptr;
 	if ( lw.ratio > 0 ) {
 		const int s = lw.kv_src;
@@ -2540,7 +2561,7 @@ void DeepseekV41Pipeline::attention( int layer, DeepseekV41LayerWeights& lw, int
 		}
 		comp = comp_kv_[s];
 	}
-	DSV4::attend( q_.ptr<const backend::half_t>(), win_ring_, comp, idx_sel_, idx_nsel_, lw.sink.ptr<const float>(), rope, o_g_.ptr<backend::half_t>(), lh_, layer, m, d_rows_,
+	DSV4::attend( q_.ptr<const backend::half_t>(), win_ring_, comp, idx_sel_, idx_nsel_, lw.sink.ptr<const float>(), rope, o_g_.ptr<backend::half_t>(), lh_, wl, m, d_rows_,
 		win_slot_stride_, lw.ratio > 0 ? comp_pool_of( lw.kv_src ) : DSPool{}, m <= pod::MAX_BATCH ? attend_ws_ : nullptr, stream, layer > trunc_layer_ ? win_floor_ : 0 );
 	const int G = DSV4::GROUP_HEADS * DSV4::HD, O = config_.o_lora_rank;
 	if ( hess_.on() )
@@ -2564,9 +2585,12 @@ void DeepseekV41Pipeline::attention( int layer, DeepseekV41LayerWeights& lw, int
 			}
 		}
 	}
+	if ( lora_ )
+		for ( int g = 0; g < gl_; ++g ) lora_site( lora_->wo_a[g], view( o_g_, static_cast<size_t>( g ) * m * G, m, G ), view( woa_out_, static_cast<size_t>( g ) * m * O, m, O ), m, stream );
 	DSV4::concat_groups( woa_out_.ptr<const backend::half_t>(), woa_cat_.ptr<backend::half_t>(), gl_, O, m, stream );
 	hess_.accumulate( layer, 2, woa_cat_.data, gl_ * O, m, stream );
 	lin_fwd( woa_cat_, lw.wo_b, attn_out_, fp8_scratch_, stream );
+	if ( lora_ ) lora_site( lora_->wo_b, woa_cat_, attn_out_, m, stream );
 	trace_tensor( 7000 + layer, o_g_, m, gl_ * DSV4::GROUP_HEADS * DSV4::HD, stream );
 	reduce_update( attn_out_, m, stream, 2000 + layer );
 }
@@ -2762,9 +2786,14 @@ void DeepseekV41Pipeline::ffn_back( DeepseekV41LayerWeights& lw, int m, backend:
 	if ( lw.sh_cols > 0 ) {
 		pod::TensorView g = view( sh_g_, 0, sh_g_.shape[0], lw.sh_cols ), u = view( sh_u_, 0, sh_u_.shape[0], lw.sh_cols ), i = view( sh_i_, 0, sh_i_.shape[0], lw.sh_cols );
 		lin_fwd2( norm_x_, lw.sh_gate, g, lw.sh_up, u, fp8_scratch_, stream );
+		if ( lora_ ) {
+			lora_site( lora_->w1, norm_x_, g, m, stream );
+			lora_site( lora_->w3, norm_x_, u, m, stream );
+		}
 		engine::modules::SwiGLU::forward( g, u, i, stream, config_.swiglu_limit );
 		hess_.accumulate( static_cast<int>( &lw - layers_.data() ), 3, i.data, lw.sh_cols, m, stream );
 		lin_fwd( i, lw.sh_down, sh_out_, fp8_scratch_, stream );
+		if ( lora_ ) lora_site( lora_->w2, i, sh_out_, m, stream );
 		engine::modules::MoERouter::accumulate( moe_out_.ptr<backend::half_t>(), sh_out_.ptr<const backend::half_t>(), backend::from_float_half( 1.0f ), m * H, stream );
 	}
 }
@@ -2783,6 +2812,138 @@ void DeepseekV41Pipeline::reduce_update( pod::TensorView& y, int m, backend::str
 	if ( ring_ ) ring_->all_reduce( y, stream );
 	if ( trace_tag >= 0 ) trace_tensor( trace_tag, y, m, config_.hidden_size, stream );
 	engine::modules::HyperConnection::update( streams_, y, mhc_post_, mhc_comb_, config_.hidden_size, stream, m );
+}
+
+// ---- Looped core (loop_dir) ---------------------------------------------------------------------------------------------------------------
+
+void DeepseekV41Pipeline::loop_init( pod::MemoryArena& arena ) {
+	const std::string& dir = runtime::options().loop_dir;
+	if ( dir.empty() ) return;
+	const int T = std::max( 1, runtime::options().loop_passes );
+	auto ad = std::make_unique<engine::loop::Adapter>();
+	std::string err;
+	ENGINE_ASSERT( engine::loop::load_deepseek_v41( dir, T, *ad, &err ), ( "DeepseekV41Pipeline: loop_dir: " + err ).c_str() );
+	const int H = config_.hidden_size, R = pod::MAX_ROWS;
+	ENGINE_ASSERT( ad->hidden == H && ad->hc == 4 && ad->core_end <= config_.num_layers, "DeepseekV41Pipeline: the loop adapter does not fit this model" );
+	ENGINE_ASSERT( !ds_.enabled && runtime::options().prefill_window <= 0 && ( config_.engram_layers.empty() || *std::max_element( config_.engram_layers.begin(), config_.engram_layers.end() ) < ad->core_start ),
+		"DeepseekV41Pipeline: a looped core runs without speculation and window prefill (and the Engram layers before it)" );
+	loop_.on = true;
+	loop_.passes = T;
+	loop_.core0 = ad->core_start;
+	loop_.core1 = ad->core_end;
+	loop_.cd_omega = static_cast<float>( runtime::options().loop_cd_omega );
+	loop_.win0 = win_layers_;
+	loop_.entry_rank = ad->entry.rank;
+	win_layers_ += ( T - 1 ) * ( loop_.core1 - loop_.core0 );
+	const size_t n = static_cast<size_t>( R ) * 4 * H;
+	if ( T > 1 ) {
+		loop_.anchor = dev_alloc<float>( arena, n, false );
+		loop_.sprev = dev_alloc<float>( arena, n, false );
+		loop_.anchor_pre = dev_alloc<float>( arena, static_cast<size_t>( R ) * 4, false );
+		loop_.entry_scratch = dev_alloc<float>( arena, engine::modules::Loop::entry_scratch_floats( H, ad->entry.rank ), false );
+	}
+	loop_.lora_scratch = dev_alloc<float>( arena, engine::modules::Loop::lora_scratch_floats( R, 128 ), false );
+	loop_.host = std::move( ad );
+	if ( rank_ == 0 )
+		LOG_INFO( "[loop] core layers %d-%d x %d passes (%s): window rows for %d extra layers, %.0f MiB of stream buffers\n", loop_.core0, loop_.core1 - 1, T, dir.c_str(),
+			( T - 1 ) * ( loop_.core1 - loop_.core0 ), T > 1 ? 2.0 * n * sizeof( float ) / 1048576.0 : 0.0 );
+}
+
+// The adapter's tensors on the device, this rank's slices of the sharded sites (wq_b by heads, wo_a by groups, wo_b by input rows, the shared expert by its columns)
+void DeepseekV41Pipeline::loop_upload( backend::stream_t stream ) {
+	using engine::loop::Lora;
+	const auto& ad = *loop_.host;
+	const int H = config_.hidden_size, O = config_.o_lora_rank, hd = DSV4::HD;
+	auto up = [&]( const std::vector<float>& v ) {
+		float* d = dev_alloc<float>( *arena_, v.size(), false );
+		backend::memcpy_sync( d, v.data(), v.size() * sizeof( float ), backend::Copy::H2D );
+		return static_cast<const float*>( d );
+	};
+	// rows [a0, a0 + an) of A, columns [b0, b0 + bn) of B times bs
+	auto slice = [&]( const Lora& l, int a0, int an, int b0, int bn, float bs ) {
+		LoopLora o;
+		if ( an < 0 ) an = l.in;
+		if ( bn < 0 ) bn = l.out;
+		const std::vector<float> a( l.a.begin() + static_cast<size_t>( a0 ) * l.rank, l.a.begin() + static_cast<size_t>( a0 + an ) * l.rank );
+		const std::vector<float>& bf = l.b_for( 1 );
+		std::vector<float> b( static_cast<size_t>( l.rank ) * bn );
+		for ( int j = 0; j < l.rank; ++j )
+			for ( int c = 0; c < bn; ++c ) b[static_cast<size_t>( j ) * bn + c] = bf[static_cast<size_t>( j ) * l.out + b0 + c] * bs;
+		o.a = up( a ); o.b = up( b ); o.in = an; o.rank = l.rank; o.out = bn;
+		return o;
+	};
+	auto build = [&]( const std::map<std::string, Lora>& sites, int layer ) {
+		LoopLayerLora w;
+		auto find = [&]( const std::string& sub ) -> const Lora* {
+			const auto it = sites.find( "layers." + std::to_string( layer ) + "." + sub );
+			return it == sites.end() ? nullptr : &it->second;
+		};
+		const auto& lw = layers_[layer];
+		const float inv_scale = 1.0f / kOutScale;   // wo_b and the shared expert's down projection output the sublayer divided by kOutScale
+		if ( const Lora* l = find( "attn.linears.wq_a" ) ) w.wq_a = slice( *l, 0, -1, 0, -1, 1.0f );
+		if ( const Lora* l = find( "attn.linears.wkv" ) ) w.wkv = slice( *l, 0, -1, 0, -1, 1.0f );
+		if ( const Lora* l = find( "attn.linears.wq_b" ) ) w.wq_b = slice( *l, 0, -1, rank_ * lh_ * hd, lh_ * hd, 1.0f );
+		if ( const Lora* l = find( "attn.linears.wo_b" ) ) w.wo_b = slice( *l, rank_ * gl_ * O, gl_ * O, 0, -1, inv_scale );
+		for ( int g = 0; g < gl_; ++g ) {
+			const Lora* l = find( "attn.linears.wo_a.g" + std::to_string( rank_ * gl_ + g ) );
+			ENGINE_ASSERT( l != nullptr, "DeepseekV41Pipeline::loop_upload: a wo_a group has no LoRA" );
+			w.wo_a.push_back( slice( *l, 0, -1, 0, -1, 1.0f ) );
+		}
+		if ( lw.sh_cols > 0 ) {
+			if ( const Lora* l = find( "ffn.shared_experts.w1" ) ) w.w1 = slice( *l, 0, -1, lw.sh_col0, lw.sh_cols, 1.0f );
+			if ( const Lora* l = find( "ffn.shared_experts.w3" ) ) w.w3 = slice( *l, 0, -1, lw.sh_col0, lw.sh_cols, 1.0f );
+			if ( const Lora* l = find( "ffn.shared_experts.w2" ) ) w.w2 = slice( *l, lw.sh_col0, lw.sh_cols, 0, -1, inv_scale );
+		}
+		return w;
+	};
+	for ( int l = loop_.core0; l < loop_.core1; ++l ) loop_.core.push_back( loop_.passes > 1 ? build( ad.core, l ) : LoopLayerLora{} );
+	for ( int l = loop_.core1; l < config_.num_layers; ++l ) loop_.coda.push_back( loop_.passes > 1 ? build( ad.coda, l ) : LoopLayerLora{} );
+	for ( const auto& e : ad.entry.pass ) {
+		LoopState::Entry en;
+		en.a = up( *e.a ); en.b = up( *e.b ); en.gs = up( e.gs_tanh ); en.gm = up( e.gm );
+		loop_.entry.push_back( en );
+	}
+	loop_.host.reset();
+	if ( rank_ == 0 ) LOG_INFO( "[loop] adapter on the device: %d core and %d coda layers of LoRAs, %zu entries\n", loop_.core1 - loop_.core0, config_.num_layers - loop_.core1, loop_.entry.size() );
+}
+
+void DeepseekV41Pipeline::lora_site( const LoopLora& l, const pod::TensorView& x, pod::TensorView y, int m, backend::stream_t stream ) {
+	if ( !l.valid() ) return;
+	ENGINE_ASSERT( static_cast<int>( x.shape[1] ) == l.in && static_cast<int>( y.shape[1] ) == l.out, "DeepseekV41Pipeline::lora_site: shape mismatch" );
+	engine::modules::Loop::lora_add( x.ptr<const backend::half_t>(), l.a, l.b, y.ptr<backend::half_t>(), loop_.lora_scratch, m, l.in, l.rank, l.out, stream );
+}
+
+// The looped layers: pass 0 as the stock model, then each extra pass from the workspace entry of the anchor and the previous pass's exit
+void DeepseekV41Pipeline::core_passes( int m, backend::stream_t stream ) {
+	const int H = config_.hidden_size, nc = loop_.core1 - loop_.core0;
+	const size_t stream_bytes = static_cast<size_t>( m ) * 4 * H * sizeof( float ), pre_bytes = static_cast<size_t>( m ) * 4 * sizeof( float );
+	const int cur0 = pre_cur_;
+	if ( loop_.passes > 1 ) {
+		backend::memcpy_async( loop_.anchor, streams_.data, stream_bytes, backend::Copy::D2D, stream );
+		backend::memcpy_async( loop_.anchor_pre, pre_[cur0], pre_bytes, backend::Copy::D2D, stream );
+	}
+	for ( int p = 0; p < loop_.passes; ++p ) {
+		if ( p > 0 ) {
+			const auto& e = loop_.entry[std::min( p, static_cast<int>( loop_.entry.size() ) ) - 1];
+			engine::modules::Loop::entry( loop_.anchor, loop_.sprev, streams_.ptr<float>(), e.a, e.b, e.gs, e.gm, loop_.entry_scratch, m, H, loop_.entry_rank, config_.norm_eps, stream );
+			pre_cur_ = cur0;
+			backend::memcpy_async( pre_[cur0], loop_.anchor_pre, pre_bytes, backend::Copy::D2D, stream );
+		}
+		for ( int l = loop_.core0; l < loop_.core1; ++l ) {
+			auto& lw = layers_[l];
+			lora_ = p > 0 ? &loop_.core[l - loop_.core0] : nullptr;
+			win_layer_ = p > 0 ? loop_.win0 + ( p - 1 ) * nc + ( l - loop_.core0 ) : -1;
+			attention( l, lw, m, stream );
+			trace( 100 + l, m, stream );
+			ffn( l, lw, m, stream );
+			if ( p == 0 ) steer_layer( l, m, stream );
+			trace( l, m, stream );
+		}
+		if ( p + 1 < loop_.passes ) backend::memcpy_async( loop_.sprev, streams_.data, stream_bytes, backend::Copy::D2D, stream );
+	}
+	if ( loop_.passes > 1 && loop_.cd_omega != 0.0f ) engine::modules::Loop::loop_cd( streams_.ptr<float>(), loop_.sprev, loop_.cd_omega, m, H, config_.norm_eps, stream );
+	lora_ = nullptr;
+	win_layer_ = -1;
 }
 
 // ---- DSpark drafter ---------------------------------------------------------------------------------------------------------------------
@@ -3053,6 +3214,7 @@ void DeepseekV41Pipeline::dspark_chain( const backend::half_t* const* peer_shard
 // ---- DFly2 drafter -----------------------------------------------------------------------------------------------------------------------
 
 bool DeepseekV41Pipeline::load_dfly2( const char* dir, backend::stream_t stream ) {
+	ENGINE_ASSERT( !loop_.on, "DeepseekV41Pipeline::load_dfly2: speculation is not supported with a looped core (loop_dir)" );
 	ENGINE_ASSERT( weights_loaded_ && df_.enabled, "DeepseekV41Pipeline::load_dfly2: the trunk is not loaded or speculator is not dfly2" );
 	backend::set_device( rank_ );
 	std::string err;

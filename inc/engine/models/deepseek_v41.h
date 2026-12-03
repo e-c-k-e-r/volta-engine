@@ -1,5 +1,7 @@
 #pragma once
 
+#include "engine/loader/loop_adapter.h"
+
 #include "engine/config.h"
 #include "engine/models/model.h"
 #include "engine/spec/dfly2.h"
@@ -78,11 +80,24 @@ struct DeepseekV41ExpertGroup {
 	std::vector<uint64_t> score;     // [count] decayed route counts (the swap decisions)
 };
 
+// Looped core (loop_dir): a rank's slice of one LoRA site on the device (x A then B, fp32, the LoRA scale folded into B), see engine/loader/loop_adapter.h
+struct LoopLora {
+	const float* a = nullptr;   // [in, rank]
+	const float* b = nullptr;   // [rank, out]
+	int in = 0, rank = 0, out = 0;
+	bool valid() const { return a != nullptr; }
+};
+struct LoopLayerLora {
+	LoopLora wq_a, wkv, wq_b, wo_b, w1, w3, w2;
+	std::vector<LoopLora> wo_a;   // this rank's output groups
+};
+
 struct DeepseekV41LayerWeights {
 	int ratio = 0;            // compress ratio
 	int kv_src = -1;          // index into the compressed caches (the source layer this one reads), -1 without compression
 	int idx_src = -1;         // the index-source layer whose selection this one uses
 	bool is_kv_source = false, is_index_source = false;
+	int sh_col0 = 0;          // the first shared-expert column of this rank's slice (sh_cols wide)
 	int engram = -1;          // engram slot (0, 1) or -1
 	bool gguf_experts = false;   // the routed experts are GGUF blocks (a GGUF conversion): their router weights carry the 1 / kOutScale the trellis downs hold
 	bool fp4_experts = false;    // the routed experts are the original checkpoint's MXFP4 weights (FP4MoE), their router weights carrying 1 / kOutScale as GGUF's
@@ -365,6 +380,27 @@ private:
 	int prefill_end_ = -1;
 	int trunc_layer_ = -1, trunc_keep_ = 0;
 	int win_floor_ = 0;                    // attend's window floor for the layers after trunc_layer_ in a truncated pass
+
+	// Looped core (loop_dir): layers core0 .. core1-1 run `passes` times. Pass 0 is the stock model; pass p >= 1 starts from the workspace entry of the anchor
+	// (the streams after layer core0-1) and the previous pass's exit, runs the layers with the core LoRAs and its own window rows (virtual layer ids after the trunk's
+	// and the drafter's), and the coda runs with its LoRAs when passes > 1. The anchor's lagged pre-mix enters every pass.
+	struct LoopState {
+		bool on = false;
+		int passes = 2, core0 = 0, core1 = 0, win0 = 0;
+		float cd_omega = 0.0f;
+		std::unique_ptr<engine::loop::Adapter> host;
+		struct Entry { const float *a = nullptr, *b = nullptr, *gs = nullptr, *gm = nullptr; };
+		std::vector<Entry> entry;               // passes 1 ..
+		int entry_rank = 0;
+		std::vector<LoopLayerLora> core, coda;  // by layer - core0, layer - core1
+		float *anchor = nullptr, *sprev = nullptr, *anchor_pre = nullptr, *entry_scratch = nullptr, *lora_scratch = nullptr;
+	} loop_;
+	const LoopLayerLora* lora_ = nullptr;  // the layer being run: its extra LoRAs (null: none)
+	int win_layer_ = -1;                   // the window-ring layer id of the layer being run (-1: its own)
+	void loop_init( pod::MemoryArena& arena );
+	void loop_upload( backend::stream_t stream );
+	void core_passes( int m, backend::stream_t stream );
+	void lora_site( const LoopLora& l, const pod::TensorView& x, pod::TensorView y, int m, backend::stream_t stream );
 	size_t cand_row_bytes_ = 0;            // idx_cand_ bytes per row
 	int trunc_from( const pod::BatchRows& rows ) const;              // the first row of a prefill chunk that runs the later layers (count: none)
 	void shift_rows( int k );                                        // the per-row state pointers by k rows (negative: back)

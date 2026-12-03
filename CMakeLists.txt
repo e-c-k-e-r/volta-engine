@@ -273,6 +273,7 @@ set(ENGINE_DEVICE_SOURCES
 	src/backend/cuda/modules/sparse_head.cu
 	src/backend/cuda/modules/qsa.cu
 	src/backend/cuda/modules/dsv4.cu
+	src/backend/cuda/modules/loop.cu
 	src/backend/cuda/modules/embedding.cu
 	src/backend/cuda/modules/logit_rows.cu
 	src/backend/cuda/modules/vision.cu
@@ -869,6 +870,10 @@ set_target_properties(test_dfly2_config PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${P
 add_executable(test_loop_adapter tests/2_parity/test_loop_adapter.cpp)
 target_link_libraries(test_loop_adapter PRIVATE engine_kernels)
 set_target_properties(test_loop_adapter PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
+
+add_executable(test_loop_ops tests/2_parity/test_loop_ops.cpp)
+target_link_libraries(test_loop_ops PRIVATE engine_kernels)
+set_target_properties(test_loop_ops PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
 
 add_executable(bench_spec tests/3_bench/bench_spec.cpp)
 target_link_libraries(bench_spec PRIVATE engine_kernels)
