@@ -2,7 +2,7 @@
 """Runs replay turns (agent_replay_build.py) against a running volta_server, one at a time, greedy: per turn the prompt and generated tokens, time to first
 token, decode tokens per second, speculation rounds and suffix rounds / accepted / proposed from /api/stats, and the generated text.
 
-  agent_replay_run.py TURNS.json OUT.json [--url http://127.0.0.1:8000] [--max-tokens 400] [--limit N] [--pause S]
+  agent_replay_run.py TURNS.json OUT.json [--url http://127.0.0.1:8000] [--max-tokens 400] [--limit N] [--pause S] [--temperature T]
 """
 import argparse, json, time, urllib.request
 
@@ -27,6 +27,7 @@ def main():
     ap.add_argument("--url", default="http://127.0.0.1:8000")
     ap.add_argument("--max-tokens", type=int, default=400)
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--temperature", type=float, default=0.0, help="sampling temperature (0 = greedy)")
     ap.add_argument("--think", action="store_true", help="enable_thinking true (the chat template's reasoning mode)")
     ap.add_argument("--pause", type=float, default=0.0, help="seconds to idle between turns (lets the cards cool)")
     a = ap.parse_args()
@@ -37,7 +38,7 @@ def main():
     res = []
     for i, t in enumerate(turns):
         body = {"model": model, "messages": t["messages"], "max_tokens": a.max_tokens, "stream": True, "stream_options": {"include_usage": True},
-                "enable_thinking": a.think, "temperature": 0.0}
+                "enable_thinking": a.think, "temperature": a.temperature}
         req = urllib.request.Request(a.url + "/v1/chat/completions", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
         s0 = spec_stats(a.url)
         t0 = time.perf_counter()
