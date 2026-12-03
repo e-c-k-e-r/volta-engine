@@ -29,10 +29,12 @@
 // gradients are summed before Adam); a rank's experts and wo_a groups are its own.
 //
 // The routed experts' codes (the bulk of the checkpoint) can stay in pinned host memory (set_expert_host): each layer's codes of this rank's
-// experts are then copied to one of two device stages ahead of their use, the next layer's while the current one runs.
+// experts are then copied to one of two device stages ahead of their use, the next layer's while the current one runs. The options,
+// reports and optimizer are engine/train/moe_model.h's MoeModel, shared with GLM-5.3-Flash.
 #include "engine/train/dsv41_attn.h"
 #include "engine/train/dsv41_mhc.h"
 #include "engine/train/dsv41_misc.h"
+#include "engine/train/moe_model.h"
 #include "engine/train/qwen4_exp.h"
 #include <cstddef>
 #include <cstdint>
@@ -72,24 +74,16 @@ struct Config {
 	int engram( int layer ) const;
 };
 
-class Model {
+class Model : public MoeModel {
 public:
 	Model();
 	~Model();
-	Model( const Model& ) = delete;
-	Model& operator=( const Model& ) = delete;
 
 	// Layers [first, last) of the checkpoint in dir on device, with workspace for up to max_rows rows; the head when last is the layer count.
 	// A layer with compressed entries needs its kv source in the range. ranks > 1: rank of a tensor-parallel group (comm: its ncclComm_t)
 	bool load( const std::string& dir, int first, int last, int device, int max_rows, int rank = 0, int ranks = 1, void* comm = nullptr );
 	const Config& config() const { return cfg_; }
-	int first() const { return first_; }
-	int last() const { return last_; }
 	bool has_head() const { return last_ == cfg_.layers; }
-	int device() const { return device_; }
-	int rank() const { return rank_; }
-	int ranks() const { return ranks_; }
-	backend::stream_t stream() const;
 
 	// The token ids of the rows of the next layer calls (host, all rows: the sequences end to end, each from position 0), for the Engram
 	// lookups (each rank its own rows' n-grams); kept until the next call
@@ -110,69 +104,22 @@ public:
 	// teacher's rows: all), and into tv_sum the total variation summed; with dx, the objective's gradient into dx and dpre (overwritten) and
 	// the head's and the final norm's gradients
 	double head( const float* x, const float* pre, int rows, const Teacher& t, float* dx, float* dpre, double* tv_sum = nullptr );
-	// The head's objective: ( 1 - w ) KL + w TV (0, the default: the KL alone)
-	void set_tv_weight( float w );
 
-	// Routing held fixed at the selection of each layer's last call (for gradient checks across a perturbation; the weights still follow
-	// the logits); off: every call selects
-	void freeze_routing( bool on );
-	// Layer L's routed experts of its last call: rows x top_k ids (host)
-	const std::vector<int>& selection( int L ) const;
-
-	// The trainable tensors' products on the tensor cores (the default: FP16 cores, activations and gradients rounded to FP16 per row at a
-	// power-of-two scale, FP32 accumulation; everything else FP32), or off: FP32 products
-	void set_fp16( bool on );
-	// The routed experts' codes in pinned host memory (before load; on by default), staged per layer; with device_gib > 0, whole layers'
-	// codes of this rank stay on the device up to that size (spread evenly over the layers)
-	void set_expert_host( bool on, double device_gib = 0.0 );
-
-	// Phase timing (synchronizes the stream at every phase boundary): on, the seconds per phase accumulate until reported and reset
-	void set_timing( bool on );
-	std::string timing_report( bool reset = true );
-	// The device memory by component
-	std::string memory_report() const;
-
-	// The tensors this rank holds (with ranks > 1: the shared ones, its own experts and wo_a groups; not the frozen Engram projections), and
-	// the trainable dense tensors (the norm weights; every rank holds them all)
+	// The tensors this rank holds (with ranks > 1: the shared ones, its own experts and wo_a groups; not the frozen Engram projections)
 	std::vector<Tuned*> tensors();
-	std::vector<Dense*> dense_tensors();
-	// The norm weights trained along with the scales (on by default); off: their gradients are computed but not applied
-	void set_train_norms( bool on );
-	// Room for every layer's kept sublayer outputs (before load; on by default): off, a kept forward keeps nothing and the backward
-	// recomputes the sublayers
-	void set_keep_outputs( bool on );
-	// Where Adam's state lives (before load): on the device (the default) or with host, in pinned host memory
-	void set_optimizer( bool host, int moment_bits );
-	void zero_grads();
-	// Adam on every tensor's log deltas and the norm weights' log deltas from the accumulated gradients (times grad_scale; the shared
-	// tensors' and the norms' summed over the ranks first), then the current values
-	void adam( const AdamOptions& o, int step, float grad_scale );
-	// The current values kept as the best, and the kept ones at the end as FP16: per tensor name its (input, output) scales, per norm weight
-	// name its values
-	void keep_best();
+	// The kept values (keep_best) as FP16: per tensor name its (input, output) scales
 	void best_scales( std::vector<std::pair<std::string, std::pair<std::vector<uint16_t>, std::vector<uint16_t>>>>& out );
-	void best_dense( std::vector<std::pair<std::string, std::vector<uint16_t>>>& out );
 
 private:
 	struct Impl;
 	std::unique_ptr<Impl> p_;
 	Config cfg_;
-	int first_ = 0, last_ = 0, device_ = 0, rank_ = 0, ranks_ = 1;
 };
 
-// The token embeddings of a checkpoint (its BF16 table embed.weight in host memory, one copy per process): rows as FP32
-class Embedding {
+// The token embeddings of a DeepSeek-V4.1-Flash checkpoint (its BF16 table embed.weight, one copy per process)
+class Embedding : public train::Embedding {
 public:
-	Embedding();
-	~Embedding();
-	bool open( const std::string& model_dir );
-	int hidden() const;
-	// out [n, hidden] host FP32 rows of the tokens ids
-	void rows( const int* ids, int n, float* out ) const;
-
-private:
-	struct Impl;
-	std::unique_ptr<Impl> p_;
+	bool open( const std::string& model_dir ) { return train::Embedding::open( model_dir, "embed.weight" ); }
 };
 
 // The teacher pass's compressed-entry picks (the engine's index_dump of test_ppl --ids --seq S --chunk C over the training rows, several rows

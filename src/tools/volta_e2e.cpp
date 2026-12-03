@@ -155,16 +155,9 @@ void add_best( tq::Model& m, Best& out ) {
 	for ( auto& e : gv ) out.gains[e.first] = std::move( e.second );
 }
 
-void add_best( ds::Model& m, Best& out ) {
-	std::vector<std::pair<std::string, std::pair<std::vector<uint16_t>, std::vector<uint16_t>>>> v;
-	m.best_scales( v );
-	for ( auto& e : v ) out.scales[e.first] = std::move( e.second );
-	std::vector<std::pair<std::string, std::vector<uint16_t>>> d;
-	m.best_dense( d );
-	for ( auto& e : d ) out.dense[e.first] = std::move( e.second );
-}
-
-void add_best( g5::Model& m, Best& out ) {
+// GLM-5.3-Flash, DeepSeek-V4.1-Flash
+template <class M>
+void add_best( M& m, Best& out ) {
 	std::vector<std::pair<std::string, std::pair<std::vector<uint16_t>, std::vector<uint16_t>>>> v;
 	m.best_scales( v );
 	for ( auto& e : v ) out.scales[e.first] = std::move( e.second );
@@ -581,11 +574,15 @@ std::map<int, std::map<int, std::vector<float>>> read_glm_trace( const std::stri
 	return tr;
 }
 
-// Tensor parallel over the devices (engine/train/qwen4_exp.h, engine/train/glm5_next.h): one host thread per rank, all of them running the same
-// steps; every rank's held-out and training KL is the whole sum, rank 0 reports it. GLM-5.3-Flash's inputs are its token embeddings (emb)
+// Tensor parallel over the devices (engine/train/qwen4_exp.h, engine/train/glm5_next.h, engine/train/dsv41.h): one host thread per rank, all
+// of them running the same steps; every rank's held-out and training KL is the whole sum, rank 0 reports it. GLM-5.3-Flash's and
+// DeepSeek-V4.1-Flash's inputs are their token embeddings (emb_tab). DeepSeek-V4.1-Flash carries the lagged pre between layers (a layer's
+// input pre beside its input streams; the backward's dpre beside dx), hands the model the tokens for its Engram lookups and the teacher's
+// picks of compressed entries (sel) for each pass's rows
 template <class M, class C>
-int train_tp( const Args& a, const C& cfg, const Data& d, const g5::Embedding* emb_tab = nullptr ) {
-	constexpr bool glm = std::is_same_v<M, g5::Model>;
+int train_tp( const Args& a, const C& cfg, const Data& d, const engine::train::Embedding* emb_tab = nullptr, const ds::Selections* sel = nullptr ) {
+	constexpr bool flash = std::is_same_v<M, tq::Model>;   // Flash-Next: its own inputs, routers, gains, code updates
+	constexpr bool lagged = std::is_same_v<M, ds::Model>;  // DeepSeek-V4.1-Flash: the lagged pre and the picks
 	const int n = static_cast<int>( a.devices.size() ), T = d.seq, S = d.sequences(), train_n = S - a.hold, H = cfg.hidden, hc = cfg.hc, flat = hc * H;
 	const int train_used = a.train > 0 ? std::min( a.train, train_n ) : train_n;
 	if ( T % n != 0 ) {
@@ -610,6 +607,7 @@ int train_tp( const Args& a, const C& cfg, const Data& d, const g5::Embedding* e
 	std::vector<int> ok( n, 1 );
 	std::vector<std::array<double, 3>> trace_err( n );   // --check-trace (GLM): per rank a layer's squared error, squared norm, positions
 	std::vector<Best> kept( n );
+	std::vector<int> picks;   // DeepSeek: a pass's picks (rank 0 reads them, every rank copies them to its device)
 	double best = 0.0;
 	int best_step = 0;
 	const auto t0 = std::chrono::steady_clock::now();
@@ -619,7 +617,7 @@ int train_tp( const Args& a, const C& cfg, const Data& d, const g5::Embedding* e
 		CUDA_CHECK( cudaSetDevice( dev ) );
 		auto m = std::make_unique<M>();
 		m->set_optimizer( a.opt_host, a.adam_bits );
-		if constexpr ( glm ) m->set_expert_host( true, a.expert_gib );
+		if constexpr ( !flash ) m->set_expert_host( true, a.expert_gib );
 		else {
 			m->set_train_dense( a.dense, a.dense_lr );
 			m->set_train_router( a.router );
@@ -632,13 +630,13 @@ int train_tp( const Args& a, const C& cfg, const Data& d, const g5::Embedding* e
 		m->set_fp16( a.fp16 );
 		m->set_train_norms( a.norms );
 		m->set_tv_weight( a.tv );
-		if constexpr ( !glm ) {
+		if constexpr ( flash ) {
 			m->set_qsa( a.qsa );
 			m->set_router_calibration( a.router_calib );
 			m->set_router_margin( a.router_margin );
 		}
 		std::unique_ptr<tq::Inputs> inp;
-		if ( !glm && ok[r] && !d.dumped() ) {
+		if ( flash && ok[r] && !d.dumped() ) {
 			inp = std::make_unique<tq::Inputs>();
 			if ( !inp->open( a.model, dev, m->stream() ) ) ok[r] = 0;
 			else if ( r == 0 ) ple16.resize( static_cast<size_t>( R ) * inp->ple_dim() );
@@ -647,12 +645,15 @@ int train_tp( const Args& a, const C& cfg, const Data& d, const g5::Embedding* e
 		for ( int g = 0; g < n; ++g ) if ( !ok[g] ) return;
 		const cudaStream_t st = static_cast<cudaStream_t>( m->stream() );
 		const size_t rows_l = static_cast<size_t>( Rl ) * flat;
+		const size_t pre_l = static_cast<size_t>( Rl ) * hc;
 		float *x, *dx, *dy, *emb, *pk, *pv, *t_p, *t_tail;
 		int* t_ids;
-		uint16_t* staging;
+		uint16_t* staging = nullptr;
 		for ( float** p : { &x, &dx, &dy } ) CUDA_CHECK( cudaMalloc( p, rows_l * sizeof( float ) ) );
+		float *dp_a = nullptr, *dp_b = nullptr;   // DeepSeek: the pre's gradients taking turns as dx and dy do
+		if constexpr ( lagged ) for ( float** p : { &dp_a, &dp_b } ) CUDA_CHECK( cudaMalloc( p, pre_l * sizeof( float ) ) );
 		// the routing teacher of a pass's rows (rank 0: it alone adds the term), per layer its ids, probabilities and the mass outside them
-		const bool routing = !glm && a.router_kl > 0.0f && !d.r_ids.empty() && r == 0;
+		const bool routing = flash && a.router_kl > 0.0f && !d.r_ids.empty() && r == 0;
 		int *r_ids = nullptr;
 		float *r_p = nullptr, *r_tail = nullptr;
 		std::vector<tq::Teacher> r_layers;
@@ -691,22 +692,24 @@ int train_tp( const Args& a, const C& cfg, const Data& d, const g5::Embedding* e
 				tt.tail = r_tail + static_cast<size_t>( L ) * Rc;
 				tt.tk = K;
 			}
-			if constexpr ( !glm ) m->set_router_teacher( r_layers, a.router_kl );
+			if constexpr ( flash ) m->set_router_teacher( r_layers, a.router_kl );
 		};
 		const int r_layers_n = std::max( 0, std::min( cfg.layers, a.router_l1 ) - std::max( 0, a.router_l0 ) );
 		CUDA_CHECK( cudaMalloc( &emb, static_cast<size_t>( Rl ) * H * sizeof( float ) ) );
 		pk = pv = nullptr;   // the PLE rows (Flash-Next)
-		if ( !glm ) {
+		if ( flash ) {
 			CUDA_CHECK( cudaMalloc( &pk, static_cast<size_t>( R ) * flat * sizeof( float ) ) );
 			CUDA_CHECK( cudaMalloc( &pv, static_cast<size_t>( R ) * H * sizeof( float ) ) );
 		}
-		CUDA_CHECK( cudaMalloc( &staging, static_cast<size_t>( R ) * flat * 2 ) );
+		if constexpr ( !lagged ) CUDA_CHECK( cudaMalloc( &staging, static_cast<size_t>( R ) * flat * 2 ) );
 		CUDA_CHECK( cudaMalloc( &t_ids, static_cast<size_t>( R ) * d.k * sizeof( int ) ) );
 		CUDA_CHECK( cudaMalloc( &t_p, static_cast<size_t>( R ) * d.k * sizeof( float ) ) );
 		CUDA_CHECK( cudaMalloc( &t_tail, static_cast<size_t>( R ) * sizeof( float ) ) );
 		// Every layer's input for the backward: on the device, or with ckpt_host in pinned host memory, a layer's input copied out on a side
-		// stream while the layer runs (two device buffers taking turns) and copied back ahead of its backward
-		std::vector<float*> ckpt( cfg.layers );
+		// stream while the layer runs (two device buffers taking turns) and copied back ahead of its backward. DeepSeek: every layer's input pre
+		// (pre_ck[L]; pre_ck[0] unused: layer 0 collapses with the identity) and the last layer's output pre on the device
+		std::vector<float*> ckpt( cfg.layers ), pre_ck( cfg.layers + 1, nullptr );
+		if constexpr ( lagged ) for ( int L = 1; L <= cfg.layers; ++L ) CUDA_CHECK( cudaMalloc( &pre_ck[L], pre_l * sizeof( float ) ) );
 		float* cbuf[2] = { nullptr, nullptr };
 		cudaStream_t cst = nullptr;
 		cudaEvent_t ev_in[2], ev_cp[2], ev_free[2];
@@ -729,15 +732,24 @@ int train_tp( const Args& a, const C& cfg, const Data& d, const g5::Embedding* e
 			tq::half_to_float( staging, dst, got * cols, st );
 			CUDA_CHECK( cudaStreamSynchronize( st ) );
 		};
-		// A pass's inputs: this rank's rows' embeddings, every row's PLE rows (made from the tokens: the n-gram lookups split over the ranks)
-		std::vector<float> emb_h;   // GLM: the rank's embedding rows
+		// A pass's inputs: this rank's rows' embeddings, every row's PLE rows (Flash-Next, made from the tokens: the n-gram lookups split over
+		// the ranks); DeepSeek: every row's tokens (the Engram lookups) and the teacher's picks (rank 0 reads them for all)
+		std::vector<float> emb_h;   // GLM, DeepSeek: the rank's embedding rows
+		long dropped_total = 0;
 		auto inputs = [&]( const std::vector<int>& sqs, int Rc, int Rcl ) {
-			if ( glm ) {
+			if ( !flash ) {
 				const std::vector<int> ids = d.tokens_of( sqs );
 				emb_h.resize( static_cast<size_t>( Rcl ) * H );
 				emb_tab->rows( ids.data() + static_cast<size_t>( r ) * Rcl, Rcl, emb_h.data() );
 				CUDA_CHECK( cudaMemcpyAsync( emb, emb_h.data(), emb_h.size() * sizeof( float ), cudaMemcpyHostToDevice, st ) );
 				CUDA_CHECK( cudaStreamSynchronize( st ) );
+				if constexpr ( lagged ) {
+					m->set_tokens( ids.data(), static_cast<int>( ids.size() ) );
+					if ( r == 0 ) dropped_total += sel->read( sqs, picks );
+					bar.wait();
+					m->set_selection( picks.data(), static_cast<int>( ids.size() ) );
+					bar.wait();   // every rank copied them before rank 0 reads the next pass's
+				}
 				return;
 			}
 			if ( d.dumped() ) {
@@ -754,16 +766,26 @@ int train_tp( const Args& a, const C& cfg, const Data& d, const g5::Embedding* e
 			bar.wait();
 			inp->ple_project( ple16.data(), Rc, pk, pv );
 		};
-		// a layer's forward and backward (Flash-Next's with the PLE rows)
+		// a layer's forward and backward (Flash-Next's with the PLE rows; DeepSeek's with the lagged pre in and out, its gradient's buffers
+		// swapped after each backward as the callers swap dx and dy), the head (DeepSeek's with the last layer's pre)
 		auto forward = [&]( int L, const float* in, float* out, int rows, bool keep_out, int seqs ) {
-			if constexpr ( glm ) m->forward( L, in, out, rows, keep_out, seqs );
+			if constexpr ( lagged ) m->forward( L, in, L == 0 ? nullptr : pre_ck[L], out, pre_ck[L + 1], rows, keep_out, seqs );
+			else if constexpr ( !flash ) m->forward( L, in, out, rows, keep_out, seqs );
 			else m->forward( L, in, out, rows, pk, pv, keep_out, seqs );
 		};
 		auto backward = [&]( int L, const float* in, const float* dout, float* din, int rows, int seqs ) {
-			if constexpr ( glm ) m->backward( L, in, dout, din, rows, seqs );
+			if constexpr ( lagged ) {
+				m->backward( L, in, L == 0 ? nullptr : pre_ck[L], dout, dp_a, din, L == 0 ? nullptr : dp_b, rows, seqs );
+				std::swap( dp_a, dp_b );
+			}
+			else if constexpr ( !flash ) m->backward( L, in, dout, din, rows, seqs );
 			else m->backward( L, in, dout, din, rows, pk, pv, seqs );
 		};
-		if constexpr ( glm ) {
+		auto head = [&]( const float* xf, int rows, const tq::Teacher& t, bool train, double* tv ) {
+			if constexpr ( lagged ) return m->head( xf, pre_ck[cfg.layers], rows, t, train ? dx : nullptr, train ? dp_a : nullptr, tv );
+			else return m->head( xf, rows, t, train ? dx : nullptr, tv );
+		};
+		if constexpr ( std::is_same_v<M, g5::Model> ) {
 			if ( !a.check_trace.empty() ) {
 				// --check-trace: the first held-out sequence through the layers, each layer's output streams at the traced positions this
 				// rank holds against the engine's (chained: each layer on the training form's previous output)
@@ -882,7 +904,7 @@ int train_tp( const Args& a, const C& cfg, const Data& d, const g5::Embedding* e
 			t.tail = t_tail;
 			t.tk = d.k;
 			double tv = 0.0;
-			const double kl = m->head( xf, Rc, t, train ? dx : nullptr, &tv );
+			const double kl = head( xf, Rc, t, train, &tv );
 			tv_acc += tv;
 			if ( !train ) return kl;
 			if ( !ckpt_host ) {
@@ -913,7 +935,7 @@ int train_tp( const Args& a, const C& cfg, const Data& d, const g5::Embedding* e
 		double ho_router = 0.0, ho_shared = 0.0, tr_shared = 0.0, ho_tv = 0.0;
 		// the routing KL since the last call (Flash-Next's routing teacher), and the share of the teacher's experts picked into sh
 		auto router_kl = [&]( double* sh ) -> double {
-			if constexpr ( glm ) return 0.0;
+			if constexpr ( !flash ) return 0.0;
 			else return m->router_kl( sh );
 		};
 		// the held-out KL per token (returned) and TV per token (ho_tv)
@@ -944,11 +966,13 @@ int train_tp( const Args& a, const C& cfg, const Data& d, const g5::Embedding* e
 		const auto th0 = std::chrono::steady_clock::now();
 		const double kl0 = held_out();
 		double my_best = objective( kl0, ho_tv );
-		if ( r == 0 )
+		if ( r == 0 ) {
 			LOG_INFO( "[volta_e2e] held-out KL before tuning %.6f per token, EAR %.4f%s (%.1f s)", kl0, 1.0 - ho_tv, routing_note( ho_router, ho_shared ).c_str(),
 				std::chrono::duration<double>( std::chrono::steady_clock::now() - th0 ).count() );
+			if ( dropped_total > 0 ) LOG_WARN( "[volta_e2e] %ld picks of the index file name compressed entries their position cannot see (dropped)", dropped_total );
+		}
 		m->keep_best();
-		if constexpr ( !glm ) if ( a.reencode >= 0 ) {
+		if constexpr ( flash ) if ( a.reencode >= 0 ) {
 			// Code updates of one layer's routed experts: their gradients with respect to the tiles and their inputs' Hessians summed over the
 			// training sequences, then each step size (a fraction of the tiles' norm in the quantization metric) re-encoded, measured, undone
 			const auto ta = std::chrono::steady_clock::now();
@@ -1017,8 +1041,10 @@ int train_tp( const Args& a, const C& cfg, const Data& d, const g5::Embedding* e
 			if ( step == 1 ) {
 				// the memory by component once the workspace has seen a whole step, in rank order
 				const double G = 1073741824.0;
-				const double own = ( ( 3.0 + cfg.layers ) * rows_l + static_cast<double>( Rl ) * H + static_cast<double>( R ) * ( flat + H + 1 ) +
-					static_cast<double>( R ) * d.k ) * sizeof( float ) + static_cast<double>( R ) * flat * 2 + static_cast<double>( R ) * d.k * sizeof( int );
+				const double own = lagged ? ( ( 3.0 + ( ckpt_host ? 2 : cfg.layers ) ) * rows_l + static_cast<double>( cfg.layers + 2 ) * pre_l +
+					static_cast<double>( Rl ) * H + static_cast<double>( R ) * ( d.k + 1 ) ) * sizeof( float ) + static_cast<double>( R ) * d.k * sizeof( int ) :
+					( ( 3.0 + cfg.layers ) * rows_l + static_cast<double>( Rl ) * H + static_cast<double>( R ) * ( flat + H + 1 ) + static_cast<double>( R ) * d.k ) *
+					sizeof( float ) + static_cast<double>( R ) * flat * 2 + static_cast<double>( R ) * d.k * sizeof( int );
 				const std::string rep = m->memory_report();
 				bar.wait();
 				for ( int g = 0; g < n; ++g ) {
@@ -1058,318 +1084,10 @@ int train_tp( const Args& a, const C& cfg, const Data& d, const g5::Embedding* e
 			best = my_best;
 			best_step = my_step;
 		}
-		for ( float* p : { x, dx, dy, emb, pk, pv, t_p, t_tail, r_p, r_tail } ) if ( p ) cudaFree( p );
+		for ( float* p : { x, dx, dy, emb, pk, pv, t_p, t_tail, r_p, r_tail, dp_a, dp_b } ) if ( p ) cudaFree( p );
 		if ( r_ids ) cudaFree( r_ids );
 		cudaFree( t_ids );
-		cudaFree( staging );
-		for ( float* c : ckpt ) ckpt_host ? cudaFreeHost( c ) : cudaFree( c );
-		if ( ckpt_host ) {
-			for ( float* b : cbuf ) cudaFree( b );
-			for ( int i = 0; i < 2; ++i ) for ( cudaEvent_t e : { ev_in[i], ev_cp[i], ev_free[i] } ) cudaEventDestroy( e );
-			cudaStreamDestroy( cst );
-		}
-		bar.wait();   // every rank done with the communicators before any model goes
-	} );
-	for ( auto& t : th ) t.join();
-	for ( ncclComm_t c : comms ) if ( c ) ncclCommDestroy( c );
-	for ( int g = 0; g < n; ++g ) if ( !ok[g] ) return 1;
-	if ( !a.write ) {
-		LOG_INFO( "[volta_e2e] done (--write 0: no checkpoint written): best held-out objective %.6f per token at step %d", best, best_step );
-		return 0;
-	}
-	Best all;
-	for ( Best& s : kept ) {
-		for ( auto& e : s.scales ) all.scales[e.first] = std::move( e.second );
-		for ( auto& e : s.dense ) all.dense[e.first] = std::move( e.second );
-	}
-	int replaced = 0;
-	if ( !write_out( a, all, replaced ) ) return 1;
-	LOG_INFO( "[volta_e2e] done: %s, %d scale vectors and norms from step %d (held-out objective %.6f per token), %.1f min", a.out.c_str(), replaced, best_step,
-		best, std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count() / 60.0 );
-	return 0;
-}
-
-// A GLM-5.3-Flash checkpoint: tensor parallel, its inputs the token embeddings, the scales and norms trained (no small dense tensors, routers,
-// tile gains or code updates)
-int train_glm( const Args& a ) {
-	g5::Config cfg;
-	if ( !cfg.read( a.model ) ) {
-		LOG_ERROR( "[volta_e2e] %s: not a GLM-5.3-Flash config.json the training forms cover", a.model.c_str() );
-		return 1;
-	}
-	if ( !a.inputs.empty() || !a.router_teacher.empty() || a.reencode >= 0 || a.dense || a.router || a.hc || a.gains || a.route_cand > 0 || a.router_calib ) {
-		LOG_ERROR( "[volta_e2e] GLM-5.3-Flash: the scales and norms only (no --inputs, --dense, --router, --hc, --gains, --route-cand, --reencode, --router-*)" );
-		return 1;
-	}
-	if ( !a.tp || a.devices.size() < 2 ) {
-		LOG_ERROR( "[volta_e2e] GLM-5.3-Flash trains tensor parallel (--tp 1 over several devices)" );
-		return 1;
-	}
-	Data d;
-	if ( !read_data( a.teacher, "", cfg.hidden, cfg.hc * cfg.hidden, d ) ) {
-		LOG_ERROR( "[volta_e2e] cannot read the teacher (%s)", a.teacher.c_str() );
-		return 1;
-	}
-	const int S = d.sequences(), train_n = S - a.hold;
-	if ( train_n < 1 || a.hold < 1 ) {
-		LOG_ERROR( "[volta_e2e] %d sequences of %d tokens: %d held out leave none for training (or none held out)", S, d.seq, a.hold );
-		return 1;
-	}
-	LOG_INFO( "[volta_e2e] GLM-5.3-Flash: %d sequences of %d tokens (%d held out, %d of the others trained on), teacher top %d", S, d.seq, a.hold,
-		a.train > 0 ? std::min( a.train, train_n ) : train_n, d.k );
-	g5::Embedding emb;
-	if ( !emb.open( a.model ) || emb.hidden() != cfg.hidden ) {
-		LOG_ERROR( "[volta_e2e] %s: no token embeddings", a.model.c_str() );
-		return 1;
-	}
-	return train_tp<g5::Model>( a, cfg, d, &emb );
-}
-
-// DeepSeek-V4.1-Flash, tensor parallel over the devices (engine/train/dsv41.h): train_tp's GLM-5.3-Flash path with the lagged pre carried
-// between layers (a layer's input pre beside its input streams; the backward's dpre beside dx), the tokens handed to the model for its Engram
-// lookups and the teacher's picks of compressed entries (--index) for each pass's rows
-int train_ds_tp( const Args& a, const ds::Config& cfg, const Data& d, const ds::Embedding& emb_tab, const ds::Selections& sel ) {
-	const int n = static_cast<int>( a.devices.size() ), T = d.seq, S = d.sequences(), train_n = S - a.hold, H = cfg.hidden, hc = cfg.hc, flat = hc * H;
-	const int train_used = a.train > 0 ? std::min( a.train, train_n ) : train_n;
-	if ( T % n != 0 ) {
-		LOG_ERROR( "[volta_e2e] %d-token sequences do not split over %d ranks", T, n );
-		return 1;
-	}
-	const int P = a.seqs, R = P * T, Rl = R / n;   // a pass's sequences and rows (all, the rank's)
-	// the layer inputs in host memory past 4 GiB of them a device (--ckpt-host -1); the kept sublayer outputs only within 2 GiB (--keep -1)
-	const double in_bytes = static_cast<double>( cfg.layers ) * Rl * flat * sizeof( float ), kept_bytes = 2.0 * cfg.layers * Rl * H * sizeof( float );
-	const bool ckpt_host = a.ckpt_host < 0 ? in_bytes > 4.0 * ( 1 << 30 ) : a.ckpt_host > 0;
-	const bool keep = a.keep < 0 ? kept_bytes <= 2.0 * ( 1 << 30 ) : a.keep > 0;
-	LOG_INFO( "[volta_e2e] %d rows a pass, %d a rank: layer inputs %.1f GiB (%s), kept sublayer outputs %s", R, Rl, in_bytes / ( 1 << 30 ),
-		ckpt_host ? "host" : "device", keep ? "on" : "off (recomputed)" );
-	std::vector<ncclComm_t> comms( n, nullptr );
-	std::vector<int> devs = a.devices;
-	if ( ncclCommInitAll( comms.data(), n, devs.data() ) != ncclSuccess ) {
-		LOG_ERROR( "[volta_e2e] NCCL init failed" );
-		return 1;
-	}
-	Barrier bar( n );
-	std::vector<int> ok( n, 1 );
-	std::vector<Best> kept( n );
-	std::vector<int> picks;   // a pass's picks (rank 0 reads them, every rank copies them to its device)
-	double best = 0.0;
-	int best_step = 0;
-	const auto t0 = std::chrono::steady_clock::now();
-	std::vector<std::thread> th;
-	for ( int r = 0; r < n; ++r ) th.emplace_back( [&, r] {
-		const int dev = a.devices[r];
-		CUDA_CHECK( cudaSetDevice( dev ) );
-		auto m = std::make_unique<ds::Model>();
-		m->set_optimizer( a.opt_host, a.adam_bits );
-		m->set_expert_host( true, a.expert_gib );
-		m->set_keep_outputs( keep );
-		ok[r] = m->load( a.model, 0, cfg.layers, dev, R, r, n, comms[r] ) ? 1 : 0;
-		m->set_fp16( a.fp16 );
-		m->set_train_norms( a.norms );
-		m->set_tv_weight( a.tv );
-		bar.wait();
-		for ( int g = 0; g < n; ++g ) if ( !ok[g] ) return;
-		const cudaStream_t st = static_cast<cudaStream_t>( m->stream() );
-		const size_t rows_l = static_cast<size_t>( Rl ) * flat, pre_l = static_cast<size_t>( Rl ) * hc;
-		float *x, *dx, *dy, *emb, *t_p, *t_tail, *dp_a, *dp_b;
-		int* t_ids;
-		for ( float** p : { &x, &dx, &dy } ) CUDA_CHECK( cudaMalloc( p, rows_l * sizeof( float ) ) );
-		for ( float** p : { &dp_a, &dp_b } ) CUDA_CHECK( cudaMalloc( p, pre_l * sizeof( float ) ) );
-		CUDA_CHECK( cudaMalloc( &emb, static_cast<size_t>( Rl ) * H * sizeof( float ) ) );
-		CUDA_CHECK( cudaMalloc( &t_ids, static_cast<size_t>( R ) * d.k * sizeof( int ) ) );
-		CUDA_CHECK( cudaMalloc( &t_p, static_cast<size_t>( R ) * d.k * sizeof( float ) ) );
-		CUDA_CHECK( cudaMalloc( &t_tail, static_cast<size_t>( R ) * sizeof( float ) ) );
-		// Every layer's input for the backward: on the device, or with ckpt_host in pinned host memory, a layer's input copied out on a side
-		// stream while the layer runs (two device buffers taking turns) and copied back ahead of its backward. Every layer's input pre (pre_ck[L];
-		// pre_ck[0] unused: layer 0 collapses with the identity) and the last layer's output pre on the device
-		std::vector<float*> ckpt( cfg.layers ), pre_ck( cfg.layers + 1, nullptr );
-		for ( int L = 1; L <= cfg.layers; ++L ) CUDA_CHECK( cudaMalloc( &pre_ck[L], pre_l * sizeof( float ) ) );
-		float* cbuf[2] = { nullptr, nullptr };
-		cudaStream_t cst = nullptr;
-		cudaEvent_t ev_in[2], ev_cp[2], ev_free[2];
-		if ( ckpt_host ) {
-			for ( float*& c : ckpt ) CUDA_CHECK( cudaMallocHost( &c, rows_l * sizeof( float ) ) );
-			for ( float*& b : cbuf ) CUDA_CHECK( cudaMalloc( &b, rows_l * sizeof( float ) ) );
-			CUDA_CHECK( cudaStreamCreateWithFlags( &cst, cudaStreamNonBlocking ) );
-			for ( int i = 0; i < 2; ++i ) for ( cudaEvent_t* e : { &ev_in[i], &ev_cp[i], &ev_free[i] } ) CUDA_CHECK( cudaEventCreateWithFlags( e, cudaEventDisableTiming ) );
-		}
-		else for ( float*& c : ckpt ) CUDA_CHECK( cudaMalloc( &c, rows_l * sizeof( float ) ) );
-		{
-			size_t fr = 0, tot = 0;
-			CUDA_CHECK( cudaMemGetInfo( &fr, &tot ) );
-			LOG_INFO( "[volta_e2e] rank %d (device %d): all layers, experts %d-%d of %d, %.1f GiB free%s", r, dev, cfg.experts * r / n, cfg.experts * ( r + 1 ) / n - 1,
-				cfg.experts, fr / 1073741824.0, ckpt_host ? " (layer inputs in host memory)" : "" );
-		}
-		// A pass's inputs: this rank's rows' embeddings, every row's tokens (the Engram lookups) and the teacher's picks (rank 0 reads them for all)
-		std::vector<float> emb_h;
-		long dropped_total = 0;
-		auto inputs = [&]( const std::vector<int>& sqs, int Rcl ) {
-			const std::vector<int> ids = d.tokens_of( sqs );
-			emb_h.resize( static_cast<size_t>( Rcl ) * H );
-			emb_tab.rows( ids.data() + static_cast<size_t>( r ) * Rcl, Rcl, emb_h.data() );
-			CUDA_CHECK( cudaMemcpyAsync( emb, emb_h.data(), emb_h.size() * sizeof( float ), cudaMemcpyHostToDevice, st ) );
-			CUDA_CHECK( cudaStreamSynchronize( st ) );
-			m->set_tokens( ids.data(), static_cast<int>( ids.size() ) );
-			if ( r == 0 ) dropped_total += sel.read( sqs, picks );
-			bar.wait();
-			m->set_selection( picks.data(), static_cast<int>( ids.size() ) );
-			bar.wait();   // every rank copied them before rank 0 reads the next pass's
-		};
-		// Sequences sqs (up to --seqs) in one pass: the forward over all layers (saving each layer's input), the KL head, optionally the backward
-		double tv_acc = 0.0;   // the head's total variation summed since the last reset (one less the acceptance rate, per token)
-		auto run = [&]( const std::vector<int>& sqs, bool train ) -> double {
-			const int c = static_cast<int>( sqs.size() ), Rc = c * T, Rcl = Rc / n;
-			inputs( sqs, Rcl );
-			// the teacher's rows before the layers (after them a copy of the next pass's codes may hold the copy engine)
-			seq_teacher( d, T, sqs, t_ids, t_p, t_tail, st );
-			const size_t xb = static_cast<size_t>( Rcl ) * flat * sizeof( float );
-			float* x0 = ckpt_host ? cbuf[0] : x;
-			for ( int h = 0; h < hc; ++h ) tq::copy_cols( emb, H, 0, x0, flat, h * H, Rcl, H, false, st );
-			for ( int L = 0; L < cfg.layers; ++L ) {
-				const float* pin = L == 0 ? nullptr : pre_ck[L];
-				if ( !ckpt_host ) {
-					CUDA_CHECK( cudaMemcpyAsync( ckpt[L], x, xb, cudaMemcpyDeviceToDevice, st ) );
-					m->forward( L, ckpt[L], pin, x, pre_ck[L + 1], Rc, train, c );
-					continue;
-				}
-				float *in = cbuf[L & 1], *out = cbuf[( L + 1 ) & 1];
-				if ( train ) {
-					if ( L >= 1 ) CUDA_CHECK( cudaStreamWaitEvent( st, ev_cp[( L + 1 ) & 1], 0 ) );   // out was the previous layer's input: copied out
-					CUDA_CHECK( cudaEventRecord( ev_in[L & 1], st ) );
-					CUDA_CHECK( cudaStreamWaitEvent( cst, ev_in[L & 1], 0 ) );
-					CUDA_CHECK( cudaMemcpyAsync( ckpt[L], in, xb, cudaMemcpyDeviceToHost, cst ) );
-					CUDA_CHECK( cudaEventRecord( ev_cp[L & 1], cst ) );
-				}
-				m->forward( L, in, pin, out, pre_ck[L + 1], Rc, train, c );
-			}
-			float* xf = ckpt_host ? cbuf[cfg.layers & 1] : x;
-			tq::Teacher t;
-			t.ids = t_ids;
-			t.p = t_p;
-			t.tail = t_tail;
-			t.tk = d.k;
-			double tv = 0.0;
-			const double kl = m->head( xf, pre_ck[cfg.layers], Rc, t, train ? dx : nullptr, train ? dp_a : nullptr, &tv );
-			tv_acc += tv;
-			if ( !train ) return kl;
-			if ( !ckpt_host ) {
-				for ( int L = cfg.layers - 1; L >= 0; --L ) {
-					m->backward( L, ckpt[L], L == 0 ? nullptr : pre_ck[L], dx, dp_a, dy, L == 0 ? nullptr : dp_b, Rc, c );
-					std::swap( dx, dy );
-					std::swap( dp_a, dp_b );
-				}
-				return kl;
-			}
-			// the inputs back, a layer ahead: into the buffer its layer's parity owns, once that buffer's last reader is done
-			for ( int i = 0; i < 2; ++i ) CUDA_CHECK( cudaEventRecord( ev_free[i], st ) );
-			auto fetch = [&]( int L ) {
-				CUDA_CHECK( cudaStreamWaitEvent( cst, ev_free[L & 1], 0 ) );
-				CUDA_CHECK( cudaMemcpyAsync( cbuf[L & 1], ckpt[L], xb, cudaMemcpyHostToDevice, cst ) );
-				CUDA_CHECK( cudaEventRecord( ev_in[L & 1], cst ) );
-			};
-			fetch( cfg.layers - 1 );
-			for ( int L = cfg.layers - 1; L >= 0; --L ) {
-				if ( L >= 1 ) fetch( L - 1 );
-				CUDA_CHECK( cudaStreamWaitEvent( st, ev_in[L & 1], 0 ) );
-				m->backward( L, cbuf[L & 1], L == 0 ? nullptr : pre_ck[L], dx, dp_a, dy, L == 0 ? nullptr : dp_b, Rc, c );
-				CUDA_CHECK( cudaEventRecord( ev_free[L & 1], st ) );
-				std::swap( dx, dy );
-				std::swap( dp_a, dp_b );
-			}
-			return kl;
-		};
-		double ho_tv = 0.0;
-		// the held-out KL per token (returned) and TV per token (ho_tv)
-		auto held_out = [&]() {
-			double kl = 0.0;
-			tv_acc = 0.0;
-			for ( int s0 = train_n; s0 < S; s0 += P ) {
-				std::vector<int> sqs;
-				for ( int sq = s0; sq < std::min( S, s0 + P ); ++sq ) sqs.push_back( sq );
-				kl += run( sqs, false );
-			}
-			ho_tv = tv_acc / ( static_cast<double>( a.hold ) * T );
-			return kl / ( static_cast<double>( a.hold ) * T );
-		};
-		// the objective the steps take (--tv w: ( 1 - w ) KL + w TV), which picks the best values
-		auto objective = [&]( double kl, double tv ) { return ( 1.0 - a.tv ) * kl + a.tv * tv; };
-		const auto th0 = std::chrono::steady_clock::now();
-		const double kl0 = held_out();
-		double my_best = objective( kl0, ho_tv );
-		if ( r == 0 ) {
-			LOG_INFO( "[volta_e2e] held-out KL before tuning %.6f per token, EAR %.4f (%.1f s)", kl0, 1.0 - ho_tv,
-				std::chrono::duration<double>( std::chrono::steady_clock::now() - th0 ).count() );
-			if ( dropped_total > 0 ) LOG_WARN( "[volta_e2e] %ld picks of the index file name compressed entries their position cannot see (dropped)", dropped_total );
-		}
-		m->keep_best();
-		if ( a.timing ) {
-			m->set_timing( true );
-			m->timing_report();
-		}
-		int my_step = 0;
-		long used = 0;
-		TrainOrder order;
-		order.n = train_used;
-		order.shuffle = a.shuffle;
-		engine::train::AdamOptions o;
-		for ( int step = 1; step <= a.steps; ++step ) {
-			const auto ts = std::chrono::steady_clock::now();
-			m->zero_grads();
-			double kl = 0.0;
-			tv_acc = 0.0;
-			for ( int b = 0; b < a.batch; b += P ) {
-				std::vector<int> sqs;
-				for ( int i = b; i < std::min( a.batch, b + P ); ++i ) sqs.push_back( order.at( used++ ) );
-				kl += run( sqs, true );
-			}
-			const double tr_tv = tv_acc / ( static_cast<double>( a.batch ) * T );
-			o.lr = lr_at( a, step );
-			m->adam( o, step, 1.0f / ( static_cast<float>( a.batch ) * T ) );
-			if ( step == 1 ) {
-				// the memory by component once the workspace has seen a whole step, in rank order
-				const double G = 1073741824.0;
-				const double own = ( ( 3.0 + ( ckpt_host ? 2 : cfg.layers ) ) * rows_l + static_cast<double>( cfg.layers + 2 ) * pre_l + static_cast<double>( Rl ) * H +
-					static_cast<double>( R ) * ( d.k + 1 ) ) * sizeof( float ) + static_cast<double>( R ) * d.k * sizeof( int );
-				const std::string rep = m->memory_report();
-				bar.wait();
-				for ( int g = 0; g < n; ++g ) {
-					if ( g == r ) LOG_INFO( "[volta_e2e] rank %d memory after step 1:\n%s  layer inputs and streams (volta_e2e)  %6.2f GiB", r, rep.c_str(), own / G );
-					bar.wait();
-				}
-			}
-			if ( a.timing ) {
-				const std::string rep = m->timing_report();
-				bar.wait();   // the reports in rank order
-				for ( int g = 0; g < n; ++g ) {
-					if ( g == r ) LOG_INFO( "[volta_e2e] step %d, rank %d:\n%s", step, r, rep.c_str() );
-					bar.wait();
-				}
-			}
-			if ( r == 0 )
-				LOG_INFO( "[volta_e2e] step %d: train KL %.6f per token, EAR %.4f, lr %.3g, %.1f s", step, kl / ( static_cast<double>( a.batch ) * T ), 1.0 - tr_tv, o.lr,
-					std::chrono::duration<double>( std::chrono::steady_clock::now() - ts ).count() );
-			if ( step % a.eval_every == 0 || step == a.steps ) {
-				const bool was = a.timing;
-				if ( was ) m->set_timing( false );
-				const double hkl = held_out(), ho = objective( hkl, ho_tv );
-				if ( was ) m->set_timing( true );
-				if ( r == 0 )
-					LOG_INFO( "[volta_e2e] step %d: held-out KL %.6f per token, EAR %.4f (objective %.6f, best %.6f at step %d)", step, hkl, 1.0 - ho_tv, ho,
-						std::min( ho, my_best ), ho < my_best ? step : my_step );
-				if ( ho < my_best ) {
-					my_best = ho;
-					my_step = step;
-					m->keep_best();
-				}
-			}
-		}
-		add_best( *m, kept[r] );
-		if ( r == 0 ) {
-			best = my_best;
-			best_step = my_step;
-		}
-		for ( float* p : { x, dx, dy, emb, t_p, t_tail, dp_a, dp_b } ) cudaFree( p );
-		cudaFree( t_ids );
+		if ( staging ) cudaFree( staging );
 		for ( float* p : pre_ck ) if ( p ) cudaFree( p );
 		for ( float* c : ckpt ) ckpt_host ? cudaFreeHost( c ) : cudaFree( c );
 		if ( ckpt_host ) {
@@ -1392,44 +1110,70 @@ int train_ds_tp( const Args& a, const ds::Config& cfg, const Data& d, const ds::
 		for ( auto& e : s.dense ) all.dense[e.first] = std::move( e.second );
 	}
 	int replaced = 0;
-	if ( !write_out( a, all, replaced, true ) ) return 1;
+	if ( !write_out( a, all, replaced, lagged ) ) return 1;
 	LOG_INFO( "[volta_e2e] done: %s, %d scale vectors and norms from step %d (held-out objective %.6f per token), %.1f min", a.out.c_str(), replaced, best_step,
 		best, std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count() / 60.0 );
 	return 0;
 }
 
-// A DeepSeek-V4.1-Flash checkpoint: tensor parallel, its inputs the token embeddings and the teacher's picks (--index), the scales and norms
-// trained (no small dense tensors, routers, tile gains or code updates)
+// GLM-5.3-Flash's and DeepSeek-V4.1-Flash's checks (tensor parallel, the scales and norms trained: no small dense tensors, routers, tile
+// gains or code updates; with checks false no --check-* either) and their teacher
+bool moe_teacher( const Args& a, const char* name, bool checks, int hidden, int hc, Data& d ) {
+	if ( !a.inputs.empty() || !a.router_teacher.empty() || a.reencode >= 0 || a.dense || a.router || a.hc || a.gains || a.route_cand > 0 || a.router_calib ||
+		( !checks && ( !a.check_trace.empty() || !a.check_routes.empty() ) ) ) {
+		LOG_ERROR( "[volta_e2e] %s: the scales and norms only (no --inputs, --dense, --router, --hc, --gains, --route-cand, --reencode, --router-*%s)", name,
+			checks ? "" : ", --check-*" );
+		return false;
+	}
+	if ( !a.tp || a.devices.size() < 2 ) {
+		LOG_ERROR( "[volta_e2e] %s trains tensor parallel (--tp 1 over several devices)", name );
+		return false;
+	}
+	if ( !read_data( a.teacher, "", hidden, hc * hidden, d ) ) {
+		LOG_ERROR( "[volta_e2e] cannot read the teacher (%s)", a.teacher.c_str() );
+		return false;
+	}
+	if ( d.sequences() - a.hold < 1 || a.hold < 1 ) {
+		LOG_ERROR( "[volta_e2e] %d sequences of %d tokens: %d held out leave none for training (or none held out)", d.sequences(), d.seq, a.hold );
+		return false;
+	}
+	return true;
+}
+
+// A GLM-5.3-Flash checkpoint: its inputs the token embeddings
+int train_glm( const Args& a ) {
+	g5::Config cfg;
+	if ( !cfg.read( a.model ) ) {
+		LOG_ERROR( "[volta_e2e] %s: not a GLM-5.3-Flash config.json the training forms cover", a.model.c_str() );
+		return 1;
+	}
+	Data d;
+	if ( !moe_teacher( a, "GLM-5.3-Flash", true, cfg.hidden, cfg.hc, d ) ) return 1;
+	const int S = d.sequences(), train_n = S - a.hold;
+	LOG_INFO( "[volta_e2e] GLM-5.3-Flash: %d sequences of %d tokens (%d held out, %d of the others trained on), teacher top %d", S, d.seq, a.hold,
+		a.train > 0 ? std::min( a.train, train_n ) : train_n, d.k );
+	g5::Embedding emb;
+	if ( !emb.open( a.model ) || emb.hidden() != cfg.hidden ) {
+		LOG_ERROR( "[volta_e2e] %s: no token embeddings", a.model.c_str() );
+		return 1;
+	}
+	return train_tp<g5::Model>( a, cfg, d, &emb );
+}
+
+// A DeepSeek-V4.1-Flash checkpoint: its inputs the token embeddings and the teacher's picks (--index)
 int train_dsv41( const Args& a ) {
 	ds::Config cfg;
 	if ( !cfg.read( a.model ) ) {
 		LOG_ERROR( "[volta_e2e] %s: not a DeepSeek-V4.1-Flash config.json the training forms cover", a.model.c_str() );
 		return 1;
 	}
-	if ( !a.inputs.empty() || !a.router_teacher.empty() || a.reencode >= 0 || a.dense || a.router || a.hc || a.gains || a.route_cand > 0 || a.router_calib ||
-		!a.check_trace.empty() || !a.check_routes.empty() ) {
-		LOG_ERROR( "[volta_e2e] DeepSeek-V4.1-Flash: the scales and norms only (no --inputs, --dense, --router, --hc, --gains, --route-cand, --reencode, --router-*, "
-			"--check-*)" );
-		return 1;
-	}
-	if ( !a.tp || a.devices.size() < 2 ) {
-		LOG_ERROR( "[volta_e2e] DeepSeek-V4.1-Flash trains tensor parallel (--tp 1 over several devices)" );
-		return 1;
-	}
+	Data d;
+	if ( !moe_teacher( a, "DeepSeek-V4.1-Flash", false, cfg.hidden, cfg.hc, d ) ) return 1;
 	if ( a.index.empty() ) {
 		LOG_ERROR( "[volta_e2e] DeepSeek-V4.1-Flash needs --index FILE: the teacher pass's index_dump" );
 		return 1;
 	}
-	Data d;
-	if ( !read_data( a.teacher, "", cfg.hidden, cfg.hc * cfg.hidden, d ) ) {
-		LOG_ERROR( "[volta_e2e] cannot read the teacher (%s)", a.teacher.c_str() );
-		return 1;
-	}
 	const int S = d.sequences(), train_n = S - a.hold;
-	if ( train_n < 1 || a.hold < 1 ) {
-		LOG_ERROR( "[volta_e2e] %d sequences of %d tokens: %d held out leave none for training (or none held out)", S, d.seq, a.hold );
-		return 1;
-	}
 	ds::Selections sel;
 	if ( !sel.open( a.index, cfg, d.seq ) ) return 1;
 	if ( sel.rows() < S ) {
@@ -1444,7 +1188,7 @@ int train_dsv41( const Args& a ) {
 		LOG_ERROR( "[volta_e2e] %s: no token embeddings", a.model.c_str() );
 		return 1;
 	}
-	return train_ds_tp( a, cfg, d, emb, sel );
+	return train_tp<ds::Model>( a, cfg, d, &emb, &sel );
 }
 #endif
 

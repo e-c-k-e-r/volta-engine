@@ -608,6 +608,7 @@ if(ENGINE_BACKEND STREQUAL "CUDA")
 		src/train/qwen4_exp_inputs.cpp
 		src/train/glm5_next.cpp
 		src/train/dsv41.cpp
+		src/train/moe_core.cpp
 	)
 	target_link_libraries(engine_train PUBLIC engine_kernels engine_quant)
 	set_target_properties(engine_train PROPERTIES ARCHIVE_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
