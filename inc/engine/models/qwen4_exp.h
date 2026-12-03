@@ -208,6 +208,7 @@ private:
 	void loop_init( pod::MemoryArena& arena, int* extra_linear, int* extra_attn );
 	void loop_upload( backend::stream_t stream );
 	void core_passes( int m, backend::stream_t stream, int& linear_idx, int& attn_idx );
+	void publish_taps( int L, int m, backend::stream_t stream );
 	void lora_site( const LoopLora& l, const void* x, void* y, int m, backend::stream_t stream, bool side );
 	// shared_deferred: rank 0 adds gate * sh_out_ inside the fused all-reduce (moe_forward left only the gate in sh_gate_)
 	void site_reduce( int m, const backend::half_t* next_norm, backend::stream_t stream, bool shared_deferred = false );

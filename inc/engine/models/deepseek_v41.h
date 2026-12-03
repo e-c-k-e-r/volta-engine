@@ -392,6 +392,9 @@ private:
 	} loop_;
 	const LoopLayerLora* lora_ = nullptr;  // the layer being run: its extra LoRAs (null: none)
 	int win_layer_ = -1;                   // the window-ring layer id of the layer being run (-1: its own)
+	// A snapshot carries the window rows of the trunk's layers and of a looped core's extra passes (their ring ids follow the drafter's)
+	int snap_win_layers() const { return config_.num_layers + ( loop_.on ? ( loop_.passes - 1 ) * ( loop_.core1 - loop_.core0 ) : 0 ); }
+	int snap_win_id( int i ) const { return i < config_.num_layers ? i : loop_.win0 + ( i - config_.num_layers ); }
 	void loop_init( pod::MemoryArena& arena );
 	void loop_upload( backend::stream_t stream );
 	void core_passes( int m, backend::stream_t stream );

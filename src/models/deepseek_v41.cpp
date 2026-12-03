@@ -2554,7 +2554,7 @@ void DeepseekV41Pipeline::attention( int layer, DeepseekV41LayerWeights& lw, int
 			index_dump( layer, m, stream );
 			if ( df_.loaded )
 				for ( int i = 0; i < static_cast<int>( df_.cfg.index_layers.size() ); ++i ) {
-					if ( df_.cfg.index_layers[i] != layer ) continue;
+					if ( df_.cfg.index_layers[i] != layer || win_layer_ >= 0 ) continue;   // a looped core's extra pass leaves the stock pass's selection to the drafter
 					DSV4::row_ring_store( idx_sel_, df_.sel_ring[i], DSV4::TOPK * sizeof( int ), tap_floor_, m, d_rows_, static_cast<size_t>( DSV4::WINDOW ) * DSV4::TOPK * sizeof( int ), stream );
 					DSV4::row_ring_store( idx_nsel_, df_.nsel_ring[i], sizeof( int ), tap_floor_, m, d_rows_, static_cast<size_t>( DSV4::WINDOW ) * sizeof( int ), stream );
 				}
@@ -2826,8 +2826,8 @@ void DeepseekV41Pipeline::loop_init( pod::MemoryArena& arena ) {
 	if ( runtime::options().loop_zero ) engine::loop::zero_extra_passes( *ad );
 	const int H = config_.hidden_size, R = pod::MAX_ROWS;
 	ENGINE_ASSERT( ad->hidden == H && ad->hc == 4 && ad->core_end <= config_.num_layers, "DeepseekV41Pipeline: the loop adapter does not fit this model" );
-	ENGINE_ASSERT( !ds_.enabled && runtime::options().prefill_window <= 0 && ( config_.engram_layers.empty() || *std::max_element( config_.engram_layers.begin(), config_.engram_layers.end() ) < ad->core_start ),
-		"DeepseekV41Pipeline: a looped core runs without speculation and window prefill (and the Engram layers before it)" );
+	ENGINE_ASSERT( runtime::options().prefill_window <= 0 && ( config_.engram_layers.empty() || *std::max_element( config_.engram_layers.begin(), config_.engram_layers.end() ) < ad->core_start ),
+		"DeepseekV41Pipeline: a looped core runs without window prefill (and the Engram layers before it)" );
 	loop_.on = true;
 	loop_.passes = T;
 	loop_.core0 = ad->core_start;
@@ -3215,7 +3215,6 @@ void DeepseekV41Pipeline::dspark_chain( const backend::half_t* const* peer_shard
 // ---- DFly2 drafter -----------------------------------------------------------------------------------------------------------------------
 
 bool DeepseekV41Pipeline::load_dfly2( const char* dir, backend::stream_t stream ) {
-	ENGINE_ASSERT( !loop_.on, "DeepseekV41Pipeline::load_dfly2: speculation is not supported with a looped core (loop_dir)" );
 	ENGINE_ASSERT( weights_loaded_ && df_.enabled, "DeepseekV41Pipeline::load_dfly2: the trunk is not loaded or speculator is not dfly2" );
 	backend::set_device( rank_ );
 	std::string err;
@@ -3540,7 +3539,7 @@ void DeepseekV41Pipeline::dfly2_step( int slot, int pos, int s, int prev_token, 
 // [compressed entries [from / r, tokens / r) | index keys of the same entries], then the Engram ids of [from, tokens) (int32)
 size_t DeepseekV41Pipeline::seq_state_bytes( int from, int tokens, bool with_taps ) const {
 	if ( from < 0 || tokens <= from || tokens > config_.max_seq || from % 2 || tokens % 2 || !weights_loaded_ ) return 0;
-	size_t b = static_cast<size_t>( config_.num_layers ) * DSV4::WINDOW * DSV4::WIN_ROW;
+	size_t b = static_cast<size_t>( snap_win_layers() ) * DSV4::WINDOW * DSV4::WIN_ROW;
 	for ( int s : config_.kv_sources ) {
 		const int r = config_.compress_ratios[s];
 		b += static_cast<size_t>( tokens / r - from / r ) * ( DSV4::COMP_ROW + DSV4::IDX_ROW );
@@ -3598,8 +3597,8 @@ bool DeepseekV41Pipeline::save_seq_state( int slot_id, int from, int tokens, boo
 	// the window: positions tokens - WINDOW .. tokens - 1 of every layer's ring (at most two contiguous runs)
 	const size_t row = DSV4::WIN_ROW;
 	const int first = std::max( 0, tokens - DSV4::WINDOW );
-	for ( int l = 0; l < config_.num_layers; ++l ) {
-		const uint8_t* ring = win_ring_ + static_cast<size_t>( slot_id ) * win_slot_stride_ + static_cast<size_t>( l ) * DSV4::RING * row;
+	for ( int l = 0; l < snap_win_layers(); ++l ) {
+		const uint8_t* ring = win_ring_ + static_cast<size_t>( slot_id ) * win_slot_stride_ + static_cast<size_t>( snap_win_id( l ) ) * DSV4::RING * row;
 		char* out = dst + static_cast<size_t>( l ) * DSV4::WINDOW * row;
 		for ( int p = first; p < tokens; ) {
 			const int r = p % DSV4::RING, n = std::min( tokens - p, DSV4::RING - r );
@@ -3607,7 +3606,7 @@ bool DeepseekV41Pipeline::save_seq_state( int slot_id, int from, int tokens, boo
 			p += n;
 		}
 	}
-	copy_seq_rows( slot_id, from, tokens, dst + static_cast<size_t>( config_.num_layers ) * DSV4::WINDOW * row, true, stream );
+	copy_seq_rows( slot_id, from, tokens, dst + static_cast<size_t>( snap_win_layers() ) * DSV4::WINDOW * row, true, stream );
 	if ( with_taps && ds_.loaded ) copy_taps( slot_id, tokens, dst + seq_state_bytes( from, tokens, false ), true, stream );
 	backend::stream_sync( stream );
 	return true;
@@ -3621,8 +3620,8 @@ bool DeepseekV41Pipeline::load_seq_state( int slot_id, int from, int tokens, boo
 	const size_t row = DSV4::WIN_ROW;
 	if ( !kv_only ) {
 		const int first = std::max( 0, tokens - DSV4::WINDOW );
-		for ( int l = 0; l < config_.num_layers; ++l ) {
-			uint8_t* ring = win_ring_ + static_cast<size_t>( slot_id ) * win_slot_stride_ + static_cast<size_t>( l ) * DSV4::RING * row;
+		for ( int l = 0; l < snap_win_layers(); ++l ) {
+			uint8_t* ring = win_ring_ + static_cast<size_t>( slot_id ) * win_slot_stride_ + static_cast<size_t>( snap_win_id( l ) ) * DSV4::RING * row;
 			const char* in = src + static_cast<size_t>( l ) * DSV4::WINDOW * row;
 			for ( int p = first; p < tokens; ) {
 				const int r = p % DSV4::RING, n = std::min( tokens - p, DSV4::RING - r );
@@ -3631,7 +3630,7 @@ bool DeepseekV41Pipeline::load_seq_state( int slot_id, int from, int tokens, boo
 			}
 		}
 	}
-	copy_seq_rows( slot_id, from, tokens, src + static_cast<size_t>( config_.num_layers ) * DSV4::WINDOW * row, false, stream );
+	copy_seq_rows( slot_id, from, tokens, src + static_cast<size_t>( snap_win_layers() ) * DSV4::WINDOW * row, false, stream );
 	if ( !kv_only && with_taps && ds_.loaded ) copy_taps( slot_id, tokens, src + seq_state_bytes( from, tokens, false ), false, stream );
 	backend::stream_sync( stream );
 	return true;
@@ -3640,7 +3639,7 @@ bool DeepseekV41Pipeline::load_seq_state( int slot_id, int from, int tokens, boo
 // The KV rows sit between the window rings (before) and the drafter's taps (after)
 bool DeepseekV41Pipeline::seq_rows_span( int from, int tokens, bool with_taps, size_t* offset, size_t* bytes ) const {
 	if ( seq_state_bytes( from, tokens, with_taps ) == 0 ) return false;
-	*offset = static_cast<size_t>( config_.num_layers ) * DSV4::WINDOW * DSV4::WIN_ROW;
+	*offset = static_cast<size_t>( snap_win_layers() ) * DSV4::WINDOW * DSV4::WIN_ROW;
 	*bytes = seq_state_bytes( from, tokens, false ) - *offset;
 	return true;
 }

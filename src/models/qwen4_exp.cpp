@@ -1587,7 +1587,7 @@ void Qwen4ExpPipeline::loop_init( pod::MemoryArena& arena, int* extra_linear, in
 	if ( runtime::options().loop_zero ) engine::loop::zero_extra_passes( *ad );
 	const int H = config_.hidden_size, hc = config_.hc_mult, R = pod::MAX_ROWS;
 	ENGINE_ASSERT( ad->hidden == H && ad->hc == hc && ad->core_end <= config_.num_layers && ad->core_start > config_.ple_layer, "Qwen4ExpPipeline: the loop adapter does not fit this model" );
-	ENGINE_ASSERT( runtime::options().speculator != "mtp" && !steer_.on(), "Qwen4ExpPipeline: a looped core runs without MTP and steering" );
+	ENGINE_ASSERT( !steer_.on(), "Qwen4ExpPipeline: a looped core runs without steering" );
 	int nlin = 0, nattn = 0, total_lin = 0, total_attn = 0;
 	for ( int L = 0; L < config_.num_layers; ++L ) {
 		const bool full = config_.is_full_attention( L );
@@ -1749,7 +1749,6 @@ void Qwen4ExpPipeline::lora_site( const LoopLora& l, const void* x, void* y, int
 void Qwen4ExpPipeline::core_passes( int m, backend::stream_t stream, int& linear_idx, int& attn_idx ) {
 	const int H = config_.hidden_size, hc = config_.hc_mult, nc = loop_.core1 - loop_.core0, T = loop_.passes;
 	const size_t bytes = static_cast<size_t>( m ) * hc * H * sizeof( float );
-	ENGINE_ASSERT( !snap_taps_, "Qwen4ExpPipeline::core_passes: a looped core runs without a drafter" );
 	flush_apply( m, stream );
 	if ( T > 1 ) backend::memcpy_async( loop_.anchor, streams_.data, bytes, backend::Copy::D2D, stream );
 	const int lin0 = linear_idx, attn0 = attn_idx;
@@ -1776,6 +1775,7 @@ void Qwen4ExpPipeline::core_passes( int m, backend::stream_t stream, int& linear
 			if ( !edits && !last ) next = layers_[L + 1].attn_hc.norm.ptr<const backend::half_t>();
 			else if ( !edits && last && L + 1 != config_.ple_layer ) next = layers_[L + 1].attn_hc.norm.ptr<const backend::half_t>();
 			mlp_site( lw, L, m, stream, next );
+			if ( p == 0 ) publish_taps( L, m, stream );   // the drafter was trained on the stock model's features: a tap inside the core reads pass 0
 			trace_rows( 600 + L, streams_.data, true, m, stream );
 		}
 		if ( p + 1 < T ) {
@@ -1923,18 +1923,7 @@ void Qwen4ExpPipeline::forward_body( int m, backend::stream_t stream ) {
 		const bool next_is_site = L + 1 < config_.num_layers && L + 1 != config_.ple_layer && !steered;
 		mlp_site( lw, L, m, stream, next_is_site ? layers_[L + 1].attn_hc.norm.ptr<const backend::half_t>() : nullptr );
 		if ( steered ) steer_layer( L, m, stream );
-		// DFlash2 taps: the completed output of the layer (the gated add of its MLP site applied), mean of the streams, into the slot's ring
-		if ( snap_taps_ ) {
-			for ( int tap = 0; tap < 5; ++tap ) {
-				if ( L != config_.tap_layers[tap] ) continue;
-				flush_apply( m, stream );   // on every rank, so the ranks' streams take the same path to the next site
-				int src0, dst0, n;
-				if ( !draft_hooks_.tap_slice.span( tap, &src0, &dst0, &n ) ) continue;   // a sharded ring keeps none of this tap here
-				engine::spec::dflash_reduce_streams( streams_.ptr<const float>(), tap_tmp_.ptr<backend::half_t>(), m, H, 0, stream );
-				engine::spec::dflash_publish_taps_slots( draft_.taps.ptr<backend::half_t>(), tap_tmp_.ptr<const backend::half_t>(), d_rows_,
-					m, tap, draft_hooks_.tap_slice, draft_hooks_.taps_cap, draft_hooks_.taps_slot_stride, stream );
-			}
-		}
+		publish_taps( L, m, stream );
 		trace_rows( 600 + L, streams_.data, true, m, stream );
 	}
 	lora_ = nullptr;
@@ -1952,6 +1941,21 @@ void Qwen4ExpPipeline::forward_body( int m, backend::stream_t stream ) {
 	hessian( 0, 4, hin.data, H, n, stream );
 	engine::modules::Linear::forward( hin, lm_head_, lout, stream );
 	steer_.penalize( lout.ptr<backend::half_t>(), lm_shard_cols_, d_rows_, first, n, rank_ * lm_shard_real_cols_, lm_shard_real_cols_, stream );
+}
+
+// DFlash2 taps: the completed output of the layer (the gated add of its MLP site applied), mean of the streams, into the slot's ring
+void Qwen4ExpPipeline::publish_taps( int L, int m, backend::stream_t stream ) {
+	if ( !snap_taps_ ) return;
+	const int H = config_.hidden_size;
+	for ( int tap = 0; tap < 5; ++tap ) {
+		if ( L != config_.tap_layers[tap] ) continue;
+		flush_apply( m, stream );   // on every rank, so the ranks' streams take the same path to the next site
+		int src0, dst0, n;
+		if ( !draft_hooks_.tap_slice.span( tap, &src0, &dst0, &n ) ) continue;   // a sharded ring keeps none of this tap here
+		engine::spec::dflash_reduce_streams( streams_.ptr<const float>(), tap_tmp_.ptr<backend::half_t>(), m, H, 0, stream );
+		engine::spec::dflash_publish_taps_slots( draft_.taps.ptr<backend::half_t>(), tap_tmp_.ptr<const backend::half_t>(), d_rows_,
+			m, tap, draft_hooks_.tap_slice, draft_hooks_.taps_cap, draft_hooks_.taps_slot_stride, stream );
+	}
 }
 
 void Qwen4ExpPipeline::steer_layer( int L, int m, backend::stream_t stream ) {
