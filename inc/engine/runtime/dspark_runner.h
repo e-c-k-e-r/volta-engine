@@ -21,6 +21,12 @@ public:
 	bool owns( int slot ) const override { return slot >= 0 && slot < kMaxSlots && st_[slot].owned; }
 	bool per_slot() const override { return true; }
 	SpecResult speculate( int slot, int anchor, int pos, float depth_threshold, const SamplingParams* sp, Rng* rng ) override;
+	// DFly2 only: a joint round drafts each slot's block in turn and verifies all the blocks in one target forward (the model keeps no recurrent state, so
+	// nothing is repaired afterwards)
+	bool joint() const override;   // not with recurrent state (GLM's KDA layers), which a round must repair per slot
+	bool joint_default() const override { return true; }
+	int joint_max() const override;
+	void speculate_joint( int n, const int* slots, const int* anchors, const int* poss, const SamplingParams* const* sps, Rng* const* rngs, SpecResult* out ) override;
 	void offer_draft( int slot, const int* tokens, int n ) override;
 	bool takes_offered_draft() const override { return true; }
 	void on_prefill_chunk( int slot, const int* tokens, int rows, int pos0 ) override;

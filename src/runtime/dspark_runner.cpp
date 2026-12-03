@@ -196,4 +196,136 @@ SpecResult DSparkRunner::speculate( int slot, int anchor, int pos, float depth_t
 	return res;
 }
 
+bool DSparkRunner::joint() const {
+	return dfly2_ && mc_ != nullptr && !mc_->has_spec_state();
+}
+
+int DSparkRunner::joint_max() const {
+	return std::min( std::max( runtime::options().spec_joint_max, 1 ), pod::MAX_BATCH / 2 );
+}
+
+void DSparkRunner::speculate_joint( int n, const int* slots, const int* anchors, const int* poss, const SamplingParams* const* sps, Rng* const* rngs, SpecResult* out ) {
+	ENGINE_ASSERT( joint() && n >= 1 && n <= pod::MAX_BATCH, "DSparkRunner::speculate_joint: DFly2 rounds on a model without recurrent state only" );
+	ModelCluster& mc = *mc_;
+	const float depth = static_cast<float>( runtime::options().spec_depth );
+	const int max_seq = mc.metadata().max_seq_len;
+	// 1. Draft each slot's block in turn (the drafter's scratch is shared); a slot too close to the end of the context takes a round of its own
+	int hd[pod::MAX_BATCH][8] = {}, active[pod::MAX_BATCH], base[pod::MAX_BATCH], who[pod::MAX_BATCH], k = 0, total = 0;
+	float dconf[pod::MAX_BATCH][8] = {};
+	bool offered[pod::MAX_BATCH] = {};
+	const auto t0 = std::chrono::steady_clock::now();
+	for ( int i = 0; i < n; ++i ) {
+		ENGINE_ASSERT( owns( slots[i] ), "DSparkRunner::speculate_joint: slot does not own the speculator" );
+		SlotState& S = st_[slots[i]];
+		const int room = max_seq - poss[i] - 2;
+		if ( room < block_ + 1 || poss[i] < 1 ) {
+			out[i] = speculate( slots[i], anchors[i], poss[i], -1.0f, sps[i], rngs[i] );
+			continue;
+		}
+		int drafts[8] = {};
+		float conf[8] = {};
+		int act = 0;
+		if ( S.n >= 1 ) {
+			act = std::min( S.n, room );
+			for ( int t = 0; t < act; ++t ) drafts[t] = S.tok[t];
+			offered[k] = true;
+			++offered_rounds_;
+		}
+		else if ( !S.stale ) {
+			act = mc.dfly2_draft( slots[i], poss[i], anchors[i], drafts, conf, depth );
+			++drafted_rounds_;
+			for ( int t = 0; t < block_; ++t ) dconf[k][t] = conf[t];
+		}
+		S.stale = false;   // a block of the anchor alone is the plain step that records the row
+		S.n = 0;
+		for ( int t = 0; t < act; ++t ) hd[k][t] = drafts[t];
+		active[k] = act;
+		who[k] = i;
+		total += act + 1;
+		++k;
+	}
+	if ( k == 0 ) return;
+	draft_ms_ += std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - t0 ).count();
+	// the blocks share one forward of at most MAX_BATCH rows: cut the longest ones (down to the anchor alone) until they fit
+	while ( total > pod::MAX_BATCH ) {
+		int longest = 0;
+		for ( int j = 1; j < k; ++j ) longest = active[j] > active[longest] ? j : longest;
+		ENGINE_ASSERT( active[longest] > 0, "DSparkRunner::speculate_joint: the blocks exceed one forward" );
+		--active[longest];
+		--total;
+	}
+	for ( int j = 0, b = 0; j < k; ++j ) {
+		base[j] = b;
+		b += active[j] + 1;
+	}
+	// 2. One verify forward over [anchor, c1 .. c_active] of every slot, the blocks one after the other
+	const auto t1 = std::chrono::steady_clock::now();
+	int vtok[pod::MAX_BATCH], vslot[pod::MAX_BATCH], vpos[pod::MAX_BATCH];
+	bool any_sampled = false;
+	for ( int j = 0; j < k; ++j ) {
+		const int i = who[j];
+		vtok[base[j]] = anchors[i];
+		for ( int t = 0; t < active[j]; ++t ) vtok[base[j] + 1 + t] = hd[j][t];
+		for ( int t = 0; t <= active[j]; ++t ) {
+			vslot[base[j] + t] = slots[i];
+			vpos[base[j] + t] = poss[i] + t;
+		}
+		any_sampled = any_sampled || ( sps[i] != nullptr && sps[i]->host() );
+	}
+	mc.forward( vtok, pod::BatchRows::batched( total, vslot, vpos ) );
+	int vpred[pod::MAX_BATCH];
+	Candidates cs[pod::MAX_BATCH];
+	mc.sample( vpred, total );
+	if ( any_sampled ) mc.sample_topk( total, cs );
+	verify_ms_ += std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - t1 ).count();
+	// 3. Acceptance per slot, as in speculate
+	for ( int j = 0; j < k; ++j ) {
+		const int i = who[j];
+		SpecResult& res = out[i];
+		res = SpecResult();
+		const bool sampled = sps[i] != nullptr && sps[i]->host();
+		ENGINE_ASSERT( !sampled || rngs[i] != nullptr, "DSparkRunner::speculate_joint: sampling needs an Rng" );
+		const int* cands = hd[j];
+		const int b = base[j], act = active[j];
+		++rounds_;
+		res.proposed = act;
+		proposed_ += act;
+		if ( sampled && sps[i]->logprobs >= 0 ) {
+			std::copy( cs + b, cs + b + act + 1, res.rows );
+			res.has_rows = true;
+		}
+		if ( sampled ) penalize_block( cs + b, act + 1, *sps[i], cands );
+		for ( int t = 0; t < act; ++t ) {
+			++att_[t];
+			if ( sampled ) {
+				bool acc = false;
+				const int tok = spec_step( cs[b + t], *sps[i], cands[t], *rngs[i], &acc );
+				if ( !acc ) {
+					res.emitted[res.emitted_count++] = tok;
+					break;
+				}
+			}
+			else if ( cands[t] != vpred[b + t] ) {
+				res.emitted[res.emitted_count++] = vpred[b + t];
+				break;
+			}
+			++hit_[t];
+			res.emitted[res.emitted_count++] = cands[t];
+			res.accepted++;
+		}
+		if ( res.accepted == act ) res.emitted[res.emitted_count++] = sampled ? sample_token( cs[b + act], *sps[i], *rngs[i] ) : vpred[b + act];
+		if ( !offered[j] ) {
+			float reach = 1.0f;
+			for ( int t = 1; t <= act; ++t ) {
+				reach *= dconf[j][t - 1];
+				const int bk = std::min( 9, static_cast<int>( reach * 10.0f ) );
+				++calib_n_[bk];
+				if ( res.accepted >= t ) ++calib_hit_[bk];
+			}
+		}
+		accepted_ += res.accepted;
+		res.next_pos = poss[i] + 1 + res.accepted;
+	}
+}
+
 } // namespace engine::runtime
