@@ -2823,6 +2823,7 @@ void DeepseekV41Pipeline::loop_init( pod::MemoryArena& arena ) {
 	auto ad = std::make_unique<engine::loop::Adapter>();
 	std::string err;
 	ENGINE_ASSERT( engine::loop::load_deepseek_v41( dir, T, *ad, &err ), ( "DeepseekV41Pipeline: loop_dir: " + err ).c_str() );
+	if ( runtime::options().loop_zero ) engine::loop::zero_extra_passes( *ad );
 	const int H = config_.hidden_size, R = pod::MAX_ROWS;
 	ENGINE_ASSERT( ad->hidden == H && ad->hc == 4 && ad->core_end <= config_.num_layers, "DeepseekV41Pipeline: the loop adapter does not fit this model" );
 	ENGINE_ASSERT( !ds_.enabled && runtime::options().prefill_window <= 0 && ( config_.engram_layers.empty() || *std::max_element( config_.engram_layers.begin(), config_.engram_layers.end() ) < ad->core_start ),
@@ -2941,7 +2942,7 @@ void DeepseekV41Pipeline::core_passes( int m, backend::stream_t stream ) {
 		}
 		if ( p + 1 < loop_.passes ) backend::memcpy_async( loop_.sprev, streams_.data, stream_bytes, backend::Copy::D2D, stream );
 	}
-	if ( loop_.passes > 1 && loop_.cd_omega != 0.0f ) engine::modules::Loop::loop_cd( streams_.ptr<float>(), loop_.sprev, loop_.cd_omega, m, H, config_.norm_eps, stream );
+	if ( loop_.passes > 1 && loop_.cd_omega != 0.0f ) engine::modules::Loop::loop_cd( streams_.ptr<float>(), loop_.sprev, loop_.cd_omega, m, H, 4, config_.norm_eps, stream );
 	lora_ = nullptr;
 	win_layer_ = -1;
 }

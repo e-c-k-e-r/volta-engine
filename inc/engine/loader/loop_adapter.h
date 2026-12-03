@@ -74,6 +74,10 @@ bool load_qwen4_exp( const std::string& ckpt, const std::string& config, int pas
 // dir: loop.json, entry.safetensors, core/ and coda/ (adapter.safetensors)
 bool load_deepseek_v41( const std::string& dir, int passes, Adapter& out, std::string* err );
 
+// Debug: the extra passes become the identity (entry returns the anchor, mixers and core LoRAs do nothing; the coda's LoRAs stay unless they act only on looped runs): pass p >= 1 then recomputes pass 0
+// and a looped run must give the passes == 1 result
+void zero_extra_passes( Adapter& ad );
+
 // ---- reference math over rows of fp32 streams [rows, hc*H] (host) ----
 
 // out = anchor + tanh(gs) * (s_hat - anchor) + gm * delta, for extra pass p >= 1

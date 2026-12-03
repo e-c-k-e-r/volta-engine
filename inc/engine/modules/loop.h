@@ -11,7 +11,19 @@ namespace engine::modules {
 //   entry:     the workspace entry of an extra pass over fp32 streams [rows, hc, hidden] (anchor, previous pass's exit), per stream:
 //                ns = s / rms(s), na = a / rms(a), s_hat = ns * (rms(a) / rms(ns)), out = a + gs_tanh * (s_hat - a) + gm * ((cat[ns, na] @ A) @ B)
 //              A [2 * hidden, rank], B [rank, hidden], gs_tanh and gm [hc * hidden] (the DeepSeek-V4.1 form: the low-rank pair is shared by the streams)
-//   loop_cd:   LoopCD-Hidden per stream: pushed = f + omega * (f - ref), out = pushed * (rms(f) / rms(pushed)); out may alias f
+//   entry_flat: the Flash-Next form: one low-rank map over the hc streams concatenated, weighted norms (zero-centered weights w: x * rsqrt(mean(x^2) + eps) * (1 + w)) and
+//              s_hat = ns * rms(a): out = a + gs_tanh * (s_hat - a) + gm * ((cat[ns, na] @ A) @ B), A [2 * hc * hidden, rank], B [rank, hc * hidden]
+//   mixer:     Flash-Next's cross-pass mixer, in place on x: out = opk * x + gamma * ((norm(m) @ A) @ B), A [hc * hidden, rank], B [rank, hc * hidden], opk = 1 + dkappa
+//   loop_cd:   LoopCD-Hidden: pushed = f + omega * (f - ref), out = pushed * (rms(f) / rms(pushed)) with the RMS over each of `groups` equal spans of a row
+//              (DeepSeek: one per stream; Flash-Next: the whole row); in place on f
+// A LoRA site's rank's slice on the device (x A then B, fp32, the LoRA scale folded into B)
+struct LoopLora {
+	const float* a = nullptr;   // [in, rank]
+	const float* b = nullptr;   // [rank, out]
+	int in = 0, rank = 0, out = 0;
+	bool valid() const { return a != nullptr; }
+};
+
 struct Loop {
 	static constexpr int kEntryTile = 32;   // rows an entry launch group handles at once
 	static size_t lora_scratch_floats( int rows, int rank ) { return static_cast<size_t>( rows ) * rank; }
@@ -20,7 +32,12 @@ struct Loop {
 	static void lora_add( const backend::half_t* x, const float* a, const float* b, backend::half_t* y, float* scratch, int rows, int in, int rank, int out, backend::stream_t stream );
 	static void entry( const float* anchor, const float* s_prev, float* out, const float* a, const float* b, const float* gs_tanh, const float* gm, float* scratch, int rows,
 		int hidden, int rank, float eps, backend::stream_t stream );
-	static void loop_cd( float* f, const float* ref, float omega, int rows, int hidden, float eps, backend::stream_t stream );
+	static size_t entry_flat_scratch_floats( int hc, int hidden, int rank ) { return static_cast<size_t>( kEntryTile ) * ( 2 * static_cast<size_t>( hc ) * hidden + rank ); }
+	static void entry_flat( const float* anchor, const float* s_prev, float* out, const float* norm_s, const float* norm_a, const float* a, const float* b, const float* gs_tanh,
+		const float* gm, float* scratch, int rows, int hc, int hidden, int rank, float eps, backend::stream_t stream );
+	static void mixer( float* x, const float* m_src, const float* norm, const float* a, const float* b, const float* gamma, const float* one_plus_dkappa, float* scratch, int rows,
+		int hc, int hidden, int rank, float eps, backend::stream_t stream );
+	static void loop_cd( float* f, const float* ref, float omega, int rows, int span, int groups, float eps, backend::stream_t stream );
 };
 
 } // namespace engine::modules

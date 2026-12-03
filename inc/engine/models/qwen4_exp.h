@@ -13,12 +13,16 @@
 #include "engine/runtime/cpu_expert_attach.h"
 #include "engine/core/graph_cache.h"
 #include "engine/loader/ngram_table.h"
+#include "engine/loader/loop_adapter.h"
+#include "engine/modules/loop.h"
 #include "engine/models/qwen3_vision.h"
 #include "engine/runtime/kv_cache.h"
 #include "engine/backend/types.h"
 #include <vector>
 
 namespace engine::models {
+
+using engine::modules::LoopLora;
 
 // Qwen3.8-Flash-Next (qwen4_exp), see docs/MODELS.md. Defaults are the shipped checkpoint's; load_weights checks them against config.json.
 struct Qwen4ExpConfig {
@@ -178,6 +182,33 @@ private:
 	void attn_site( const Qwen4ExpLayerWeights& lw, int idx, int L, int m, backend::stream_t stream, const backend::half_t* next_norm = nullptr );
 	void mlp_site( const Qwen4ExpLayerWeights& lw, int L, int m, backend::stream_t stream, const backend::half_t* next_norm = nullptr );
 	bool fuses_site( int m, const backend::half_t* next_norm ) const;
+
+	// Looped core (loop_dir): layers core0 .. core1-1 run `passes` times. Pass 0 is the stock model; pass p >= 1 starts from the workspace entry of the anchor (the streams
+	// before the core) and the previous pass's exit, applies each layer's cross-pass mixer, and runs the layer with the extra LoRAs on its own virtual KV / GDN state
+	// (layer ids after the trunk's); the coda's first layers carry LoRAs whatever the pass count. See .agents/LOOPED_ADAPTERS.md.
+	struct LoopLayer {   // one layer's extra LoRAs on the device (this rank's slices); a TensorView with data == nullptr: the layer's own weight
+		LoopLora q, k, v, o, qkv, z, out, sh_gate, sh_up, sh_down;
+		pod::TensorView in_a, in_b, router;   // the GDN gate projections and the router with the LoRA folded in
+	};
+	struct LoopMixer { const float *norm = nullptr, *a = nullptr, *b = nullptr; std::vector<const float*> gamma, opk; };
+	struct LoopState {
+		bool on = false;
+		int passes = 2, core0 = 0, core1 = 0, nlin = 0, nattn = 0, lin_base = 0, attn_base = 0, rank = 0;
+		float cd_omega = 0.0f;
+		std::unique_ptr<engine::loop::Adapter> host;
+		const float *norm_s = nullptr, *norm_a = nullptr, *ea = nullptr, *eb = nullptr;
+		struct Gates { const float *gs = nullptr, *gm = nullptr; };
+		std::vector<Gates> entry;
+		std::vector<LoopMixer> mixer;     // by layer - core0
+		std::vector<LoopLayer> core;      // [(p - 1) * (core1 - core0) + layer - core0]
+		std::vector<LoopLayer> coda;      // by layer - core1, the adapted ones
+		float *anchor = nullptr, *sprev = nullptr, *scratch = nullptr, *lora_main = nullptr, *lora_side = nullptr;
+	} loop_;
+	const LoopLayer* lora_ = nullptr;   // the layer being run: its extra LoRAs (null: none)
+	void loop_init( pod::MemoryArena& arena, int* extra_linear, int* extra_attn );
+	void loop_upload( backend::stream_t stream );
+	void core_passes( int m, backend::stream_t stream, int& linear_idx, int& attn_idx );
+	void lora_site( const LoopLora& l, const void* x, void* y, int m, backend::stream_t stream, bool side );
 	// shared_deferred: rank 0 adds gate * sh_out_ inside the fused all-reduce (moe_forward left only the gate in sh_gate_)
 	void site_reduce( int m, const backend::half_t* next_norm, backend::stream_t stream, bool shared_deferred = false );
 	// One sublayer's input: the gated-residual mix of the streams into mixed_ (and post_ when the site has an inject gate)

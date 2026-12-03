@@ -297,6 +297,22 @@ bool load_deepseek_v41( const std::string& dir, int passes, Adapter& ad, std::st
 	return true;
 }
 
+void zero_extra_passes( Adapter& ad ) {
+	for ( EntryPass& e : ad.entry.pass ) {
+		std::fill( e.gs_tanh.begin(), e.gs_tanh.end(), 0.0f );
+		std::fill( e.gm.begin(), e.gm.end(), 0.0f );
+	}
+	for ( auto& kv : ad.mixers ) {
+		for ( Floats& g : kv.second.gamma ) std::fill( g.begin(), g.end(), 0.0f );
+		for ( Floats& k : kv.second.one_plus_dkappa ) std::fill( k.begin(), k.end(), 1.0f );
+	}
+	for ( auto& kv : ad.core )
+		for ( Floats& b : kv.second.b ) std::fill( b.begin(), b.end(), 0.0f );
+	if ( ad.coda_needs_loop )   // the coda's LoRAs act only because the core loops (DeepSeek)
+		for ( auto& kv : ad.coda )
+			for ( Floats& b : kv.second.b ) std::fill( b.begin(), b.end(), 0.0f );
+}
+
 // ---- reference math ----
 
 namespace {

@@ -220,6 +220,9 @@ bool Qwen4ExpPipeline::init( int device_id, pod::MemoryArena& arena, engine::com
 	lin_channels_ = config_.linear_channels / tp_;
 	int linear_layers = 0;
 	for ( int L = 0; L < config_.num_layers; ++L ) linear_layers += config_.is_full_attention( L ) ? 0 : 1;
+	int loop_extra_linear = 0, loop_extra_attn = 0;
+	loop_init( arena, &loop_extra_linear, &loop_extra_attn );
+	linear_layers += loop_extra_linear;   // a looped core's extra passes keep their own GDN state and KV (virtual layers after the trunk's)
 
 	// Recurrent GDN state and conv history per slot
 	state_.slot_gdn_floats = static_cast<size_t>( linear_layers ) * lin_v_heads_ * 128 * 128;
@@ -239,7 +242,7 @@ bool Qwen4ExpPipeline::init( int device_id, pod::MemoryArena& arena, engine::com
 	int full_layers = 0;
 	for ( int L = 0; L < config_.num_layers; ++L ) full_layers += config_.is_full_attention( L ) ? 1 : 0;
 	mtp_on_ = runtime::options().speculator == "mtp";
-	attn_layers_ = full_layers + ( mtp_on_ ? 1 : 0 );   // the MTP block's attention is the last layer of the KV pool and the QSA state
+	attn_layers_ = full_layers + loop_extra_attn + ( mtp_on_ ? 1 : 0 );   // the MTP block's attention is the last layer of the KV pool and the QSA state
 	kv_pool_.init( rank_, arena, S, config_.max_seq, attn_layers_, kv_heads_, config_.head_dim );
 	d_token_ids_ = static_cast<int*>( engine::core::arena_alloc( arena, R * sizeof( int ) ) );
 	d_rows_ = static_cast<pod::BatchRows*>( engine::core::arena_alloc( arena, sizeof( pod::BatchRows ) ) );
@@ -798,6 +801,7 @@ bool Qwen4ExpPipeline::load_weights( const char* model_dir, backend::stream_t st
 		LOG_INFO( "[mem] rank %d weights %.3f GiB: experts %.3f (codes, scales, tier slots), shared experts %.3f, attention, router, norms, hyper-connections, embeddings and the rest %.3f\n",
 			rank_, total / kGiB, wb_experts / kGiB, wb_shared / kGiB, ( total - wb_experts - wb_shared ) / kGiB );
 	}
+	if ( loop_.on ) loop_upload( stream );
 	weights_loaded_ = true;
 	return true;
 }
@@ -1327,9 +1331,12 @@ void Qwen4ExpPipeline::attention_forward( const Qwen4ExpLayerWeights& lw, int at
 		replay_qsa( attn_idx, m, sx );
 	}
 	engine::modules::Linear::forward( mixed_, lw.k_proj, k_buf_, sk );
+	if ( lora_ ) lora_site( lora_->k, mixed_.data, k_buf_.data, m, sk, true );
 	engine::modules::RMSNorm::forward_heads( k_buf_, lw.k_norm, kv_heads_, hd, config_.rms_norm_eps, 1.0f, sk );
 	engine::modules::Linear::forward( mixed_, lw.v_proj, v_buf_, sk );
+	if ( lora_ ) lora_site( lora_->v, mixed_.data, v_buf_.data, m, sk, true );
 	engine::modules::Linear::forward( mixed_, lw.q_proj, q_gate_buf_, stream );
+	if ( lora_ ) lora_site( lora_->q, mixed_.data, q_gate_buf_.data, m, stream, false );
 	engine::modules::Attention::unpack_q_gate( q_gate_buf_, q_buf_, gate_attn_buf_, q_heads_, hd, stream );
 	engine::modules::RMSNorm::forward_heads( q_buf_, lw.q_norm, q_heads_, hd, config_.rms_norm_eps, 1.0f, stream );
 	if ( overlap ) backend::stream_join( stream, sk );
@@ -1347,6 +1354,7 @@ void Qwen4ExpPipeline::attention_forward( const Qwen4ExpLayerWeights& lw, int at
 	}
 	hessian( hess_layer_, 2, attn_out_.data, q_heads_ * hd, m, stream );
 	engine::modules::Linear::forward( attn_out_, lw.o_proj, y_, stream );
+	if ( lora_ ) lora_site( lora_->o, attn_out_.data, y_.data, m, stream, false );
 }
 
 // Linear-attention sublayer: mixed_ in, the rank's partial out_proj result in y_
@@ -1359,10 +1367,12 @@ void Qwen4ExpPipeline::gdn_forward( const Qwen4ExpLayerWeights& lw, int linear_i
 	backend::stream_t sk = overlap ? side_stream_ : stream;
 	if ( overlap ) backend::stream_fork( stream, sk );
 	engine::modules::Linear::forward( mixed_, lw.in_proj_z, z_buf_, sk );
+	if ( lora_ ) lora_site( lora_->z, mixed_.data, z_buf_.data, m, sk, true );
 	pod::TensorView gate_rows = pod::make_tensor_2d( gdn_gate_.ptr<float>(), pod::DType::FP32, m, v_heads );
 	pod::TensorView beta_rows = pod::make_tensor_2d( gdn_beta_.ptr<float>(), pod::DType::FP32, m, v_heads );
-	engine::modules::GDN::project_gates( mixed_, lw.in_proj_a, lw.in_proj_b, lw.A_log, lw.dt_bias, gate_rows, beta_rows, v_heads, config_.hidden_size, sk, m );
+	engine::modules::GDN::project_gates( mixed_, lora_ && lora_->in_a.data ? lora_->in_a : lw.in_proj_a, lora_ && lora_->in_b.data ? lora_->in_b : lw.in_proj_b, lw.A_log, lw.dt_bias, gate_rows, beta_rows, v_heads, config_.hidden_size, sk, m );
 	engine::modules::Linear::forward( mixed_, lw.in_proj_qkv, qkv_buf_, stream );
+	if ( lora_ ) lora_site( lora_->qkv, mixed_.data, qkv_buf_.data, m, stream, false );
 
 	float* hist = state_.conv_history + static_cast<size_t>( linear_idx ) * channels * 3;
 	float* layer_state = state_.gdn_states + static_cast<size_t>( linear_idx ) * v_heads * 128 * 128;
@@ -1397,6 +1407,7 @@ void Qwen4ExpPipeline::gdn_forward( const Qwen4ExpLayerWeights& lw, int linear_i
 	engine::modules::GDN::gated_rmsnorm( out_rows, z_rows, lw.linear_norm, v_heads, config_.linear_head_dim, stream, true, m );
 	hessian( hess_layer_, 2, gdn_out_.data, v_heads * 128, m, stream );
 	engine::modules::Linear::forward( gdn_out_, lw.out_proj, y_, stream );
+	if ( lora_ ) lora_site( lora_->out, gdn_out_.data, y_.data, m, stream, false );
 }
 
 // Hashes each row's n-gram (token, previous tokens within the eos segment) into the table rows and uploads the decoded embedding
@@ -1525,15 +1536,20 @@ void Qwen4ExpPipeline::moe_forward( const Qwen4ExpLayerWeights& lw, int m, backe
 	if ( rank_ == 0 ) {
 		engine::modules::Linear::forward( mixed_, lw.shared_gate, sh_gate_buf_, sh_stream );
 		engine::modules::Linear::forward( mixed_, lw.shared_up, sh_up_buf_, sh_stream );
+		if ( lora_ ) {
+			lora_site( lora_->sh_gate, mixed_.data, sh_gate_buf_.data, m, sh_stream, true );
+			lora_site( lora_->sh_up, mixed_.data, sh_up_buf_.data, m, sh_stream, true );
+		}
 		engine::modules::SwiGLU::forward( sh_gate_buf_, sh_up_buf_, sh_inter_buf_, sh_stream );
 		hessian( hess_layer_, 3, sh_inter_buf_.data, config_.shared_intermediate, m, sh_stream );
 		engine::modules::Linear::forward( sh_inter_buf_, lw.shared_down, sh_out_, sh_stream );
+		if ( lora_ ) lora_site( lora_->sh_down, sh_inter_buf_.data, sh_out_.data, m, sh_stream, true );
 		// the fused all-reduce adds gate * shared output when it reduces y_, so only the gate is computed here (beside the experts)
 #if ENGINE_BACKEND_CUDA
 		if ( defer_shared ) engine::modules::GatedResidual::shared_gate( mixed_.ptr<const backend::half_t>(), lw.shared_expert_gate.ptr<const backend::half_t>(), sh_gate_.ptr<float>(), m, H, sh_stream );
 #endif
 	}
-	engine::modules::MoERouter::route_softmax_topk( mixed_, lw.router, topk_idx_, topk_w_, H, config_.num_experts, config_.top_k, stream, m );
+	engine::modules::MoERouter::route_softmax_topk( mixed_, lora_ && lora_->router.data ? lora_->router : lw.router, topk_idx_, topk_w_, H, config_.num_experts, config_.top_k, stream, m );
 	if ( &lw == &layers_[0] ) trace_route( 700, m, stream );
 	dump_router( m, stream );
 	dump_router_logits( lw, m, stream );
@@ -1556,6 +1572,224 @@ void Qwen4ExpPipeline::moe_forward( const Qwen4ExpLayerWeights& lw, int m, backe
 		engine::modules::GatedResidual::add_sigmoid_gated( y_.ptr<backend::half_t>(), sh_out_.ptr<const backend::half_t>(), mixed_.ptr<const backend::half_t>(),
 			lw.shared_expert_gate.ptr<const backend::half_t>(), m, H, stream );
 	}
+}
+
+// ---- Looped core (loop_dir) ---------------------------------------------------------------------------------------------------------------
+
+// loop_dir holds the merged adapter (ckpt_final.safetensors and ckpt_final.json). The extra passes' GDN state and KV are virtual layers after the trunk's
+void Qwen4ExpPipeline::loop_init( pod::MemoryArena& arena, int* extra_linear, int* extra_attn ) {
+	const std::string& dir = runtime::options().loop_dir;
+	if ( dir.empty() ) return;
+	const int T = std::max( 1, runtime::options().loop_passes );
+	auto ad = std::make_unique<engine::loop::Adapter>();
+	std::string err;
+	ENGINE_ASSERT( engine::loop::load_qwen4_exp( dir + "/ckpt_final.safetensors", dir + "/ckpt_final.json", T, *ad, &err ), ( "Qwen4ExpPipeline: loop_dir: " + err ).c_str() );
+	if ( runtime::options().loop_zero ) engine::loop::zero_extra_passes( *ad );
+	const int H = config_.hidden_size, hc = config_.hc_mult, R = pod::MAX_ROWS;
+	ENGINE_ASSERT( ad->hidden == H && ad->hc == hc && ad->core_end <= config_.num_layers && ad->core_start > config_.ple_layer, "Qwen4ExpPipeline: the loop adapter does not fit this model" );
+	ENGINE_ASSERT( runtime::options().speculator != "mtp" && !steer_.on(), "Qwen4ExpPipeline: a looped core runs without MTP and steering" );
+	int nlin = 0, nattn = 0, total_lin = 0, total_attn = 0;
+	for ( int L = 0; L < config_.num_layers; ++L ) {
+		const bool full = config_.is_full_attention( L );
+		( full ? total_attn : total_lin )++;
+		if ( L >= ad->core_start && L < ad->core_end ) ( full ? nattn : nlin )++;
+	}
+	loop_.on = true;
+	loop_.passes = T;
+	loop_.core0 = ad->core_start;
+	loop_.core1 = ad->core_end;
+	loop_.nlin = nlin;
+	loop_.nattn = nattn;
+	loop_.lin_base = total_lin;
+	loop_.attn_base = total_attn;
+	loop_.rank = ad->entry.rank;
+	loop_.cd_omega = static_cast<float>( runtime::options().loop_cd_omega );
+	*extra_linear = ( T - 1 ) * nlin;
+	*extra_attn = ( T - 1 ) * nattn;
+	const size_t n = static_cast<size_t>( R ) * hc * H;
+	if ( T > 1 ) {
+		loop_.anchor = static_cast<float*>( engine::core::arena_alloc( arena, n * sizeof( float ) ) );
+		loop_.sprev = static_cast<float*>( engine::core::arena_alloc( arena, n * sizeof( float ) ) );
+		loop_.scratch = static_cast<float*>( engine::core::arena_alloc( arena, engine::modules::Loop::entry_flat_scratch_floats( hc, H, ad->entry.rank ) * sizeof( float ) ) );
+	}
+	loop_.lora_main = static_cast<float*>( engine::core::arena_alloc( arena, engine::modules::Loop::lora_scratch_floats( R, 128 ) * sizeof( float ) ) );
+	loop_.lora_side = static_cast<float*>( engine::core::arena_alloc( arena, engine::modules::Loop::lora_scratch_floats( R, 128 ) * sizeof( float ) ) );
+	loop_.host = std::move( ad );
+	if ( rank_ == 0 )
+		LOG_INFO( "[loop] core layers %d-%d x %d passes (%s): %d GDN and %d attention layers of extra state, %.0f MiB of stream buffers\n", loop_.core0, loop_.core1 - 1, T, dir.c_str(),
+			*extra_linear, *extra_attn, T > 1 ? 2.0 * n * sizeof( float ) / 1048576.0 : 0.0 );
+}
+
+// The adapter's tensors on the device, this rank's slices of the sharded sites; the router and the GDN gate projections carry their LoRA folded into per-pass copies
+void Qwen4ExpPipeline::loop_upload( backend::stream_t stream ) {
+	using engine::loop::Lora;
+	const auto& ad = *loop_.host;
+	const int tp = tp_, hd = config_.head_dim, H = config_.hidden_size, hc = config_.hc_mult, D = hc * H, qh = q_heads_, kvh = kv_heads_;
+	auto up = [&]( const std::vector<float>& v ) {
+		float* d = static_cast<float*>( engine::core::arena_alloc( *arena_, v.size() * sizeof( float ) ) );
+		backend::memcpy_sync( d, v.data(), v.size() * sizeof( float ), backend::Copy::H2D );
+		return static_cast<const float*>( d );
+	};
+	using Span = std::pair<int, int>;
+	// rows [a0, a0 + an) of A, the column spans of B (concatenated)
+	auto slice = [&]( const Lora& l, int pass, int a0, int an, const std::vector<Span>& cols ) {
+		LoopLora o;
+		if ( an < 0 ) an = l.in;
+		int bn = 0;
+		for ( const Span& c : cols ) bn += c.second;
+		if ( cols.empty() ) bn = l.out;
+		const std::vector<float> a( l.a.begin() + static_cast<size_t>( a0 ) * l.rank, l.a.begin() + static_cast<size_t>( a0 + an ) * l.rank );
+		const std::vector<float>& bf = l.b_for( pass );
+		std::vector<float> b( static_cast<size_t>( l.rank ) * bn );
+		for ( int j = 0; j < l.rank; ++j ) {
+			size_t at = 0;
+			if ( cols.empty() ) { for ( int c = 0; c < l.out; ++c ) b[static_cast<size_t>( j ) * bn + at++] = bf[static_cast<size_t>( j ) * l.out + c]; }
+			else for ( const Span& c : cols )
+				for ( int q = 0; q < c.second; ++q ) b[static_cast<size_t>( j ) * bn + at++] = bf[static_cast<size_t>( j ) * l.out + c.first + q];
+		}
+		o.a = up( a ); o.b = up( b ); o.in = an; o.rank = l.rank; o.out = bn;
+		return o;
+	};
+	const int kv_slice = tp >= 2 ? rank_ / ( tp / 2 ) : 0;
+	const int qkv_q = 2048 / tp, qkv_k = 2048 / tp, qkv_v = 6144 / tp, z_n = 6144 / tp;
+	auto fold_half = [&]( const pod::TensorView& base, const std::vector<float>& delta ) {   // base + delta, fp16, same shape
+		const size_t n = static_cast<size_t>( base.shape[0] ) * base.shape[1];
+		std::vector<backend::half_t> w( n );
+		backend::memcpy_sync( w.data(), base.data, n * sizeof( backend::half_t ), backend::Copy::D2H );
+		for ( size_t i = 0; i < n; ++i ) w[i] = backend::from_float_half( backend::to_float( w[i] ) + delta[i] );
+		int shape[2] = { static_cast<int>( base.shape[0] ), static_cast<int>( base.shape[1] ) };
+		pod::TensorView t = engine::core::arena_alloc_tensor( *arena_, pod::DType::FP16, shape, 2 );
+		backend::memcpy_sync( t.data, w.data(), n * sizeof( backend::half_t ), backend::Copy::H2D );
+		return t;
+	};
+	auto build = [&]( const std::map<std::string, Lora>& sites, int layer, int pass ) {
+		LoopLayer w;
+		const auto find = [&]( const std::string& sub ) -> const Lora* {
+			const auto it = sites.find( "layers." + std::to_string( layer ) + "." + sub );
+			return it == sites.end() ? nullptr : &it->second;
+		};
+		const auto& lw = layers_[layer];
+		if ( const Lora* l = find( "self_attn.q_proj" ) ) w.q = slice( *l, pass, 0, -1, { { rank_ * qh * hd * 2, qh * hd * 2 } } );
+		if ( const Lora* l = find( "self_attn.k_proj" ) ) w.k = slice( *l, pass, 0, -1, { { kv_slice * hd, kvh * hd } } );
+		if ( const Lora* l = find( "self_attn.v_proj" ) ) w.v = slice( *l, pass, 0, -1, { { kv_slice * hd, kvh * hd } } );
+		if ( const Lora* l = find( "self_attn.o_proj" ) ) w.o = slice( *l, pass, rank_ * qh * hd, qh * hd, {} );
+		if ( const Lora* l = find( "linear_attn.in_proj_qkv" ) )
+			w.qkv = slice( *l, pass, 0, -1, { { rank_ * qkv_q, qkv_q }, { 2048 + rank_ * qkv_k, qkv_k }, { 4096 + rank_ * qkv_v, qkv_v } } );
+		if ( const Lora* l = find( "linear_attn.in_proj_z" ) ) w.z = slice( *l, pass, 0, -1, { { rank_ * z_n, z_n } } );
+		if ( const Lora* l = find( "linear_attn.out_proj" ) ) w.out = slice( *l, pass, rank_ * z_n, z_n, {} );
+		for ( int which = 0; which < 2; ++which ) {   // in_proj_a, in_proj_b: W[o, i] += sum_j B[j, o0 + o] A[i, j]
+			const Lora* l = find( which == 0 ? "linear_attn.in_proj_a" : "linear_attn.in_proj_b" );
+			if ( !l ) continue;
+			const pod::TensorView& base = which == 0 ? lw.in_proj_a : lw.in_proj_b;
+			const int rows = static_cast<int>( base.shape[0] ), cols = static_cast<int>( base.shape[1] ), o0 = rank_ * rows;
+			const std::vector<float>& bf = l->b_for( pass );
+			std::vector<float> delta( static_cast<size_t>( rows ) * cols, 0.0f );
+			for ( int o = 0; o < rows; ++o )
+				for ( int i = 0; i < cols; ++i ) {
+					float acc = 0.0f;
+					for ( int j = 0; j < l->rank; ++j ) acc += bf[static_cast<size_t>( j ) * l->out + o0 + o] * l->a[static_cast<size_t>( i ) * l->rank + j];
+					delta[static_cast<size_t>( o ) * cols + i] = acc;
+				}
+			( which == 0 ? w.in_a : w.in_b ) = fold_half( base, delta );
+		}
+		if ( const Lora* l = find( "mlp.gate" ) ) {   // the router [hidden, experts]: W[h, e] += sum_j A[h, j] B[j, e]
+			const int rows = static_cast<int>( lw.router.shape[0] ), cols = static_cast<int>( lw.router.shape[1] );
+			const std::vector<float>& bf = l->b_for( pass );
+			std::vector<float> delta( static_cast<size_t>( rows ) * cols, 0.0f );
+			for ( int h = 0; h < rows; ++h )
+				for ( int j = 0; j < l->rank; ++j ) {
+					const float av = l->a[static_cast<size_t>( h ) * l->rank + j];
+					for ( int e = 0; e < cols; ++e ) delta[static_cast<size_t>( h ) * cols + e] += av * bf[static_cast<size_t>( j ) * l->out + e];
+				}
+			w.router = fold_half( lw.router, delta );
+		}
+		if ( rank_ == 0 ) {
+			if ( const Lora* l = find( "mlp.shared_expert.gate_proj" ) ) w.sh_gate = slice( *l, pass, 0, -1, {} );
+			if ( const Lora* l = find( "mlp.shared_expert.up_proj" ) ) w.sh_up = slice( *l, pass, 0, -1, {} );
+			if ( const Lora* l = find( "mlp.shared_expert.down_proj" ) ) w.sh_down = slice( *l, pass, 0, -1, {} );
+		}
+		return w;
+	};
+	const int nc = loop_.core1 - loop_.core0;
+	// coda layers that carry LoRAs: the leading ones of the coda
+	int coda_n = 0;
+	for ( const auto& kv : ad.coda ) coda_n = std::max( coda_n, std::atoi( kv.first.c_str() + 7 ) - loop_.core1 + 1 );
+	for ( int l = loop_.core1; l < loop_.core1 + coda_n; ++l ) loop_.coda.push_back( build( ad.coda, l, 1 ) );
+	if ( loop_.passes > 1 ) {
+		for ( int p = 1; p < loop_.passes; ++p )
+			for ( int l = loop_.core0; l < loop_.core1; ++l ) loop_.core.push_back( build( ad.core, l, p ) );
+		loop_.norm_s = up( ad.entry.norm_s );
+		loop_.norm_a = up( ad.entry.norm_a );
+		loop_.ea = up( *ad.entry.pass[0].a );
+		loop_.eb = up( *ad.entry.pass[0].b );
+		for ( const auto& e : ad.entry.pass ) loop_.entry.push_back( { up( e.gs_tanh ), up( e.gm ) } );
+		loop_.mixer.resize( nc );
+		for ( const auto& kv : ad.mixers ) {
+			LoopMixer& mx = loop_.mixer[kv.first - loop_.core0];
+			mx.norm = up( kv.second.norm );
+			mx.a = up( *kv.second.a );
+			mx.b = up( *kv.second.b );
+			for ( const auto& g : kv.second.gamma ) mx.gamma.push_back( up( g ) );
+			for ( const auto& k : kv.second.one_plus_dkappa ) mx.opk.push_back( up( k ) );
+		}
+	}
+	(void) D;
+	if ( rank_ == 0 ) LOG_INFO( "[loop] adapter on the device: %zu extra-pass layers, %zu coda layers with LoRAs, %zu mixers\n", loop_.core.size(), loop_.coda.size(), ad.mixers.size() );
+	loop_.host.reset();
+}
+
+void Qwen4ExpPipeline::lora_site( const LoopLora& l, const void* x, void* y, int m, backend::stream_t stream, bool side ) {
+	if ( !l.valid() ) return;
+	engine::modules::Loop::lora_add( static_cast<const backend::half_t*>( x ), l.a, l.b, static_cast<backend::half_t*>( y ), side ? loop_.lora_side : loop_.lora_main, m, l.in, l.rank, l.out, stream );
+}
+
+// The looped layers: pass 0 as the stock model, then each extra pass from the workspace entry of the anchor and the previous pass's exit, a mixer before every layer.
+// The entry and the mixers rewrite the streams, so the site before each of them must not hand the next site pre-normed streams (next_norm = null) and the pending
+// gated add is flushed first
+void Qwen4ExpPipeline::core_passes( int m, backend::stream_t stream, int& linear_idx, int& attn_idx ) {
+	const int H = config_.hidden_size, hc = config_.hc_mult, nc = loop_.core1 - loop_.core0, T = loop_.passes;
+	const size_t bytes = static_cast<size_t>( m ) * hc * H * sizeof( float );
+	ENGINE_ASSERT( !snap_taps_, "Qwen4ExpPipeline::core_passes: a looped core runs without a drafter" );
+	flush_apply( m, stream );
+	if ( T > 1 ) backend::memcpy_async( loop_.anchor, streams_.data, bytes, backend::Copy::D2D, stream );
+	const int lin0 = linear_idx, attn0 = attn_idx;
+	for ( int p = 0; p < T; ++p ) {
+		if ( p > 0 ) {
+			const auto& g = loop_.entry[p - 1];
+			engine::modules::Loop::entry_flat( loop_.anchor, loop_.sprev, streams_.ptr<float>(), loop_.norm_s, loop_.norm_a, loop_.ea, loop_.eb, g.gs, g.gm, loop_.scratch, m, hc, H,
+				loop_.rank, config_.rms_norm_eps, stream );
+		}
+		int li = p == 0 ? lin0 : loop_.lin_base + ( p - 1 ) * loop_.nlin, ai = p == 0 ? attn0 : loop_.attn_base + ( p - 1 ) * loop_.nattn;
+		for ( int L = loop_.core0; L < loop_.core1; ++L ) {
+			auto& lw = layers_[L];
+			lora_ = p > 0 ? &loop_.core[( p - 1 ) * nc + ( L - loop_.core0 )] : nullptr;
+			if ( p > 0 && loop_.mixer[L - loop_.core0].norm ) {
+				const LoopMixer& mx = loop_.mixer[L - loop_.core0];
+				flush_apply( m, stream );
+				engine::modules::Loop::mixer( streams_.ptr<float>(), loop_.sprev, mx.norm, mx.a, mx.b, mx.gamma[p - 1], mx.opk[p - 1], loop_.scratch, m, hc, H, loop_.rank, config_.rms_norm_eps, stream );
+			}
+			attn_site( lw, lw.is_full_attention ? ai++ : li++, L, m, stream, lw.mlp_hc.norm.ptr<const backend::half_t>() );
+			// the next site's pre-normed streams are only valid when nothing edits the streams in between
+			const bool last = L + 1 == loop_.core1;
+			const bool edits = p > 0 || ( last && p + 1 < T ) || ( last && p + 1 == T && T > 1 && loop_.cd_omega != 0.0f );
+			const backend::half_t* next = nullptr;
+			if ( !edits && !last ) next = layers_[L + 1].attn_hc.norm.ptr<const backend::half_t>();
+			else if ( !edits && last && L + 1 != config_.ple_layer ) next = layers_[L + 1].attn_hc.norm.ptr<const backend::half_t>();
+			mlp_site( lw, L, m, stream, next );
+			trace_rows( 600 + L, streams_.data, true, m, stream );
+		}
+		if ( p + 1 < T ) {
+			flush_apply( m, stream );
+			backend::memcpy_async( loop_.sprev, streams_.data, bytes, backend::Copy::D2D, stream );
+		}
+	}
+	if ( T > 1 && loop_.cd_omega != 0.0f ) {
+		flush_apply( m, stream );
+		engine::modules::Loop::loop_cd( streams_.ptr<float>(), loop_.sprev, loop_.cd_omega, m, hc * H, 1, config_.rms_norm_eps, stream );
+	}
+	lora_ = nullptr;
+	linear_idx = lin0 + loop_.nlin;
+	attn_idx = attn0 + loop_.nattn;
 }
 
 bool Qwen4ExpPipeline::rebalance_experts( backend::stream_t stream ) {
@@ -1666,8 +1900,17 @@ void Qwen4ExpPipeline::forward_body( int m, backend::stream_t stream ) {
 	engine::modules::GatedResidual::init_streams( embed_rows_.ptr<const backend::half_t>(), streams_.ptr<float>(), m, H, hc, stream );
 	trace_rows( 1000, streams_.data, true, m, stream );
 	int linear_idx = 0, attn_idx = 0;
+	lora_ = nullptr;
 	for ( int L = 0; L < config_.num_layers; ++L ) {
 		auto& lw = layers_[L];
+		if ( loop_.on ) {
+			if ( L == loop_.core0 ) {
+				core_passes( m, stream, linear_idx, attn_idx );
+				L = loop_.core1 - 1;
+				continue;
+			}
+			lora_ = L >= loop_.core1 && L - loop_.core1 < static_cast<int>( loop_.coda.size() ) ? &loop_.coda[L - loop_.core1] : nullptr;
+		}
 		if ( L == config_.ple_layer ) {
 			if ( ple_rows_ ) ple_prepare( *ple_rows_, m, stream );
 			ple_forward( m, stream );
@@ -1694,6 +1937,7 @@ void Qwen4ExpPipeline::forward_body( int m, backend::stream_t stream ) {
 		}
 		trace_rows( 600 + L, streams_.data, true, m, stream );
 	}
+	lora_ = nullptr;
 	flush_apply( m, stream );
 
 	// Final mixer (the gated residual without the post gate) collapses the streams into the head's input; every rank projects its vocabulary shard

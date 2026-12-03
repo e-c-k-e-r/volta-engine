@@ -106,14 +106,14 @@ void entry_out_kernel( const float* __restrict__ anchor, const float* __restrict
 	}
 }
 
-// grid (rows, 4), 256 threads
+// grid (rows, groups), 256 threads: the RMS match over one span of a row
 __global__ __launch_bounds__( 256 )
-void loop_cd_kernel( float* __restrict__ f, const float* __restrict__ ref, float omega, int hidden, float eps ) {
-	const size_t row = static_cast<size_t>( blockIdx.x ) * 4 + blockIdx.y;
-	float* m = f + row * hidden;
-	const float* q = ref + row * hidden;
+void loop_cd_kernel( float* __restrict__ f, const float* __restrict__ ref, float omega, int span, float eps ) {
+	const size_t off = static_cast<size_t>( blockIdx.x ) * gridDim.y * span + static_cast<size_t>( blockIdx.y ) * span;
+	float* m = f + off;
+	const float* q = ref + off;
 	float sm = 0.0f, sp = 0.0f;
-	for ( int i = threadIdx.x; i < hidden; i += blockDim.x ) {
+	for ( int i = threadIdx.x; i < span; i += blockDim.x ) {
 		const float push = m[i] + omega * ( m[i] - q[i] );
 		sm += m[i] * m[i];
 		sp += push * push;
@@ -122,8 +122,85 @@ void loop_cd_kernel( float* __restrict__ f, const float* __restrict__ ref, float
 	__syncthreads();
 	sp = engine::math::block_sum<8>( sp );
 	__syncthreads();
-	const float k = sqrtf( sm / hidden + eps ) / sqrtf( sp / hidden + eps );
-	for ( int i = threadIdx.x; i < hidden; i += blockDim.x ) m[i] = ( m[i] + omega * ( m[i] - q[i] ) ) * k;
+	const float k = sqrtf( sm / span + eps ) / sqrtf( sp / span + eps );
+	for ( int i = threadIdx.x; i < span; i += blockDim.x ) m[i] = ( m[i] + omega * ( m[i] - q[i] ) ) * k;
+}
+
+// Flash-Next entry: cat[r] = [ns (hc * H), na (hc * H)] with weighted per-stream norms; grid (rows, hc)
+__global__ __launch_bounds__( 256 )
+void entry_flat_norm_kernel( const float* __restrict__ anchor, const float* __restrict__ sp, const float* __restrict__ ws, const float* __restrict__ wa, float* __restrict__ cat,
+	int hc, int hidden, float eps ) {
+	const int r = blockIdx.x, s = blockIdx.y;
+	const size_t D = static_cast<size_t>( hc ) * hidden;
+	const float* a = anchor + r * D + s * hidden;
+	const float* p = sp + r * D + s * hidden;
+	float* c = cat + r * 2 * D + s * hidden;
+	float sa = 0.0f, ss = 0.0f;
+	for ( int i = threadIdx.x; i < hidden; i += blockDim.x ) { sa += a[i] * a[i]; ss += p[i] * p[i]; }
+	sa = engine::math::block_sum<8>( sa );
+	__syncthreads();
+	ss = engine::math::block_sum<8>( ss );
+	__syncthreads();
+	const float ia = rsqrtf( sa / hidden + eps ), is = rsqrtf( ss / hidden + eps );
+	for ( int i = threadIdx.x; i < hidden; i += blockDim.x ) {
+		c[i] = p[i] * is * ( 1.0f + ws[s * hidden + i] );
+		c[D + i] = a[i] * ia * ( 1.0f + wa[s * hidden + i] );
+	}
+}
+
+// out = a + gs * (ns * rms(a) - a) + gm * delta, delta[g] = sum_j t[r, j] B[j, g]; grid (rows, hc)
+__global__ __launch_bounds__( 256 )
+void entry_flat_out_kernel( const float* __restrict__ anchor, const float* __restrict__ cat, const float* __restrict__ t, const float* __restrict__ b, const float* __restrict__ gs,
+	const float* __restrict__ gm, float* __restrict__ out, int hc, int hidden, int rank, float eps ) {
+	__shared__ float tr[128];
+	const int r = blockIdx.x, s = blockIdx.y;
+	const size_t D = static_cast<size_t>( hc ) * hidden;
+	const float* a = anchor + r * D + s * hidden;
+	const float* ns = cat + r * 2 * D + s * hidden;
+	if ( threadIdx.x < rank ) tr[threadIdx.x] = t[static_cast<size_t>( r ) * rank + threadIdx.x];
+	float sa = 0.0f;
+	for ( int i = threadIdx.x; i < hidden; i += blockDim.x ) sa += a[i] * a[i];
+	sa = engine::math::block_sum<8>( sa );
+	__syncthreads();
+	const float rms_a = sqrtf( sa / hidden + eps );
+	for ( int i = threadIdx.x; i < hidden; i += blockDim.x ) {
+		const size_t g = static_cast<size_t>( s ) * hidden + i;
+		float d = 0.0f;
+		for ( int j = 0; j < rank; ++j ) d += tr[j] * b[static_cast<size_t>( j ) * D + g];
+		out[r * D + g] = a[i] + gs[g] * ( ns[i] * rms_a - a[i] ) + gm[g] * d;
+	}
+}
+
+// u[r] = weighted per-stream norm of m[r]; grid (rows, hc)
+__global__ __launch_bounds__( 256 )
+void mixer_norm_kernel( const float* __restrict__ m, const float* __restrict__ w, float* __restrict__ u, int hc, int hidden, float eps ) {
+	const int r = blockIdx.x, s = blockIdx.y;
+	const size_t D = static_cast<size_t>( hc ) * hidden;
+	const float* x = m + r * D + s * hidden;
+	float* o = u + r * D + s * hidden;
+	float ss = 0.0f;
+	for ( int i = threadIdx.x; i < hidden; i += blockDim.x ) ss += x[i] * x[i];
+	ss = engine::math::block_sum<8>( ss );
+	const float inv = rsqrtf( ss / hidden + eps );
+	for ( int i = threadIdx.x; i < hidden; i += blockDim.x ) o[i] = x[i] * inv * ( 1.0f + w[s * hidden + i] );
+}
+
+// x = opk * x + gamma * delta, in place; grid (rows, hc)
+__global__ __launch_bounds__( 256 )
+void mixer_out_kernel( float* __restrict__ x, const float* __restrict__ t, const float* __restrict__ b, const float* __restrict__ gamma, const float* __restrict__ opk, int hc, int hidden,
+	int rank ) {
+	__shared__ float tr[128];
+	const int r = blockIdx.x, s = blockIdx.y;
+	const size_t D = static_cast<size_t>( hc ) * hidden;
+	if ( threadIdx.x < rank ) tr[threadIdx.x] = t[static_cast<size_t>( r ) * rank + threadIdx.x];
+	__syncthreads();
+	for ( int i = threadIdx.x; i < hidden; i += blockDim.x ) {
+		const size_t g = static_cast<size_t>( s ) * hidden + i;
+		float d = 0.0f;
+		for ( int j = 0; j < rank; ++j ) d += tr[j] * b[static_cast<size_t>( j ) * D + g];
+		float* p = x + r * D + g;
+		*p = opk[g] * *p + gamma[g] * d;
+	}
 }
 
 } // namespace
@@ -146,8 +223,34 @@ void Loop::entry( const float* anchor, const float* s_prev, float* out, const fl
 	}
 }
 
-void Loop::loop_cd( float* f, const float* ref, float omega, int rows, int hidden, float eps, cudaStream_t stream ) {
-	loop_cd_kernel<<<dim3( rows, 4 ), 256, 0, stream>>>( f, ref, omega, hidden, eps );
+void Loop::entry_flat( const float* anchor, const float* s_prev, float* out, const float* norm_s, const float* norm_a, const float* a, const float* b, const float* gs_tanh, const float* gm,
+	float* scratch, int rows, int hc, int hidden, int rank, float eps, cudaStream_t stream ) {
+	const size_t D = static_cast<size_t>( hc ) * hidden;
+	float* cat = scratch;
+	float* t = scratch + static_cast<size_t>( kEntryTile ) * 2 * D;
+	for ( int r0 = 0; r0 < rows; r0 += kEntryTile ) {
+		const int n = std::min( kEntryTile, rows - r0 );
+		entry_flat_norm_kernel<<<dim3( n, hc ), 256, 0, stream>>>( anchor + r0 * D, s_prev + r0 * D, norm_s, norm_a, cat, hc, hidden, eps );
+		skinny_mm<float>( cat, a, t, n, static_cast<int>( 2 * D ), rank, rank, stream );
+		entry_flat_out_kernel<<<dim3( n, hc ), 256, 0, stream>>>( anchor + r0 * D, cat, t, b, gs_tanh, gm, out + r0 * D, hc, hidden, rank, eps );
+	}
+}
+
+void Loop::mixer( float* x, const float* m_src, const float* norm, const float* a, const float* b, const float* gamma, const float* one_plus_dkappa, float* scratch, int rows, int hc,
+	int hidden, int rank, float eps, cudaStream_t stream ) {
+	const size_t D = static_cast<size_t>( hc ) * hidden;
+	float* u = scratch;
+	float* t = scratch + static_cast<size_t>( kEntryTile ) * D;
+	for ( int r0 = 0; r0 < rows; r0 += kEntryTile ) {
+		const int n = std::min( kEntryTile, rows - r0 );
+		mixer_norm_kernel<<<dim3( n, hc ), 256, 0, stream>>>( m_src + r0 * D, norm, u, hc, hidden, eps );
+		skinny_mm<float>( u, a, t, n, static_cast<int>( D ), rank, rank, stream );
+		mixer_out_kernel<<<dim3( n, hc ), 256, 0, stream>>>( x + r0 * D, t, b, gamma, one_plus_dkappa, hc, hidden, rank );
+	}
+}
+
+void Loop::loop_cd( float* f, const float* ref, float omega, int rows, int span, int groups, float eps, cudaStream_t stream ) {
+	loop_cd_kernel<<<dim3( rows, groups ), 256, 0, stream>>>( f, ref, omega, span, eps );
 }
 
 } // namespace engine::modules
