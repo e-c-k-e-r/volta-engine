@@ -741,6 +741,20 @@ std::vector<std::string> src_candidates( const q::Model& m, q::SourceWeights& sr
 			}
 		return out;
 	}
+	if ( m.type == "qwen4_exp" ) {
+		// Flash-Next layout at any size (Qwen4-35B-A3B too): the decoder layers' attention, GDN, shared-expert and routed-expert projections and the head
+		// (the MTP block, the router, the gates and the small mixers stay as the original has them)
+		for ( int l = 0; l < m.layers; ++l ) {
+			const std::string p = "model.language_model.layers." + std::to_string( l ) + ".";
+			for ( const char* n : { "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "self_attn.indexer.index_qk_proj", "linear_attn.in_proj_qkv",
+					 "linear_attn.in_proj_z", "linear_attn.out_proj", "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj", "mlp.shared_expert.down_proj" } )
+				if ( src.has( p + n ) ) out.push_back( p + n );
+			for ( int e = 0; e < m.experts; ++e )
+				for ( const char* w : { ".gate_proj", ".up_proj", ".down_proj" } ) out.push_back( p + "mlp.experts." + std::to_string( e ) + w );
+		}
+		out.push_back( "lm_head" );
+		return out;
+	}
 	if ( m.type != "deepseek_v41" ) return out;
 	for ( int l = 0; l < m.layers; ++l ) {
 		const std::string p = "layers." + std::to_string( l ) + ".";
@@ -755,15 +769,35 @@ std::vector<std::string> src_candidates( const q::Model& m, q::SourceWeights& sr
 	return out;
 }
 
+// The prefixes of the original's stacked expert tensors (assemble_src fills it from the original's index)
+std::set<std::string> g_stacked;
+
 // The original tensor a planned base is read from ("<X>.slice.<g>": X), so its .weight / .scale leave the output once every planned base of it is there
 std::string src_owner( const std::string& base ) {
 	const size_t at = base.find( ".slice." );
-	return at == std::string::npos ? base : base.substr( 0, at );
+	if ( at != std::string::npos ) return base.substr( 0, at );
+	// a routed expert of a stacked original (<prefix>.experts.gate_up_proj [E, 2 I, H] and .down_proj [E, H, I]): the stacked tensor, which leaves the
+	// output once every expert of it is there (the gate and up projections of an expert share the gate_up tensor)
+	static const std::regex fused( R"(^(.*\.mlp\.experts)\.\d+\.(gate_proj|up_proj|down_proj)$)" );
+	std::smatch m;
+	if ( std::regex_match( base, m, fused ) && g_stacked.count( m[1].str() ) )
+		return m[1].str() + ( m[2].str() == "down_proj" ? ".down_proj" : ".gate_up_proj" );
+	return base;
 }
 
 // Without a template: the output is the original's directory with every quantized tensor's .weight (and .scale) replaced by its partial's
 // trellis, scales and companions plus the codebook flag; a shard without a quantized tensor is linked, the subdirectories too
 bool assemble_src( const Args& a, const std::vector<q::PlanTensor>& plan, int& kept ) {
+	g_stacked.clear();
+	{
+		std::ifstream f( a.src + "/model.safetensors.index.json" );
+		const auto j = nlohmann::json::parse( f, nullptr, false );
+		if ( !j.is_discarded() && j.contains( "weight_map" ) )
+			for ( const auto& kv : j["weight_map"].items() ) {
+				const std::string& n = kv.key();
+				if ( ends_with( n, ".mlp.experts.gate_up_proj" ) ) g_stacked.insert( n.substr( 0, n.size() - 13 ) );
+			}
+	}
 	std::map<std::string, std::vector<const q::PlanTensor*>> by_owner;
 	for ( const auto& t : plan ) by_owner[src_owner( t.base )].push_back( &t );
 	std::set<std::string> done_owner;   // every planned base of it has a partial
@@ -806,6 +840,7 @@ bool assemble_src( const Args& a, const std::vector<q::PlanTensor>& plan, int& k
 		q::StFile sf;
 		if ( !sf.open( from ) ) return false;
 		auto owner_of = [&]( const std::string& name ) {
+			if ( done_owner.count( name ) ) return name;   // a stacked expert tensor whose experts are all quantized
 			const size_t dot = name.rfind( '.' );
 			const std::string base = name.substr( 0, dot ), suf = name.substr( dot + 1 );
 			return ( suf == "weight" || suf == "scale" || suf == "weight_scale_inv" ) && done_owner.count( base ) ? base : std::string();

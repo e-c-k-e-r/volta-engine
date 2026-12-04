@@ -963,7 +963,9 @@ bool MoE::fused_decode( const pod::MoELayerWeights& weights, const pod::MoEScrat
 	const bool bits_ok = ebits >= 1 && ebits <= 8;   // the ROCm launch (exl3_moe.cu) takes any width
 #else
 	auto bok = []( int b ) { return ( b >= 1 && b <= 4 ) || ( b >= 9 && b <= 11 ); };   // 9 to 11: the half-integer rates 1.5 to 3.5
-	const bool bits_ok = weights.bits_dev ? bok( weights.bits_max ) : ( bok( ebits ) && bok( weights.up[0].bits ) && bok( weights.down[0].bits ) );
+	// 5 and 6 bpw: the tensor-core tile at one width a layer, plain trellises (no tile starts / gains)
+	auto bok56 = [&]( int b ) { return ( b == 5 || b == 6 ) && weights.ext_ptrs == nullptr && weights.up[0].bits == b && weights.down[0].bits == b; };
+	const bool bits_ok = weights.bits_dev ? bok( weights.bits_max ) : ( ( bok( ebits ) && bok( weights.up[0].bits ) && bok( weights.down[0].bits ) ) || bok56( ebits ) );
 #endif
 #if defined(USE_ROCM)
 	const bool rows_ok = true;   // blocks of MOE_COOP_MAX_ROWS rows

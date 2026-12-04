@@ -217,6 +217,24 @@ __device__ __forceinline__ bool read_run( const MoeCoopParams& p, int run_idx, i
 	return true;
 }
 
+// Word idx (0 to 63) of a tile held by the warp in two registers (words 0 to 31 and 32 to 63 of the lanes), the index per lane
+__device__ __forceinline__ uint32_t big_word( uint32_t r0, uint32_t r1, int idx ) {
+	const uint32_t v0 = __shfl_sync( 0xffffffffu, r0, idx & 31 );
+	const uint32_t v1 = __shfl_sync( 0xffffffffu, r1, idx & 31 );
+	return idx < 32 ? v0 : v1;
+}
+
+// Four windows of a lane at 5 or 6 bpw from the two words that hold them (dq4, exl3_dq.cuh)
+template <int cb, int bits>
+__device__ __forceinline__ void dq4_regs( uint32_t a, uint32_t b, int s2, FragB& frag ) {
+	const uint32_t w3 = fshift( b, a, s2 ) & 0xffff;
+	const uint32_t w2 = fshift( b, a, s2 + bits ) & 0xffff;
+	const uint32_t w1 = fshift( b, a, s2 + bits * 2 ) & 0xffff;
+	const uint32_t w0 = fshift( b, a, s2 + bits * 3 ) & 0xffff;
+	frag[0] = decode_3inst_2<cb>( w0, w1 );
+	frag[1] = decode_3inst_2<cb>( w2, w3 );
+}
+
 // GEMV tile: one column group of an (nrows, k) x (k, n) product, the rows being the run's slots (row r reads A at
 // A2 + rows[r] * a_stride2 half2 and writes C at rows[r] * c_stride), the whole block splitting k across its warps.
 // Body follows exl3_gemv_kernel (MMODE 1, CFG 0) for 3 bpw with register dequant.
@@ -246,7 +264,11 @@ __device__ __forceinline__ void gemv_tile(
 	constexpr int WKK = tile_wk<WN_>();
 	constexpr int TCOLS = tile_cols<WN_>();
 	// 2 bpw: a tile is 16 words, so one warp load (32 lanes) covers two adjacent tiles; the other widths load one tile per load, 24 or 32 lanes of it
-	constexpr int NL = BITS_ == 2 ? WNT / 2 : WNT;
+	// 5 and 6 bpw: a tile is 40 or 48 words, so it takes two warp loads (words lane and 32 + lane); the eight windows of a lane span two words
+	// of the tile (as at 3 bpw, dq8_regs_kbits), taken from the two loads by shuffles
+	constexpr bool BIG = BITS_ == 5 || BITS_ == 6;
+	static_assert( !BIG || !EXT, "the extended trellis is not decoded at 5 and 6 bpw" );
+	constexpr int NL = BIG ? 2 * WNT : BITS_ == 2 ? WNT / 2 : WNT;
 	constexpr int LW = BITS_ == 2 ? 32 : TW;
 	static_assert( BITS_ != 2 || WNT % 2 == 0, "2 bpw packs two tiles per warp load" );
 
@@ -268,6 +290,7 @@ __device__ __forceinline__ void gemv_tile(
 	const half2 hzero = __half2half2( __ushort_as_half( 0 ) );
 
 	int x_src_a = 0, x_src_b = 0, x_s2 = 0;
+	[[maybe_unused]] int big_a[2] = {}, big_b[2] = {}, big_s[2] = {};
 	// Half-integer rates: the word indices (< TW <= 28) and funnel shifts (< 32) of the two window groups, six 5-bit fields in one register
 	[[maybe_unused]] uint32_t x_pack = 0;
 	if constexpr ( HALF ) {
@@ -288,6 +311,18 @@ __device__ __forceinline__ void gemv_tile(
 		x_s2 = ( i2 + 1 ) * 32 - b2;
 		x_src_a = i0 % TW;
 		x_src_b = i2 % TW;
+	}
+	else if constexpr ( BIG ) {
+		// 5 and 6 bpw (dq4 of exl3_dq.cuh): the lane's windows 0 to 3 and 4 to 7 each take two words of the 40 or 48 word tile
+		#pragma unroll
+		for ( int g = 0; g < 2; ++g ) {
+			const int b0 = ( ( lane << 3 ) + 4 * g + 257 ) * BITS_ - 16;
+			const int b2 = b0 + 3 * BITS_ + 16;
+			const int i0 = b0 / 32, i2 = ( b2 - 1 ) / 32;
+			big_a[g] = i0 % TW;
+			big_b[g] = i2 % TW;
+			big_s[g] = ( i2 + 1 ) * 32 - b2;
+		}
 	}
 	else if constexpr ( BITS_ == 2 ) {
 		// 2 bpw: the 16 words of a tile; a window spans the previous word and the lane's own, the funnel shift being lane dependent
@@ -317,8 +352,11 @@ __device__ __forceinline__ void gemv_tile(
 	// The lanes past a tile's words (TW < 32) re-read its last word, which no shuffle takes: the loads need no lane test
 	const uint32_t* bp = B32 + static_cast<size_t>( ks0 ) * slice_stride + ( group * WN + wn ) * GW + min( lane, LW - 1 );
 
+	// 5 and 6 bpw: load l is tile l / 2's word l % 2 * 32 + lane (the last words of the tile re-read for the lanes past it)
+	const uint32_t* bp_big = B32 + static_cast<size_t>( ks0 ) * slice_stride + ( group * WN + wn ) * GW;
 	auto ld_b = [&]( int i, int l ) -> uint32_t {
-		return __ldcs( bp + static_cast<size_t>( i ) * slice_stride + l * LW );
+		if constexpr ( BIG ) return __ldcs( bp_big + static_cast<size_t>( i ) * slice_stride + ( l >> 1 ) * TW + min( ( l & 1 ) * 32 + lane, TW - 1 ) );
+		else return __ldcs( bp + static_cast<size_t>( i ) * slice_stride + l * LW );
 	};
 
 	uint32_t pf[PFD][NL];
@@ -434,6 +472,10 @@ __device__ __forceinline__ void gemv_tile(
 					exl3_gemv_ns::dq8_regs_half<BITS_ - 8, cb>( a7, b7, XP( 2 ), a3, b3, XP( 5 ), f0, f1 );
 					#undef XP
 				}
+				else if constexpr ( BIG ) {
+					dq4_regs<cb, BITS_>( big_word( bw[2 * t], bw[2 * t + 1], big_a[0] ), big_word( bw[2 * t], bw[2 * t + 1], big_b[0] ), big_s[0], f0 );
+					dq4_regs<cb, BITS_>( big_word( bw[2 * t], bw[2 * t + 1], big_a[1] ), big_word( bw[2 * t], bw[2 * t + 1], big_b[1] ), big_s[1], f1 );
+				}
 				else if constexpr ( BITS_ == 3 || BITS_ == 1 ) {
 					uint32_t awv = __shfl_sync( 0xffffffffu, bw[t], x_src_a );
 					const uint32_t bwv = __shfl_sync( 0xffffffffu, bw[t], x_src_b );
@@ -517,6 +559,10 @@ __device__ __forceinline__ void gemv_tile(
 					}
 					exl3_gemv_ns::dq8_regs_half<BITS_ - 8, cb>( a7, b7, XP( 2 ), a3, b3, XP( 5 ), f0, f1 );
 					#undef XP
+				}
+				else if constexpr ( BIG ) {
+					dq4_regs<cb, BITS_>( big_word( bw[2 * t], bw[2 * t + 1], big_a[0] ), big_word( bw[2 * t], bw[2 * t + 1], big_b[0] ), big_s[0], f0 );
+					dq4_regs<cb, BITS_>( big_word( bw[2 * t], bw[2 * t + 1], big_a[1] ), big_word( bw[2 * t], bw[2 * t + 1], big_b[1] ), big_s[1], f1 );
 				}
 				else if constexpr ( BITS_ == 3 || BITS_ == 1 ) {
 					uint32_t awv = __shfl_sync( 0xffffffffu, bw[t], x_src_a );
@@ -1374,8 +1420,8 @@ int pick_ksplit( int base, int kslices, int max_split, int num_sms ) {
 
 } // namespace
 
-// 1 to 4 bpw and the half-integer rates 1.5, 2.5 and 3.5 (width codes 9 to 11)
-static bool coop_bits_ok( int b ) { return ( b >= 1 && b <= 4 ) || ( b >= 9 && b <= 11 ); }
+// 1 to 6 bpw and the half-integer rates 1.5, 2.5 and 3.5 (width codes 9 to 11)
+static bool coop_bits_ok( int b ) { return ( b >= 1 && b <= 6 ) || ( b >= 9 && b <= 11 ); }
 
 void exl3_moe_coop_launch( const MoeCoopParams& p_in, int device, cudaStream_t stream ) {
 	using namespace exl3_moe_coop_ns;
@@ -1455,23 +1501,30 @@ void exl3_moe_coop_launch( const MoeCoopParams& p_in, int device, cudaStream_t s
 	}
 	auto by_mode = [&]( auto bits_c ) {
 		constexpr int B = decltype( bits_c )::value;
-		if ( ext ) {
-			launch_ab<B, 0, true>( p, grid_a, grid_b, smem_a, smem_b, device, stream );
-			return;
+		if constexpr ( B == 5 || B == 6 ) {   // the tensor-core tile on plain trellises only (MoE::fused_decode)
+			launch_ab<B, 0>( p, grid_a, grid_b, smem_a, smem_b, device, stream );
 		}
-		switch ( mode ) {
-			case 1: launch_ab<B, 1>( p, grid_a, grid_b, smem_a, smem_b, device, stream ); break;
-			case 2:   // int8 at any run width: an A/B mode of the 3-bit tile
-				if constexpr ( B == 3 ) { launch_ab<B, 2>( p, grid_a, grid_b, smem_a, smem_b, device, stream ); break; }
-				[[fallthrough]];
-			case 3: launch_ab<B, 3>( p, grid_a, grid_b, smem_a, smem_b, device, stream ); break;
-			default: launch_ab<B, 0>( p, grid_a, grid_b, smem_a, smem_b, device, stream ); break;
+		else {
+			if ( ext ) {
+				launch_ab<B, 0, true>( p, grid_a, grid_b, smem_a, smem_b, device, stream );
+				return;
+			}
+			switch ( mode ) {
+				case 1: launch_ab<B, 1>( p, grid_a, grid_b, smem_a, smem_b, device, stream ); break;
+				case 2:   // int8 at any run width: an A/B mode of the 3-bit tile
+					if constexpr ( B == 3 ) { launch_ab<B, 2>( p, grid_a, grid_b, smem_a, smem_b, device, stream ); break; }
+					[[fallthrough]];
+				case 3: launch_ab<B, 3>( p, grid_a, grid_b, smem_a, smem_b, device, stream ); break;
+				default: launch_ab<B, 0>( p, grid_a, grid_b, smem_a, smem_b, device, stream ); break;
+			}
 		}
 	};
 	switch ( p.bits ) {
 		case 1: by_mode( std::integral_constant<int, 1>() ); break;
 		case 2: by_mode( std::integral_constant<int, 2>() ); break;
 		case 3: by_mode( std::integral_constant<int, 3>() ); break;
+		case 5: by_mode( std::integral_constant<int, 5>() ); break;
+		case 6: by_mode( std::integral_constant<int, 6>() ); break;
 		case 9: by_mode( std::integral_constant<int, 9>() ); break;
 		case 10: by_mode( std::integral_constant<int, 10>() ); break;
 		case 11: by_mode( std::integral_constant<int, 11>() ); break;

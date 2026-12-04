@@ -73,6 +73,7 @@ The model type is read from the checkpoint, never configured. Anything else is a
 | Side streams: independent chains of a decode layer run side by side (GLM: shared expert beside the MoE, KDA gate projections, the MLA kv, indexer-key and indexer-query chains; Flash-Next: shared expert, GDN z and gate projections, attention k / v projections and the QSA indexer); NVFP4 and FP16 projections only, trellis ones share one workspace per device | default | `side_streams` (A/B) | `test_glm_rows` with the option on and off |
 | One kernel for the all-reduce and the hyper-connection post-step (GLM and DeepSeek, decode-sized rows) | default | `hc_fuse` (A/B) | `test_all_reduce` (bit-identical to the two launches) |
 | 2-bit trellis experts: persistent kernel and fused cooperative decode kernels (Flash-Next 2.0 bpw EXL3) | default | | `bench_decode --model <checkpoint>` |
+| 5 and 6 bit trellis experts on the fused cooperative decode kernel (Qwen4-35B-A3B 5.06 bpw EXL3; the tensor-core tile, plain trellises, one width a layer) | default | | `bench_decode --model <checkpoint>` |
 | Per-pipeline startup memory breakdown (buffers, weights by kind, drafter) | opt-in | `mem_log` | |
 
 ## Speculation

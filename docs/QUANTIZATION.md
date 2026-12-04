@@ -96,6 +96,7 @@ MoE prefill takes 128-column tiles in that order, which hold as many accumulator
 | GLM-5.3-Flash-exl3-3.05bpw | 3.05 | 6 | | 6 | |
 | Qwen3.8-27B-DFlash2-EXL3-5.0bpw (drafter) | 5.0 | 6 | | | |
 | Qwen3-VL-32B-Instruct-exl3-6bpw (MiniMax-H3 text tower) | 6.0 | 6 | | | `mcg` codebook, the others `mul1`; each conversion calibrated on 250 rows of 2048 tokens |
+| Qwen4-35B-A3B-exl3-5bpw (`volta_quantize`) | 5.06 | 6 | FP16 | FP16 | routed experts 5 bits, every other trellis tensor 6 bits; router, gates, mixers and the MTP block as in the original |
 
 The NVFP4 checkpoints: `Qwen3.8-Flash-Next-NVFP4` is modelopt `MIXED_PRECISION`: routed experts NVFP4 (group 16; `weight` U8 packed, `weight_scale` E4M3 per 16
 values, `weight_scale_2`, `input_scale`), the MTP head's experts FP8 E4M3 (128 x 128 blocks), the n-gram table FP8, everything else BF16. `GLM-5.3-Flash-NVFP4` is the
@@ -309,13 +310,16 @@ calibration mixed by their token counts; `tests/tools/hess_merge.py --out DIR --
   `--plan` lists what would be done without a GPU. The original's tensors are read as BF16, FP16, FP32 or FP8 E4M3 with block scales
   (`weight_scale_inv`), from fused experts (`experts.gate_up_proj`, `experts.down_proj`), and GLM's fused `qkv_proj` from `q_proj`, `k_proj` and
   `v_proj`; a tensor the original lacks or shapes differently (the vision tower's padded widths) stays as the template has it.
-* **Without a template** (DeepSeek-V4.1): the tensors the model's loader reads as EXL3 are the candidates (the attention projections, `wo_a` cut into
+* **Without a template** (DeepSeek-V4.1 and the Flash-Next layout, Qwen4-35B-A3B included): the tensors the model's loader reads as EXL3 are the candidates (DeepSeek: the attention projections, `wo_a` cut into
   its output groups' slices `attn.wo_a.slice.<g>`, the shared and routed experts, `engram.wkv` and `head`), each quantized at the width of the first
   `--widths` pattern its name matches (or `--bits`; neither: kept as the original has it) with `--codebook` (mul1 by default). The output is the
   original's directory with each quantized tensor's `.weight` and `.scale` replaced by its trellis, scales, companions and codebook flag; a shard with
   nothing quantized is linked, and one that is mostly something else (the Engram tables beside `engram.wkv`) stays linked with its quantized tensors
   in `<shard>.exl3.safetensors`, which the index lists for them. The original's E8M0 block scales (`.scale`, MXFP4 experts and FP8 32 x 32) and
-  row bands of a tensor (`<X>.slice.<g>`) are read as the source.
+  row bands of a tensor (`<X>.slice.<g>`) are read as the source. For the Flash-Next layout the candidates are each decoder layer's attention (with the
+  indexer's `index_qk_proj`), GDN, shared-expert and routed-expert projections and `lm_head`; the router, gates, mixers, PLE, vision tower and MTP block stay as
+  the original has them. Experts stacked in the original (`gate_up_proj`, `down_proj`) leave the output once every expert of the layer is quantized, and the
+  per-expert trellis tensors are written into that shard.
 * **Hessians.** `--hess` is a capture directory of `test_ppl --calibrate` (`hessian_dir`), mapped to the tensors by the model's sites (above;
   `--ranks` the capture's rank count); the row-parallel inputs' per-rank files form a block diagonal. A routed expert's down projection takes the
   Hessian of its own activation (the model's SwiGLU, with GLM's limit) over the rows of the route dump (`--route`; `--route-rows` caps the rows per
@@ -479,3 +483,18 @@ KL( teacher || model ) over token sequences.
   picks of compressed entries the attention holds fixed; a compressed KV source's entries are differentiated in the source layer only (the layers
   that reuse them read them detached). The output links the shards it leaves unchanged (the Engram tables). `--expert-gib` as GLM's;
   `--check-trace` is GLM's only. `test_train_dsv41_layer` checks a layer against central differences ([TESTS.md](TESTS.md)).
+
+## Qwen4-35B-A3B
+
+Quality against the BF16 original on the model's own answers (`test_ear`, 30 samples of 5 kinds, 46857 scored tokens; the reference's top 256 distribution), the
+calibration being 710 prompts answered by the model at effort `high` (the nine prompt rounds of the Flash-Next corpus), Hessians and route dumps of one pass:
+
+| Checkpoint | EAR (all) | KLD | top-1 | Weights a GPU (TP=4) | Decode, one row |
+|---|---|---|---|---|---|
+| BF16 (FP16 experts, dense) | | | | 16.9 GiB | 8.3 ms |
+| NVFP4, round to nearest (`nvfp4_experts`, `nvfp4_dense=all`) | 0.8925 | 0.145 | 89.0% | | |
+| NVFP4, calibrated (`volta_nvfp4 --experts` and `--model flash`) | 0.9224 | 0.0867 | 91.8% | | 6.2 ms |
+| EXL3 5.06 bpw (`volta_quantize`, experts 5 bits, the rest 6) | 0.9570 | 0.0298 | 95.3% | 5.9 GiB | 10.2 ms |
+
+The EXL3 5 and 6 bit experts decode on the fused cooperative MoE kernel (tensor-core tile, one width a layer, plain trellises); 7 and 8 bit experts, mixed widths in
+a layer and the extended trellis take the persistent kernel.

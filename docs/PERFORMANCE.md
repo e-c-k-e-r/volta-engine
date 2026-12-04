@@ -103,6 +103,9 @@ Decode tok/s, tokens per round in parentheses.
 | GLM-5.3-Flash | EXL3 3.05 bpw, Volta order | 15.8 | 18.6 | 24.1 | 31.0 | 38.0 | 42.7 |
 | Gemma 4 31B | EXL3 4.0 bpw, stock order | 14.8 | 21.2 | 27.0 | 30.6 | 35.6 | 37.7 |
 | Gemma 4 E4B | GGUF Q4_0, one GPU | 8.8 | 9.6 | 11.5 | 16.3 | 17.8 | 18.8 |
+| Qwen4-35B-A3B | BF16 original (FP16 dense experts) | 8.3 | | | 14.7 | | |
+| Qwen4-35B-A3B | NVFP4, calibrated | 6.2 | | | 11.0 | | |
+| Qwen4-35B-A3B | EXL3 5.06 bpw, Volta order | 10.2 | | | 16.7 | | |
 
 Flash-Next's one-row time includes the n-gram embedding lookups on the host, which vary from run to run by up to 2 ms; its run needs
 `vram_reserve_mib=1536` for the verify graphs of up to 16 rows (and `max_image_tokens=0`).
