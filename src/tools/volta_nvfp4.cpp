@@ -7,7 +7,16 @@
 //
 //   volta_nvfp4 --src <NVFP4 checkpoint> --hess <capture dir> --out <dir> [--model flash|glm] [--groups a,b] [--layers lo-hi] [--tp 4]
 //               [--devices 0,1,2,3] [--rtn]
+//
+// --experts: the routed experts of a checkpoint that holds them as the Hugging Face release does (Qwen4-35B-A3B: stacked BF16 gate_up_proj [E, 2 I, H]
+// and down_proj [E, H, I]), quantized to NVFP4 in the modelopt layout, a shard a layer (experts-L<layer>.safetensors, per-expert names
+// <layers>.<L>.mlp.experts.<e>.<gate|up|down>_proj.weight / .weight_scale / .weight_scale_2) and an index, which the engine reads as `nvfp4_experts`
+// beside the BF16 model directory. Every expert's gate and up take the block input's Hessian (site 1 of the capture), its down projection the Hessian of
+// its own activation over the route dump's rows (expert_hessian.h); --rtn: round to nearest, no capture.
+//   volta_nvfp4 --experts --src <BF16 dir> --hess <capture dir> --route <route dump[,dump...]> --out <dir> [--route-rows 16384] [--layers 0-39]
+//               [--devices 0,1,2,3] [--rtn]
 #include "quant/source.h"
+#include "quant/expert_hessian.h"
 #include "quant/st_io.h"
 #include "engine/quant/nvfp4_quantize.h"
 #include "engine/config.h"
@@ -37,6 +46,9 @@ struct Args {
 	int tp = 4;
 	std::vector<int> devices = { 0 };
 	bool rtn = false;
+	bool experts = false;
+	std::string route;
+	int64_t route_rows = 16384;
 };
 
 std::vector<std::string> split( const std::string& s, char sep ) {
@@ -186,6 +198,158 @@ void worker( Shared& sh, int device ) {
 	CUDA_CHECK( cudaStreamDestroy( stream ) );
 }
 
+
+// ---- --experts: the routed experts of a stacked-tensor checkpoint ----
+
+struct ExpertRun {
+	const Args* a = nullptr;
+	int hidden = 0, inter = 0, experts = 0, lo = 0, hi = 0;
+	float swiglu_limit = 0.0f;
+	q::RouteRows route;
+	std::atomic<int> next_layer{ 0 };
+	std::atomic<int> failures{ 0 };
+	std::mutex mu;
+	std::map<std::string, std::string> weight_map;
+};
+
+void expert_worker( ExpertRun& run, int device ) {
+	const Args& a = *run.a;
+	CUDA_CHECK( cudaSetDevice( device ) );
+	cudaStream_t stream = nullptr;
+	CUDA_CHECK( cudaStreamCreateWithFlags( &stream, cudaStreamNonBlocking ) );
+	q::SourceWeights src;
+	if ( !src.open( a.src ) ) {
+		std::fprintf( stderr, "volta_nvfp4: cannot open %s\n", a.src.c_str() );
+		run.failures++;
+		return;
+	}
+	const int H = run.hidden, I = run.inter;
+	const size_t mat = static_cast<size_t>( H ) * I;
+	float *d_g = nullptr, *d_u = nullptr, *d_d = nullptr, *d_hin = nullptr, *d_hdn = nullptr;
+	void* d_x = nullptr;
+	CUDA_CHECK( cudaMalloc( &d_g, mat * sizeof( float ) ) );
+	CUDA_CHECK( cudaMalloc( &d_u, mat * sizeof( float ) ) );
+	CUDA_CHECK( cudaMalloc( &d_d, mat * sizeof( float ) ) );
+	CUDA_CHECK( cudaMalloc( &d_hin, static_cast<size_t>( H ) * H * sizeof( float ) ) );
+	CUDA_CHECK( cudaMalloc( &d_hdn, static_cast<size_t>( I ) * I * sizeof( float ) ) );
+	q::ExpertHessian eh;
+	for ( int L; ( L = run.lo + run.next_layer++ ) <= run.hi; ) {
+		const auto t0 = std::chrono::steady_clock::now();
+		bool ok = true;
+		int64_t in_rows = 0, x_rows = 0;
+		if ( !a.rtn ) {
+			// the block input's Hessian (sum and rows) and the layer's route-dump rows
+			int k = 0;
+			std::vector<float> h;
+			char name[64];
+			std::snprintf( name, sizeof( name ), "/L%02d_s1_r0.f32", L );
+			ok = read_hessian( a.hess + name, k, in_rows, h ) && k == H && in_rows > 0;
+			if ( ok ) CUDA_CHECK( cudaMemcpyAsync( d_hin, h.data(), h.size() * sizeof( float ), cudaMemcpyHostToDevice, stream ) );
+			std::vector<uint16_t> rows;
+			ok = ok && run.route.read( L, a.route_rows, rows ) && !rows.empty();
+			if ( ok ) {
+				x_rows = static_cast<int64_t>( rows.size() / H );
+				if ( d_x ) CUDA_CHECK( cudaFree( d_x ) );
+				CUDA_CHECK( cudaMalloc( &d_x, rows.size() * 2 ) );
+				CUDA_CHECK( cudaMemcpyAsync( d_x, rows.data(), rows.size() * 2, cudaMemcpyHostToDevice, stream ) );
+				CUDA_CHECK( cudaStreamSynchronize( stream ) );
+			}
+		}
+		std::vector<q::StOut> outs;
+		double err_gate = 0.0, err_down = 0.0, rtn_gate = 0.0, rtn_down = 0.0;
+		const std::string pre = "model.language_model.layers." + std::to_string( L ) + ".mlp.experts.";
+		for ( int e = 0; ok && e < run.experts; ++e ) {
+			const std::string base = pre + std::to_string( e );
+			ok = src.load( base + ".gate_proj", d_g, stream ) && src.load( base + ".up_proj", d_u, stream ) && src.load( base + ".down_proj", d_d, stream );
+			if ( !ok ) break;
+			engine::quant::Nvfp4QuantOptions o;
+			auto put = [&]( const std::string& b, const engine::quant::Nvfp4Tensor& qt ) {
+				outs.push_back( owned( b + ".weight", "U8", { qt.n, qt.k / 2 }, qt.codes.data(), qt.codes.size() ) );
+				outs.push_back( owned( b + ".weight_scale", "F8_E4M3", { qt.n, qt.k / 16 }, qt.scales.data(), qt.scales.size() ) );
+				outs.push_back( owned( b + ".weight_scale_2", "F32", {}, &qt.global_scale, sizeof( float ) ) );
+			};
+			engine::quant::Nvfp4Tensor qg, qu, qd;
+			ok = engine::quant::nvfp4_quantize( d_g, H, I, a.rtn ? nullptr : d_hin, in_rows, 0.0f, o, qg, stream ) &&
+				engine::quant::nvfp4_quantize( d_u, H, I, a.rtn ? nullptr : d_hin, in_rows, 0.0f, o, qu, stream );
+			if ( ok && !a.rtn ) ok = eh.compute( d_x, x_rows, H, d_g, d_u, I, run.swiglu_limit, d_hdn, stream );
+			ok = ok && engine::quant::nvfp4_quantize( d_d, I, H, a.rtn ? nullptr : d_hdn, x_rows, 0.0f, o, qd, stream );
+			if ( !ok ) break;
+			put( base + ".gate_proj", qg );
+			put( base + ".up_proj", qu );
+			put( base + ".down_proj", qd );
+			err_gate += qg.proxy_err + qu.proxy_err;
+			rtn_gate += qg.proxy_rtn + qu.proxy_rtn;
+			err_down += qd.proxy_err;
+			rtn_down += qd.proxy_rtn;
+		}
+		const double s = std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count();
+		if ( !ok ) {
+			std::fprintf( stderr, "volta_nvfp4: FAILED layer %d (source tensor, Hessian L%02d_s1, route rows or device memory)\n", L, L );
+			run.failures++;
+			continue;
+		}
+		char file[64];
+		std::snprintf( file, sizeof( file ), "experts-L%02d.safetensors", L );
+		if ( !q::st_write( a.out + "/" + file, outs, {} ) ) {
+			std::fprintf( stderr, "volta_nvfp4: cannot write %s\n", file );
+			run.failures++;
+			continue;
+		}
+		std::lock_guard<std::mutex> lock( run.mu );
+		for ( const auto& t : outs ) run.weight_map[t.name] = file;
+		const double n = std::max( 1, run.experts );
+		std::printf( "  [dev %d] layer %2d: %d experts, mean proxy error gate / up rtn %.5f -> %.5f, down rtn %.5f -> %.5f (%.1f s)\n", device, L, run.experts,
+			rtn_gate / ( 2 * n ), err_gate / ( 2 * n ), rtn_down / n, err_down / n, s );
+	}
+	if ( d_x ) CUDA_CHECK( cudaFree( d_x ) );
+	CUDA_CHECK( cudaFree( d_g ) );
+	CUDA_CHECK( cudaFree( d_u ) );
+	CUDA_CHECK( cudaFree( d_d ) );
+	CUDA_CHECK( cudaFree( d_hin ) );
+	CUDA_CHECK( cudaFree( d_hdn ) );
+	CUDA_CHECK( cudaStreamDestroy( stream ) );
+}
+
+int run_experts( const Args& a, int lo, int hi ) {
+	std::ifstream cf( a.src + "/config.json" );
+	const nlohmann::json cj = nlohmann::json::parse( cf, nullptr, false );
+	if ( cj.is_discarded() ) {
+		std::fprintf( stderr, "volta_nvfp4: no config.json in %s\n", a.src.c_str() );
+		return 1;
+	}
+	const nlohmann::json& t = cj.contains( "text_config" ) ? cj["text_config"] : cj;
+	ExpertRun run;
+	run.a = &a;
+	run.hidden = t.value( "hidden_size", 0 );
+	run.inter = t.value( "moe_intermediate_size", 0 );
+	run.experts = t.value( "num_experts", 0 );
+	run.swiglu_limit = t.value( "swiglu_limit", 0.0f );
+	run.lo = lo;
+	run.hi = hi;
+	if ( run.hidden % 16 || run.inter % 16 || run.hidden <= 0 || run.inter <= 0 || run.experts <= 0 ) {
+		std::fprintf( stderr, "volta_nvfp4: the config has no usable hidden_size / moe_intermediate_size / num_experts\n" );
+		return 1;
+	}
+	if ( !a.rtn && !run.route.open( a.route, run.hidden ) ) {
+		std::fprintf( stderr, "volta_nvfp4: cannot read the route dump %s\n", a.route.c_str() );
+		return 1;
+	}
+	std::printf( "volta_nvfp4: experts of layers %d-%d (%d experts of %d x %d) over %zu devices%s\n", lo, hi, run.experts, run.hidden, run.inter, a.devices.size(),
+		a.rtn ? " (round to nearest)" : "" );
+	std::vector<std::thread> threads;
+	for ( int d : a.devices ) threads.emplace_back( expert_worker, std::ref( run ), d );
+	for ( auto& th : threads ) th.join();
+	if ( run.failures ) {
+		std::fprintf( stderr, "volta_nvfp4: %d layers failed\n", run.failures.load() );
+		return 1;
+	}
+	nlohmann::json wm = nlohmann::json::object();
+	for ( const auto& [name, file] : run.weight_map ) wm[name] = file;
+	std::ofstream( a.out + "/model.safetensors.index.json" ) << nlohmann::json{ { "metadata", nlohmann::json::object() }, { "weight_map", wm } }.dump() << "\n";
+	std::printf( "volta_nvfp4: %d layers written to %s\n", hi - lo + 1, a.out.c_str() );
+	return 0;
+}
+
 } // namespace
 
 int main( int argc, char** argv ) {
@@ -202,6 +366,9 @@ int main( int argc, char** argv ) {
 		else if ( f == "--layers" ) a.layers = val();
 		else if ( f == "--tp" ) a.tp = std::atoi( val().c_str() );
 		else if ( f == "--rtn" ) a.rtn = true;
+		else if ( f == "--experts" ) a.experts = true;
+		else if ( f == "--route" ) a.route = val();
+		else if ( f == "--route-rows" ) a.route_rows = std::atoll( val().c_str() );
 		else if ( f == "--devices" ) {
 			a.devices.clear();
 			for ( const auto& d : split( val(), ',' ) ) a.devices.push_back( std::atoi( d.c_str() ) );
@@ -210,6 +377,17 @@ int main( int argc, char** argv ) {
 			std::fprintf( stderr, "volta_nvfp4: unknown argument %s\n", f.c_str() );
 			return 2;
 		}
+	}
+	if ( a.experts ) {
+		if ( a.src.empty() || a.out.empty() || a.devices.empty() || ( !a.rtn && ( a.hess.empty() || a.route.empty() ) ) ) {
+			std::fprintf( stderr, "usage: volta_nvfp4 --experts --src <BF16 dir> --hess <capture dir> --route <route dump[,dump...]> --out <dir> [--route-rows 16384] "
+				"[--layers 0-39] [--devices 0,1,2,3] [--rtn]   (--rtn needs no capture)\n" );
+			return 2;
+		}
+		int elo = 0, ehi = 39;
+		if ( !a.layers.empty() && std::sscanf( a.layers.c_str(), "%d-%d", &elo, &ehi ) == 1 ) ehi = elo;
+		std::filesystem::create_directories( a.out );
+		return run_experts( a, elo, ehi );
 	}
 	const bool glm = a.model == "glm";
 	if ( a.src.empty() || a.out.empty() || ( a.hess.empty() && !a.rtn ) || ( !glm && a.model != "flash" ) || a.devices.empty() ) {

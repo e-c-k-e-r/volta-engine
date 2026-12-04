@@ -429,6 +429,50 @@ int main( int argc, char** argv ) {
 				return 0;
 			}
 #endif
+#if defined( ENGINE_BACKEND_CUDA ) && ENGINE_BACKEND_CUDA == 1
+			// --topk-out / --kl-teacher on one slot's sessions in turn (the packed branch's files: int32 'KTPS', sessions, K, then per session int32 rows
+			// and per row K ids, K probabilities, the mass outside them)
+			const int f_out = topk_out.empty() ? 0 : std::min( topk, engine::modules::LogitRows::MAX_K );
+			int f_in = 0;
+			std::vector<std::vector<int>> f_oids( all_ids.size() ), f_tids( all_ids.size() );
+			std::vector<std::vector<float>> f_op( all_ids.size() ), f_tp( all_ids.size() );
+			std::vector<size_t> f_cur( all_ids.size(), 0 ), f_trows( all_ids.size(), 0 );
+			if ( !kl_teacher.empty() ) {
+				FILE* kf = std::fopen( kl_teacher.c_str(), "rb" );
+				ENGINE_ASSERT( kf != nullptr, "test_ppl: cannot read --kl-teacher" );
+				int hdr[3] = {};
+				ENGINE_ASSERT( std::fread( hdr, sizeof( int ), 3, kf ) == 3 && hdr[0] == 0x5350544b && hdr[1] == static_cast<int>( all_ids.size() ),
+					"test_ppl: --kl-teacher is not a teacher of these sessions (--prompts scoring writes them)" );
+				f_in = hdr[2];
+				for ( size_t si = 0; si < all_ids.size(); ++si ) {
+					int rows = 0;
+					ENGINE_ASSERT( std::fread( &rows, sizeof( int ), 1, kf ) == 1, "test_ppl: --kl-teacher truncated" );
+					f_trows[si] = static_cast<size_t>( rows );
+					f_tids[si].resize( static_cast<size_t>( rows ) * f_in );
+					f_tp[si].resize( static_cast<size_t>( rows ) * ( f_in + 1 ) );
+					for ( int r = 0; r < rows; ++r )
+						ENGINE_ASSERT( std::fread( f_tids[si].data() + static_cast<size_t>( r ) * f_in, sizeof( int ), f_in, kf ) == static_cast<size_t>( f_in ) &&
+							std::fread( f_tp[si].data() + static_cast<size_t>( r ) * ( f_in + 1 ), sizeof( float ), f_in + 1, kf ) == static_cast<size_t>( f_in + 1 ),
+							"test_ppl: --kl-teacher truncated" );
+				}
+				std::fclose( kf );
+			}
+			auto f_alloc = [&]( size_t bytes ) { return backend::device_malloc( std::max<size_t>( bytes, 16 ) ); };
+			const size_t FR = static_cast<size_t>( score_rows );
+			int* f_d_ids = static_cast<int*>( f_alloc( FR * f_out * sizeof( int ) ) );
+			float* f_d_p = static_cast<float*>( f_alloc( FR * f_out * sizeof( float ) ) );
+			float* f_d_tail = static_cast<float*>( f_alloc( FR * sizeof( float ) ) );
+			int* f_d_tids = static_cast<int*>( f_alloc( FR * f_in * sizeof( int ) ) );
+			float* f_d_tp = static_cast<float*>( f_alloc( FR * f_in * sizeof( float ) ) );
+			float* f_d_ttail = static_cast<float*>( f_alloc( FR * sizeof( float ) ) );
+			float* f_d_kl = static_cast<float*>( f_alloc( FR * sizeof( float ) ) );
+			float* f_d_ear = static_cast<float*>( f_alloc( FR * 2 * sizeof( float ) ) );
+			int* f_d_top = static_cast<int*>( f_alloc( FR * sizeof( int ) ) );
+			double f_kl_sum = 0.0, f_ear_sum = 0.0, f_ear_hi_sum = 0.0;
+			long f_kl_n = 0, f_top1_n = 0;
+#else
+			ENGINE_ASSERT( topk_out.empty() && kl_teacher.empty(), "test_ppl: --topk-out / --kl-teacher with --prompts are in the CUDA build" );
+#endif
 			for ( size_t si = 0; si < all_ids.size(); ++si ) {
 				const std::vector<int>& ids = all_ids[si];
 				std::vector<char> in_assistant( ids.size(), 0 );   // target tokens that the model itself produced: the assistant turns, their <|im_end|> included
@@ -472,12 +516,55 @@ int main( int argc, char** argv ) {
 							backend::stream_t ls = nullptr;
 							const backend::half_t* dl = mc.device_logits( count, &ls );
 							backend::memcpy_async( d_tgt, tgt.data(), count * sizeof( int ), backend::Copy::H2D, ls );
-							engine::modules::LogitRows::score( dl, count, V, d_tgt, 0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, nullptr, d_nll, nullptr, nullptr,
-								ls );
-							std::vector<float> h( count );
+							// the teacher's entries of the scored rows, in the session's order (rows without a target get empty ones)
+							std::vector<int> h_tids( static_cast<size_t>( count ) * f_in, 0 );
+							std::vector<float> h_tp( static_cast<size_t>( count ) * f_in, 0.0f ), h_ttail( count, 1.0f );
+							if ( f_in > 0 ) {
+								for ( int r = 0; r < count; ++r ) {
+									if ( tgt[r] < 0 ) continue;
+									const size_t c = f_cur[si]++;
+									ENGINE_ASSERT( c < f_trows[si], "test_ppl: --kl-teacher has fewer rows than this run scores (other settings?)" );
+									std::copy( f_tids[si].begin() + c * f_in, f_tids[si].begin() + ( c + 1 ) * f_in, h_tids.begin() + static_cast<size_t>( r ) * f_in );
+									std::copy( f_tp[si].begin() + c * ( f_in + 1 ), f_tp[si].begin() + c * ( f_in + 1 ) + f_in, h_tp.begin() + static_cast<size_t>( r ) * f_in );
+									h_ttail[r] = f_tp[si][c * ( f_in + 1 ) + f_in];
+								}
+								backend::memcpy_async( f_d_tids, h_tids.data(), h_tids.size() * sizeof( int ), backend::Copy::H2D, ls );
+								backend::memcpy_async( f_d_tp, h_tp.data(), h_tp.size() * sizeof( float ), backend::Copy::H2D, ls );
+								backend::memcpy_async( f_d_ttail, h_ttail.data(), h_ttail.size() * sizeof( float ), backend::Copy::H2D, ls );
+							}
+							engine::modules::LogitRows::score( dl, count, V, d_tgt, f_out, f_out ? f_d_ids : nullptr, f_out ? f_d_p : nullptr, f_out ? f_d_tail : nullptr,
+								f_in ? f_d_tids : nullptr, f_d_tp, f_d_ttail, f_in, nullptr, d_nll, f_d_top, f_in ? f_d_kl : nullptr, ls, f_in ? f_d_ear : nullptr );
+							std::vector<float> h( count ), h_kl( f_in ? count : 0 ), h_ear( f_in ? 2 * count : 0 ), h_tail( f_out ? count : 0 );
+							std::vector<int> h_top( count ), h_ids( static_cast<size_t>( count ) * f_out );
+							std::vector<float> h_p( static_cast<size_t>( count ) * f_out );
 							backend::memcpy_async( h.data(), d_nll, count * sizeof( float ), backend::Copy::D2H, ls );
+							backend::memcpy_async( h_top.data(), f_d_top, count * sizeof( int ), backend::Copy::D2H, ls );
+							if ( f_in ) {
+								backend::memcpy_async( h_kl.data(), f_d_kl, count * sizeof( float ), backend::Copy::D2H, ls );
+								backend::memcpy_async( h_ear.data(), f_d_ear, 2 * count * sizeof( float ), backend::Copy::D2H, ls );
+							}
+							if ( f_out ) {
+								backend::memcpy_async( h_ids.data(), f_d_ids, h_ids.size() * sizeof( int ), backend::Copy::D2H, ls );
+								backend::memcpy_async( h_p.data(), f_d_p, h_p.size() * sizeof( float ), backend::Copy::D2H, ls );
+								backend::memcpy_async( h_tail.data(), f_d_tail, count * sizeof( float ), backend::Copy::D2H, ls );
+							}
 							backend::stream_sync( ls );
-							for ( int r = 0; r < count; ++r ) row_nl[r] = h[r];
+							for ( int r = 0; r < count; ++r ) {
+								row_nl[r] = h[r];
+								if ( tgt[r] < 0 ) continue;
+								if ( f_out ) {
+									f_oids[si].insert( f_oids[si].end(), h_ids.begin() + static_cast<size_t>( r ) * f_out, h_ids.begin() + static_cast<size_t>( r + 1 ) * f_out );
+									f_op[si].insert( f_op[si].end(), h_p.begin() + static_cast<size_t>( r ) * f_out, h_p.begin() + static_cast<size_t>( r + 1 ) * f_out );
+									f_op[si].push_back( h_tail[r] );
+								}
+								if ( f_in ) {
+									f_kl_sum += h_kl[r];
+									f_ear_sum += h_ear[2 * static_cast<size_t>( r )];
+									f_ear_hi_sum += h_ear[2 * static_cast<size_t>( r ) + 1];
+									f_top1_n += h_top[r] == h_tids[static_cast<size_t>( r ) * f_in];   // the teacher's entries are larger first
+									++f_kl_n;
+								}
+							}
 						}
 #else
 						mc.read_logits( count, logits.data() );
@@ -510,6 +597,28 @@ int main( int argc, char** argv ) {
 				n += sn;
 				std::printf( "[*] session %zu: %zu tokens, %ld scored, NLL %.4f\n", si, ids.size(), sn, sn ? st / sn : 0.0 );
 			}
+#if defined( ENGINE_BACKEND_CUDA ) && ENGINE_BACKEND_CUDA == 1
+			if ( f_out ) {
+				FILE* of = std::fopen( topk_out.c_str(), "wb" );
+				ENGINE_ASSERT( of != nullptr, "test_ppl: cannot write --topk-out" );
+				const int hdr[3] = { 0x5350544b, static_cast<int>( all_ids.size() ), f_out };
+				std::fwrite( hdr, sizeof( int ), 3, of );
+				for ( size_t si = 0; si < all_ids.size(); ++si ) {
+					const int rows = static_cast<int>( f_oids[si].size() / f_out );
+					std::fwrite( &rows, sizeof( int ), 1, of );
+					for ( int r = 0; r < rows; ++r ) {
+						std::fwrite( f_oids[si].data() + static_cast<size_t>( r ) * f_out, sizeof( int ), f_out, of );
+						std::fwrite( f_op[si].data() + static_cast<size_t>( r ) * ( f_out + 1 ), sizeof( float ), f_out + 1, of );
+					}
+				}
+				std::fclose( of );
+				std::printf( "[*] teacher: top %d of %ld scored rows written to %s\n", f_out, n, topk_out.c_str() );
+			}
+			for ( size_t si = 0; f_in && si < all_ids.size(); ++si ) ENGINE_ASSERT( f_cur[si] == f_trows[si], "test_ppl: --kl-teacher has more rows than this run scores (other settings?)" );
+			if ( f_kl_n > 0 )
+				std::printf( "[*] against the teacher over %ld rows: KL %.5f, EAR %.4f (upper bound %.4f), top-1 agreement %.4f\n", f_kl_n, f_kl_sum / f_kl_n, f_ear_sum / f_kl_n,
+					f_ear_hi_sum / f_kl_n, static_cast<double>( f_top1_n ) / f_kl_n );
+#endif
 			std::printf( "[*] %ld predicted tokens in %zu sessions (assistant turns only, after a prefix of %zu tokens): mean NLL %.4f, perplexity %.3f\n", n, all_ids.size(), skip, total / std::max( n, 1L ), std::exp( total / std::max( n, 1L ) ) );
 			sess_bins.print( "NLL" );
 			mc.shutdown();

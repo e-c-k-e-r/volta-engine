@@ -1056,6 +1056,11 @@ void Qwen4ExpPipeline::dump_train_input( int kind, const void* a, int m, int col
 void Qwen4ExpPipeline::dump_router( int m, backend::stream_t stream ) {
 	static const std::string& path = runtime::options().route_dump;
 	if ( path.empty() || rank_ != 0 || m <= pod::MAX_BATCH || !hess_on_ || hess_layer_ < runtime::options().route_dump_from ) return;      // a replay that switched capture off (the prefix shared with an earlier session) writes nothing
+	static std::vector<int64_t> dumped( 128, 0 );   // rows recorded per layer (route_dump_rows)
+	if ( const int cap = runtime::options().route_dump_rows; hess_layer_ >= 0 && hess_layer_ < static_cast<int>( dumped.size() ) ) {
+		if ( cap > 0 && dumped[hess_layer_] >= cap ) return;
+		dumped[hess_layer_] += m;
+	}
 	const int K = config_.top_k, H = config_.hidden_size;
 	std::vector<int> ids( static_cast<size_t>( m ) * K );
 	std::vector<backend::half_t> x( static_cast<size_t>( m ) * H ), w( ids.size() );

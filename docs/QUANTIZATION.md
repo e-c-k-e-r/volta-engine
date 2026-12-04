@@ -143,6 +143,14 @@ with the propagated error, each column's E4M3 scale searched over the two codes 
 use the per-rank Hessians as a block diagonal; GLM's q / k / v share one global scale) and writes a `*-NVFP4-dense` directory of modelopt-named tensors (8 layers
 per file: the loader opens at most 128 shard files), which `nvfp4_dense_dir` loads. `test_nvfp4_ldlq` holds the quantizer against a host restatement.
 
+`volta_nvfp4 --experts --src <BF16 dir> --hess <dir> --route <route dump[,dump...]> --out <dir> [--route-rows 16384] [--layers 0-39] [--devices 0,1,2,3] [--rtn]` quantizes
+the routed experts of a checkpoint that holds them stacked, as Hugging Face releases do (Qwen4-35B-A3B: `gate_up_proj` [E, 2 I, H] and `down_proj` [E, H, I] in BF16),
+to NVFP4 in the modelopt layout, a shard a layer (`experts-L<layer>.safetensors`, per-expert names, one global scale a matrix). Every expert's gate and up take the block
+input's Hessian (site 1 of the capture), its down projection the Hessian of its own activation over the route dump's rows (`quant/expert_hessian.h`); `--rtn` is round to
+nearest and needs no capture. The shards go beside hard links to the original's in one directory, which `nvfp4_experts` reads next to the BF16 model directory (the dense
+groups: `nvfp4_dense=all`, calibrated ones from `volta_nvfp4 --model flash` over the same BF16 source and `nvfp4_dense_dir`). `route_dump_rows` caps the rows a layer's
+route dump keeps.
+
 `Qwen3.8-Flash-Next-NVFP4-dense` (the directory the Flash-Next NVFP4 configurations name) holds every dense group of `Qwen3.8-Flash-Next-NVFP4`, calibrated on
 262,144 tokens in 2048-token rows of exllamav3's calibration texts (c4, code, multilingual, technical, wiki, tiny) interleaved with C++ sources, documentation
 and an agent transcript; the 313 tensors take under a minute on four GPUs. The proxy error falls 1.8 to 2 times against round to nearest on most projections,
