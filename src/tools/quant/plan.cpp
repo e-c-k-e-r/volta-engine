@@ -84,6 +84,7 @@ bool Model::read( const std::string& dir ) {
 	const auto c = nlohmann::json::parse( ss.str(), nullptr, false );
 	if ( c.is_discarded() ) return false;
 	type = c.value( "model_type", "" );
+	if ( type == "qwen4_moe" ) type = "qwen4_exp";   // Qwen4-35B-A3B: the same layout at other sizes
 	const bool dfly = type == "deepseek_v41" && c.contains( "dfly_config" );
 	if ( dfly ) type = "deepseek_v41_dfly2";   // AngelSlim's DFly2 drafter: the target's model type, its own tensor names
 	const auto& t = c.contains( "text_config" ) ? c["text_config"] : c;

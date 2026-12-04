@@ -18,7 +18,20 @@ def tojson(x, ensure_ascii=False, indent=None, separators=None, sort_keys=False)
 def raise_exception(msg):
     raise jinja2.exceptions.TemplateError(msg)
 
-env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=[jinja2.ext.loopcontrols])
+from jinja2 import nodes
+from jinja2.ext import Extension
+
+class GenerationTag(Extension):
+    """transformers' {% generation %} marker (the assistant tokens of return_assistant_tokens_mask): renders its content"""
+    tags = {"generation"}
+    def parse(self, parser):
+        lineno = next(parser.stream).lineno
+        body = parser.parse_statements(["name:endgeneration"], drop_needle=True)
+        return nodes.CallBlock(self.call_method("_render"), [], [], body).set_lineno(lineno)
+    def _render(self, caller):
+        return caller()
+
+env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=[jinja2.ext.loopcontrols, GenerationTag])
 env.filters["tojson"] = tojson
 env.globals["raise_exception"] = raise_exception
 
@@ -85,13 +98,30 @@ OPTS = [
     {"clear_thinking": False},
 ]
 
+# Qwen4-35B-A3B ships its chat protocol as code (encoding_qwen4.py: pure Python, no tokenizer needed to render a string); its Jinja template
+# (tokenizer-compat/chat_template.jinja, stored here) must render the same text. With the checkpoint at QWEN4_DIR (default ~/Documents/models/Qwen4-35B-A3B)
+# the cases are checked against the encoder itself.
+QWEN4_OPTS = [{}, {"enable_thinking": False}, {"enable_thinking": True}, {"reasoning_effort": "low"}, {"reasoning_effort": "high"},
+              {"reasoning_effort": "xhigh"}, {"reasoning_effort": "off"}, {"preserve_thinking": False}]
+def qwen4_encoder():
+    import importlib.util
+    path = os.path.join(os.environ.get("QWEN4_DIR", os.path.expanduser("~/Documents/models/Qwen4-35B-A3B")), "encoding_qwen4.py")
+    if not os.path.isfile(path):
+        return None
+    spec = importlib.util.spec_from_file_location("encoding_qwen4", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["encoding_qwen4"] = mod   # dataclasses look the module up by name
+    spec.loader.exec_module(mod)
+    return mod.Qwen4ChatEncoder(None)
+
 out = {"templates": {}}
-for name in ("qwen3_5", "glm5_next", "glm5_next_upstream", "gemma4", "gemma4_canonical"):
+for name in ("qwen3_5", "glm5_next", "glm5_next_upstream", "gemma4", "gemma4_canonical", "qwen4"):
     path = os.path.join(data, name + "_chat_template.jinja")
     tpl = env.from_string(open(path, encoding="utf-8").read())
     cases = []
+    encoder = qwen4_encoder() if name == "qwen4" else None
     for cname, (messages, tools) in CONVS.items():
-        for opts in OPTS:
+        for opts in (QWEN4_OPTS if name == "qwen4" else OPTS):
             for gen in (True, False):
                 kw = dict(opts, messages=messages, add_generation_prompt=gen)
                 if name.startswith("gemma4"):
@@ -103,7 +133,12 @@ for name in ("qwen3_5", "glm5_next", "glm5_next_upstream", "gemma4", "gemma4_can
                 case = {"name": cname, "vars": kw}
                 try:
                     case["expected"] = tpl.render(**kw)
+                    if encoder is not None:
+                        want = encoder.render_string(messages, tools, **{k: v for k, v in kw.items() if k not in ("messages", "tools")})
+                        assert want == case["expected"], "qwen4 template and encoder differ: " + cname + " " + str(opts)
                 except Exception as e:
+                    if isinstance(e, AssertionError):
+                        raise
                     case["error"] = str(e)
                 cases.append(case)
     out["templates"][name] = cases

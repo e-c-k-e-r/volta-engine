@@ -65,6 +65,7 @@ struct MoEScratch {
 	void*    gguf_ws = nullptr;
 	// FP8 experts (FP8MoE::scratch_bytes; allocated by the owner the same way)
 	void*    fp8_ws = nullptr;
+	void*    fp16_ws = nullptr;   // dense FP16 experts (FP16MoE::scratch_bytes)
 	// MXFP4 experts (FP4MoE::scratch_bytes; allocated by the owner the same way)
 	void*    fp4_ws = nullptr;
 	// Heavy experts of a prefill chunk (option moe_heavy_rows): masked routes, the heavy routes' tokens and weights and the expert mask (an expert's

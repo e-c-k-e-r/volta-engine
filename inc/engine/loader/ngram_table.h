@@ -15,7 +15,7 @@ class NgramTable {
 public:
 	~NgramTable();
 	bool open( const std::string& path );
-	// The same table as FP8 E4M3 rows (the normal Flash-Next NVFP4 checkpoint: `<prefix>.ngram_embedding.shard_N.weight` [rows, 160] and a BF16
+	// The same table as FP8 E4M3 rows, or BF16 (the Hugging Face release of Qwen4-35B-A3B, 128-wide rows) (the normal Flash-Next NVFP4 checkpoint: `<prefix>.ngram_embedding.shard_N.weight` [rows, 160] and a BF16
 	// `weight_scale`, with the hash parameters `<prefix>.ngram_heads_offsets`, `.ngram_heads_vocab_sizes` and `.layer_multipliers` in the repo); no bias.
 	// The repo's mapping is used as it is: it has to outlive the table.
 	bool open_fp8( const SafeTensorsRepo& repo, const std::string& prefix );
@@ -23,12 +23,12 @@ public:
 	// `name`, block-quantized rows of 160 values), with the hash parameters from the file's metadata (`<arch>.ple.*`); no bias. Rows are
 	// decoded on the host (IQ4_NL, Q8_0, F16, BF16, F32). The repo's mapping is used as it is: it has to outlive the table.
 	bool open_gguf( const SafeTensorsRepo& repo, const std::string& name );
-	bool is_open() const { return base_ != nullptr || fp8_ || gguf_rows_ != nullptr; }
+	bool is_open() const { return base_ != nullptr || fp8_ || bf16_ || gguf_rows_ != nullptr; }
 
 	int ngram_size() const { return ngram_size_; }
 	int heads_per_ngram() const { return heads_per_ngram_; }
 	int num_heads() const { return num_heads_; }
-	static constexpr int ROW_DIM = 160;
+	int row_dim() const { return row_dim_; }   // values of a row: 160 (Flash-Next), 128 (Qwen4-35B-A3B: ple_embed_dim / heads)
 
 	// Global row ids of the (ngram_size - 1) * heads_per_ngram heads for one position. tokens[0] is the token at the position,
 	// tokens[s] the one s positions earlier; valid[s] says the token lies in the same eos segment (else the eos id is used).
@@ -49,6 +49,9 @@ private:
 	std::vector<const uint16_t*> shards_;
 	std::vector<const uint8_t*> shards8_;   // FP8 mode
 	bool fp8_ = false;
+	bool bf16_ = false;                      // BF16 rows (Qwen4-35B-A3B's published table: shards of [rows, 128], no scale), shards16_
+	std::vector<const uint16_t*> shards16_;
+	int row_dim_ = 160;
 	float fp8_scale_ = 1.0f;
 	const uint8_t* gguf_rows_ = nullptr;   // GGUF mode: every row, row_bytes each
 	size_t gguf_row_bytes_ = 0;

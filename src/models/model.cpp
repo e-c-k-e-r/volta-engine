@@ -95,7 +95,13 @@ void alloc_draft_head( pod::MemoryArena& arena, DraftHooks& hooks, DraftScratch&
 	hooks.shard_real_cols = shard_real_cols;
 }
 
-std::unique_ptr<ModelPipeline> create_model_pipeline( const std::string& model_type ) {
+// Qwen4-35B-A3B's config.json says qwen4_moe: the qwen4_exp layout at other sizes
+std::string canonical_model_type( const std::string& model_type ) {
+	return model_type == "qwen4_moe" ? "qwen4_exp" : model_type;
+}
+
+std::unique_ptr<ModelPipeline> create_model_pipeline( const std::string& type ) {
+	const std::string model_type = canonical_model_type( type );
 	if ( model_type == "qwen3_5" ) {
 		return std::make_unique<Qwen3_5Pipeline>();
 	}
@@ -129,7 +135,8 @@ size_t device_stack_bytes( const std::string& model_type, const std::string& mod
 	return 0;
 }
 
-bool is_known_model_type( const std::string& model_type ) {
+bool is_known_model_type( const std::string& type ) {
+	const std::string model_type = canonical_model_type( type );
 	return model_type == "qwen3_5" || model_type == "glm5_next" || model_type == "qwen4_exp" || model_type == "deepseek_v41" || model_type == "gemma4";
 }
 

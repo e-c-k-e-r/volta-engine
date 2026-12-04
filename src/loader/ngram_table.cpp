@@ -75,7 +75,7 @@ bool NgramTable::open( const std::string& path ) {
 	};
 	const auto& meta = j["__metadata__"];
 	K_ = std::atoi( meta.value( "K", "6" ).c_str() );
-	words_ = 1 + ROW_DIM * K_ / 16;
+	words_ = 1 + row_dim_ * K_ / 16;
 	const char* p = nullptr;
 	std::vector<int64_t> shape;
 	ENGINE_ASSERT( tensor( ".head_offsets", &p, &shape ), "NgramTable: head_offsets" );
@@ -88,7 +88,7 @@ bool NgramTable::open( const std::string& path ) {
 	ngram_size_ = static_cast<int>( shape[0] );
 	heads_per_ngram_ = num_heads_ / ( ngram_size_ - 1 );
 	ENGINE_ASSERT( tensor( ".head_bias", &p, nullptr ), "NgramTable: head_bias" );
-	head_bias_.resize( static_cast<size_t>( num_heads_ ) * ROW_DIM );
+	head_bias_.resize( static_cast<size_t>( num_heads_ ) * row_dim_ );
 	for ( size_t i = 0; i < head_bias_.size(); ++i ) head_bias_[i] = half_bits_to_float( reinterpret_cast<const uint16_t*>( p )[i] );
 	// shard_N.trellis, N = 0 ..
 	for ( int s = 0;; ++s ) {
@@ -134,7 +134,14 @@ bool NgramTable::open_fp8( const SafeTensorsRepo& repo, const std::string& prefi
 	num_heads_ = static_cast<int>( head_offsets_.size() );
 	ngram_size_ = static_cast<int>( multipliers_.size() );
 	heads_per_ngram_ = num_heads_ / ( ngram_size_ - 1 );
-	head_bias_.assign( static_cast<size_t>( num_heads_ ) * ROW_DIM, 0.0f );
+	{
+		const auto* m0 = repo.find( ( prefix + ".ngram_embedding.shard_0.weight" ).c_str() );
+		if ( m0 && m0->ndim == 2 ) {
+			row_dim_ = m0->shape[1];
+			bf16_ = m0->dtype == pod::DType::BF16;
+		}
+	}
+	head_bias_.assign( static_cast<size_t>( num_heads_ ) * row_dim_, 0.0f );
 	const std::string sc = prefix + ".ngram_embedding.weight_scale";
 	if ( const void* s = repo.cpu_data( sc.c_str() ) ) fp8_scale_ = bf16_bits_to_float( *static_cast<const uint16_t*>( s ) );
 	for ( int s = 0;; ++s ) {
@@ -143,15 +150,16 @@ bool NgramTable::open_fp8( const SafeTensorsRepo& repo, const std::string& prefi
 		const std::string name = prefix + suffix;
 		const auto* m = repo.find( name.c_str() );
 		if ( !m ) break;
-		ENGINE_ASSERT( m->ndim == 2 && m->shape[1] == ROW_DIM, "NgramTable: FP8 shard shape" );
+		ENGINE_ASSERT( m->ndim == 2 && m->shape[1] == row_dim_ && ( m->dtype == pod::DType::BF16 ) == bf16_ && m->shape[0] == ( s == 0 ? m->shape[0] : rows_per_shard_ ), "NgramTable: FP8 / BF16 shard shape" );
 		if ( s == 0 ) rows_per_shard_ = m->shape[0];
 		const void* p = repo.cpu_data( name.c_str() );
 		if ( !p ) return false;
-		shards8_.push_back( static_cast<const uint8_t*>( p ) );
+		if ( bf16_ ) shards16_.push_back( static_cast<const uint16_t*>( p ) );
+		else shards8_.push_back( static_cast<const uint8_t*>( p ) );
 	}
-	ENGINE_ASSERT( !shards8_.empty() && rows_per_shard_ > 0, "NgramTable: no FP8 shards" );
-	fp8_ = true;
-	LOG_INFO( "NgramTable: %zu FP8 shards x %lld rows, %d heads, ngram %d, scale %g\n", shards8_.size(), static_cast<long long>( rows_per_shard_ ), num_heads_, ngram_size_, fp8_scale_ );
+	ENGINE_ASSERT( ( bf16_ ? !shards16_.empty() : !shards8_.empty() ) && rows_per_shard_ > 0, "NgramTable: no FP8 / BF16 shards" );
+	fp8_ = !bf16_;
+	LOG_INFO( "NgramTable: %zu %s shards x %lld rows of %d, %d heads, ngram %d, scale %g\n", bf16_ ? shards16_.size() : shards8_.size(), bf16_ ? "BF16" : "FP8", static_cast<long long>( rows_per_shard_ ), row_dim_, num_heads_, ngram_size_, bf16_ ? 1.0f : fp8_scale_ );
 	return true;
 }
 
@@ -159,8 +167,8 @@ bool NgramTable::open_gguf( const SafeTensorsRepo& repo, const std::string& name
 	using engine::modules::GgmlType;
 	int shard = -1;
 	const auto* m = repo.find( name.c_str(), &shard );
-	if ( !m || shard < 0 || m->ndim != 2 || m->shape[1] != ROW_DIM ) {
-		LOG_ERROR( "NgramTable: no GGUF table %s of %d-wide rows\n", name.c_str(), ROW_DIM );
+	if ( !m || shard < 0 || m->ndim != 2 || m->shape[1] != row_dim_ ) {
+		LOG_ERROR( "NgramTable: no GGUF table %s of %d-wide rows\n", name.c_str(), row_dim_ );
 		return false;
 	}
 	const pod::SafeTensorsFile& st = *repo.get_shard( shard );
@@ -190,7 +198,7 @@ bool NgramTable::open_gguf( const SafeTensorsRepo& repo, const std::string& name
 	gguf_rows_ = static_cast<const uint8_t*>( repo.cpu_data( name.c_str() ) );
 	gguf_row_bytes_ = m->size_bytes / static_cast<size_t>( m->shape[0] );
 	rows_per_shard_ = m->shape[0];   // one shard: every row id is local
-	head_bias_.assign( static_cast<size_t>( num_heads_ ) * ROW_DIM, 0.0f );
+	head_bias_.assign( static_cast<size_t>( num_heads_ ) * row_dim_, 0.0f );
 	LOG_INFO( "NgramTable: GGUF %s, %d rows of %s, %d heads\n", name.c_str(), m->shape[0], engine::modules::ggml_type_name( t ), num_heads_ );
 	return gguf_rows_ != nullptr;
 }
@@ -211,8 +219,8 @@ void NgramTable::row_ids( const int64_t* tokens, uint64_t* uids ) const {
 void NgramTable::prefetch_row( uint64_t uid ) const {
 	const int64_t shard = static_cast<int64_t>( uid ) / rows_per_shard_;
 	const int64_t local = static_cast<int64_t>( uid ) - shard * rows_per_shard_;
-	const uint8_t* p = gguf_rows_ ? gguf_rows_ + local * gguf_row_bytes_ : fp8_ ? shards8_[shard] + local * ROW_DIM : reinterpret_cast<const uint8_t*>( shards_[shard] + local * words_ );
-	const size_t bytes = gguf_rows_ ? gguf_row_bytes_ : fp8_ ? ROW_DIM : static_cast<size_t>( words_ ) * sizeof( uint16_t );
+	const uint8_t* p = gguf_rows_ ? gguf_rows_ + local * gguf_row_bytes_ : bf16_ ? reinterpret_cast<const uint8_t*>( shards16_[shard] + local * row_dim_ ) : fp8_ ? shards8_[shard] + local * row_dim_ : reinterpret_cast<const uint8_t*>( shards_[shard] + local * words_ );
+	const size_t bytes = gguf_rows_ ? gguf_row_bytes_ : bf16_ ? static_cast<size_t>( row_dim_ ) * 2 : fp8_ ? row_dim_ : static_cast<size_t>( words_ ) * sizeof( uint16_t );
 	static const uintptr_t pg = static_cast<uintptr_t>( sysconf( _SC_PAGESIZE ) );
 	const uintptr_t a = reinterpret_cast<uintptr_t>( p ) & ~( pg - 1 ), b = ( reinterpret_cast<uintptr_t>( p ) + bytes + pg - 1 ) & ~( pg - 1 );
 	madvise( reinterpret_cast<void*>( a ), b - a, MADV_WILLNEED );
@@ -228,7 +236,7 @@ void NgramTable::decode_row( uint64_t uid, int head, float* out ) const {
 			case GgmlType::IQ4_NL: {
 				// 32-value blocks: an fp16 scale and 16 bytes of 4-bit indices into the non-linear grid, values j and j + 16 in byte j
 				static const int8_t grid[16] = { -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
-				for ( int b = 0; b < ROW_DIM / 32; ++b ) {
+				for ( int b = 0; b < row_dim_ / 32; ++b ) {
 					const uint8_t* blk = row + b * 18;
 					uint16_t dh;
 					std::memcpy( &dh, blk, 2 );
@@ -241,7 +249,7 @@ void NgramTable::decode_row( uint64_t uid, int head, float* out ) const {
 				break;
 			}
 			case GgmlType::Q8_0:
-				for ( int b = 0; b < ROW_DIM / 32; ++b ) {
+				for ( int b = 0; b < row_dim_ / 32; ++b ) {
 					const uint8_t* blk = row + b * 34;
 					uint16_t dh;
 					std::memcpy( &dh, blk, 2 );
@@ -250,15 +258,21 @@ void NgramTable::decode_row( uint64_t uid, int head, float* out ) const {
 				}
 				break;
 			case GgmlType::F16:
-				for ( int i = 0; i < ROW_DIM; ++i ) { uint16_t h; std::memcpy( &h, row + 2 * i, 2 ); out[i] = half_bits_to_float( h ); }
+				for ( int i = 0; i < row_dim_; ++i ) { uint16_t h; std::memcpy( &h, row + 2 * i, 2 ); out[i] = half_bits_to_float( h ); }
 				break;
 			case GgmlType::BF16:
-				for ( int i = 0; i < ROW_DIM; ++i ) { uint16_t h; std::memcpy( &h, row + 2 * i, 2 ); out[i] = bf16_bits_to_float( h ); }
+				for ( int i = 0; i < row_dim_; ++i ) { uint16_t h; std::memcpy( &h, row + 2 * i, 2 ); out[i] = bf16_bits_to_float( h ); }
 				break;
 			default:
-				std::memcpy( out, row, ROW_DIM * sizeof( float ) );
+				std::memcpy( out, row, row_dim_ * sizeof( float ) );
 				break;
 		}
+		(void) head;
+		return;
+	}
+	if ( bf16_ ) {
+		const uint16_t* row16 = shards16_[shard] + local * row_dim_;
+		for ( int i = 0; i < row_dim_; ++i ) out[i] = bf16_bits_to_float( row16[i] );
 		(void) head;
 		return;
 	}
@@ -268,21 +282,21 @@ void NgramTable::decode_row( uint64_t uid, int head, float* out ) const {
 			for ( int b = 0; b < 256; ++b ) t[b] = quant::e4m3_to_float( static_cast<unsigned>( b ) );
 			return t;
 		}();
-		const uint8_t* row8 = shards8_[shard] + local * ROW_DIM;
-		for ( int i = 0; i < ROW_DIM; ++i ) out[i] = lut[row8[i]] * fp8_scale_;
+		const uint8_t* row8 = shards8_[shard] + local * row_dim_;
+		for ( int i = 0; i < row_dim_; ++i ) out[i] = lut[row8[i]] * fp8_scale_;
 		(void) head;
 		return;
 	}
 	const uint16_t* row = shards_[shard] + local * words_;
 	const float scale = half_bits_to_float( row[0] );
 	const uint16_t* w = row + 1;
-	const float* bias = head_bias_.data() + static_cast<size_t>( head ) * ROW_DIM;
-	const int total_bits = ROW_DIM * K_;
-	for ( int i = 0; i < ROW_DIM; ++i ) {
+	const float* bias = head_bias_.data() + static_cast<size_t>( head ) * row_dim_;
+	const int total_bits = row_dim_ * K_;
+	for ( int i = 0; i < row_dim_; ++i ) {
 		// state_i bit m lives at stream bit ((i - m / K) mod 160) * K + m % K
 		uint32_t state = 0;
 		for ( int m = 0; m < 16; ++m ) {
-			const int idx = ( ( ( i - m / K_ ) % ROW_DIM + ROW_DIM ) % ROW_DIM ) * K_ + m % K_;
+			const int idx = ( ( ( i - m / K_ ) % row_dim_ + row_dim_ ) % row_dim_ ) * K_ + m % K_;
 			state |= static_cast<uint32_t>( ( w[idx >> 4] >> ( idx & 15 ) ) & 1 ) << m;
 		}
 		out[i] = codebook_[state] * scale + bias[i];

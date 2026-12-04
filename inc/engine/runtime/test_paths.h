@@ -79,7 +79,8 @@ inline const char* model_role( const std::string& type ) {
 inline std::string config_model_type( const std::string& dir ) {
 	std::ifstream in( dir + "/config.json" );
 	const nlohmann::json j = nlohmann::json::parse( in, nullptr, false );
-	return !j.is_discarded() && j.is_object() && j.contains( "model_type" ) && j["model_type"].is_string() ? j["model_type"].get<std::string>() : "";
+	const std::string type = !j.is_discarded() && j.is_object() && j.contains( "model_type" ) && j["model_type"].is_string() ? j["model_type"].get<std::string>() : "";
+	return type == "qwen4_moe" ? "qwen4_exp" : type;   // Qwen4-35B-A3B: the qwen4_exp layout at other sizes
 }
 
 // The checkpoint a test runs on: --model <name | dir>. An architecture name (qwen3_5, qwen4_exp, glm5_next, deepseek_v41, gemma4) takes

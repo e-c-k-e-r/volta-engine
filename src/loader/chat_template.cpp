@@ -6,6 +6,7 @@
 #include <nlohmann/json.hpp>
 
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <algorithm>
@@ -34,8 +35,16 @@ bool ChatTemplate::load( const char* template_path_or_model_dir ) {
 	} else {
 		std::string dir = path;
 		if ( !dir.empty() && dir.back() != '/' ) dir.push_back( '/' );
-		jinja_path = dir + "chat_template.jinja";
-		cfg_path = dir + "tokenizer_config.json";
+		// Qwen4 ships its Jinja template (for the ecosystems without its Python encoder) in tokenizer-compat/
+		std::error_code ec;
+		if ( !std::filesystem::exists( dir + "chat_template.jinja", ec ) && std::filesystem::exists( dir + "tokenizer-compat/chat_template.jinja", ec ) ) {
+			jinja_path = dir + "tokenizer-compat/chat_template.jinja";
+			cfg_path = dir + "tokenizer-compat/tokenizer_config.json";
+		}
+		else {
+			jinja_path = dir + "chat_template.jinja";
+			cfg_path = dir + "tokenizer_config.json";
+		}
 	}
 
 	// DeepSeek-V4.1 ships its prompt format as code (encoding/encoding.py) instead of a template: the built-in port renders it, also when a

@@ -3,7 +3,7 @@
 // draft model of the reference in speculative sampling (one minus the total variation distance of the two distributions). Only
 // generated tokens are scored, never the prompt. Three steps, each run with the model the step is about (--model qwen3_5, the default,
 // qwen4_exp or glm5_next: that family's test checkpoint, as for test_ppl; or a checkpoint directory):
-//   test_ear [--model M] --generate CORPUS [--prompts tests/data/ear_prompts.json] [--max-new 768] [--seed 1] [--text-out DIR]
+//   test_ear [--model M] --generate CORPUS [--prompts tests/data/ear_prompts.json] [--max-new 768] [--seed 1] [--effort E] [--text-out DIR]
 //       the reference model answers every prompt (its chat template, its generation_config.json sampling settings); writes the
 //       token streams and which tokens it generated
 //   test_ear [--model M] --reference CORPUS REF [--top 256] [--chunk 1]
@@ -123,7 +123,7 @@ void teacher_forced( ModelCluster& mc, const std::vector<Sample>& samples, int c
 } // namespace
 
 int main( int argc, char** argv ) {
-	std::string mode, corpus_path, ref_path, text_out, prompts_path = std::string( TEST_DATA_DIR ) + "/ear_prompts.json";
+	std::string mode, corpus_path, ref_path, text_out, effort, prompts_path = std::string( TEST_DATA_DIR ) + "/ear_prompts.json";
 	int max_new = 768, top = 256, chunk = 1;
 	uint64_t seed = 1;
 	for ( int i = 1; i < argc; ++i ) {
@@ -136,6 +136,7 @@ int main( int argc, char** argv ) {
 		}
 		else if ( !std::strcmp( argv[i], "--prompts" ) && i + 1 < argc ) prompts_path = argv[++i];
 		else if ( !std::strcmp( argv[i], "--text-out" ) && i + 1 < argc ) text_out = argv[++i];
+		else if ( !std::strcmp( argv[i], "--effort" ) && i + 1 < argc ) effort = argv[++i];
 		else if ( !std::strcmp( argv[i], "--max-new" ) && i + 1 < argc ) max_new = std::atoi( argv[++i] );
 		else if ( !std::strcmp( argv[i], "--top" ) && i + 1 < argc ) top = std::atoi( argv[++i] );
 		else if ( !std::strcmp( argv[i], "--chunk" ) && i + 1 < argc ) chunk = std::atoi( argv[++i] );
@@ -185,7 +186,9 @@ int main( int argc, char** argv ) {
 		for ( const auto& pr : prompts ) {
 			Sample s;
 			s.kind = pr.value( "kind", "text" );
-			const std::string text = tmpl.render( { { "user", pr.at( "prompt" ).get<std::string>() } } );
+			engine::loader::ChatTemplateOptions topts;
+			if ( !effort.empty() ) topts.reasoning_effort = effort;   // the template's own name for it (Qwen4: xhigh, high, low, off)
+			const std::string text = tmpl.render( { { "user", pr.at( "prompt" ).get<std::string>() } }, topts );
 			ENGINE_ASSERT( !text.empty(), "test_ear: the chat template rejected a prompt" );
 			s.ids = tok.encode( text, false );
 			s.prompt = static_cast<int>( s.ids.size() );

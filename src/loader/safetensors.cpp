@@ -1575,6 +1575,32 @@ pod::LinearWeight SafeTensorsRepo::load_linear(
 	return lw;
 }
 
+pod::TensorView SafeTensorsRepo::load_expert_stack_fp16( const char* name, pod::MemoryArena& arena, int first, int count, backend::stream_t stream ) {
+	int shard_idx = -1;
+	const auto* meta = find( name, &shard_idx );
+	if ( !meta || shard_idx < 0 || meta->ndim != 3 || first < 0 || count <= 0 || first + count > meta->shape[0] ) return pod::TensorView{};
+	if ( meta->dtype != pod::DType::BF16 && meta->dtype != pod::DType::FP16 && meta->dtype != pod::DType::FP32 ) return pod::TensorView{};
+	const void* src_cpu = safetensors_get_data_cpu( shards_[shard_idx], meta );
+	if ( src_cpu == nullptr ) return pod::TensorView{};
+	const int shape[3] = { count, meta->shape[1], meta->shape[2] };
+	pod::TensorView tv = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, shape, 3 );
+	if ( tv.data == nullptr ) return tv;
+	// an expert at a time through a host buffer (the mapped file is BF16: V100 has no BF16 math, and the values of a trained model sit well inside FP16)
+	const size_t per = static_cast<size_t>( shape[1] ) * shape[2];
+	const size_t esz = get_dtype_size( meta->dtype );
+	std::vector<backend::half_t> buf( per );
+	for ( int e = 0; e < count; ++e ) {
+		const uint8_t* src = static_cast<const uint8_t*>( src_cpu ) + ( static_cast<size_t>( first ) + e ) * per * esz;
+		if ( meta->dtype == pod::DType::BF16 ) for ( size_t i = 0; i < per; ++i ) buf[i] = bf16_to_fp16( reinterpret_cast<const uint16_t*>( src )[i] );
+		else if ( meta->dtype == pod::DType::FP32 ) for ( size_t i = 0; i < per; ++i ) buf[i] = f32_to_fp16( reinterpret_cast<const float*>( src )[i] );
+		else std::memcpy( buf.data(), src, per * sizeof( backend::half_t ) );
+		backend::memcpy_async( static_cast<uint8_t*>( tv.data ) + static_cast<size_t>( e ) * per * sizeof( backend::half_t ), buf.data(), per * sizeof( backend::half_t ),
+			backend::Copy::Auto, stream );
+		backend::stream_sync( stream );
+	}
+	return tv;
+}
+
 void SafeTensorsRepo::refuse_companions( const char* base_name, const char* reader ) const {
 	char name_buf[512];
 	int shard = -1;

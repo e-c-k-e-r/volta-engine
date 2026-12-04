@@ -60,7 +60,9 @@ int main( int argc, char** argv ) {
 			mutations.push_back( { "hidden_activation silu", []( nlohmann::json& t ) { t["hidden_activation"] = "silu"; } } );
 		}
 		else {
-			mutations.push_back( { "hidden_size + 128", []( nlohmann::json& t ) { t["hidden_size"] = t.value( "hidden_size", 0 ) + 128; } } );
+			// Qwen4 (qwen4_exp, qwen4_moe) reads its sizes from the config; head_dim is part of the layout it implements
+			if ( type == "qwen4_exp" || type == "qwen4_moe" ) mutations.push_back( { "head_dim + 1", []( nlohmann::json& t ) { t["head_dim"] = t.value( "head_dim", 0 ) + 1; } } );
+			else mutations.push_back( { "hidden_size + 128", []( nlohmann::json& t ) { t["hidden_size"] = t.value( "hidden_size", 0 ) + 128; } } );
 			if ( ( nested ? cfg["text_config"] : cfg ).contains( "layer_types" ) )
 				mutations.push_back( { "layer_types reversed", []( nlohmann::json& t ) { std::reverse( t["layer_types"].begin(), t["layer_types"].end() ); } } );
 		}

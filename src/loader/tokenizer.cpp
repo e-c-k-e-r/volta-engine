@@ -4,6 +4,7 @@
 #define JSON_NOEXCEPTION 1
 #include <nlohmann/json.hpp>
 
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <algorithm>
@@ -522,6 +523,12 @@ bool Tokenizer::load( const char* model_dir ) {
 		dir.push_back( '/' );
 	}
 
+	// Qwen4 ships its tokenizer files for the ecosystems without its tiktoken encoder in tokenizer-compat/
+	{
+		std::error_code ec;
+		if ( !std::filesystem::exists( dir + "tokenizer.json", ec ) && !std::filesystem::exists( dir + "vocab.json", ec ) &&
+			std::filesystem::exists( dir + "tokenizer-compat/tokenizer.json", ec ) ) dir += "tokenizer-compat/";
+	}
 	std::string tok_json_path = dir + "tokenizer.json";
 	std::string vocab_json_path = dir + "vocab.json";
 	std::string merges_txt_path = dir + "merges.txt";

@@ -65,6 +65,8 @@ struct Qwen4ExpConfig {
 	float rms_norm_eps = 1e-6f;
 	float rope_theta = 10000000.0f;
 
+	int gdn_qk() const { return linear_num_k_heads * linear_head_dim; }   // q (and k) rows of the GDN input projection: 2048 on Flash-Next
+	int gdn_v() const { return linear_num_v_heads * linear_head_dim; }    // v (and z) rows: 6144
 	bool is_full_attention( int layer ) const { return ( layer + 1 ) % 4 == 0; }
 };
 

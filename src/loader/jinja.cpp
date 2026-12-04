@@ -308,7 +308,8 @@ bool split_segments( const std::string& src, std::vector<Segment>& segs, std::st
 		text.append( src, pos, open - pos );
 		const char kind = src[open + 1];
 		const char* close = kind == '{' ? "}}" : kind == '%' ? "%}" : "#}";
-		const size_t end = find_tag_end( src, open + 2, close );
+		// a comment is plain text up to its closing delimiter: an apostrophe in it opens no string
+		const size_t end = kind == '#' ? src.find( close, open + 2 ) : find_tag_end( src, open + 2, close );
 		if ( end == std::string::npos ) {
 			if ( err ) *err = "unterminated template tag";
 			return false;
@@ -1071,6 +1072,16 @@ private:
 			if ( stop != "endmacro" ) { fail( "unterminated macro" ); return; }
 			++pos_;
 			body.push_back( n );
+			return;
+		}
+		if ( kw == "generation" ) {
+			// transformers' marker of the assistant tokens (return_assistant_tokens_mask): the block renders as its content
+			Body inner;
+			std::string stop;
+			parse_body( inner, { "endgeneration" }, stop );
+			if ( stop != "endgeneration" ) { fail( "unterminated generation" ); return; }
+			++pos_;
+			for ( NodeP& c : inner ) body.push_back( std::move( c ) );
 			return;
 		}
 		if ( kw == "break" ) { body.push_back( make( NT::Break ) ); return; }

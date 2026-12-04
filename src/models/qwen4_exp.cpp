@@ -33,6 +33,7 @@
 #endif
 #include <vector>
 #include <nlohmann/json.hpp>
+#include "engine/modules/fp16_moe.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -72,9 +73,23 @@ bool modelopt_checkpoint( const char* model_dir ) {
 	return j["quantization_config"].value( "quant_method", std::string() ) == "modelopt";
 }
 
-// The checkpoint's config.json against the layout Qwen4ExpConfig implements (ConfigCheck)
-bool check_layout( const char* model_dir, const Qwen4ExpConfig& c, bool log ) {
+// The checkpoint's config.json: the sizes of the architecture are read into c (Flash-Next's are the defaults; Qwen4-35B-A3B is the same layout
+// at other sizes), the rest of the layout is checked against what Qwen4ExpConfig implements (ConfigCheck)
+bool check_layout( const char* model_dir, Qwen4ExpConfig& c, bool log ) {
 	ConfigCheck k( model_dir, "qwen4_exp", log );
+	k.read_int( "num_hidden_layers", &c.num_layers );
+	k.read_int( "hidden_size", &c.hidden_size );
+	k.read_int( "vocab_size", &c.vocab_size );
+	k.read_int( "hc_lowrank", &c.hc_rank );
+	k.read_int( "num_attention_heads", &c.num_q_heads );
+	k.read_int( "linear_num_key_heads", &c.linear_num_k_heads );
+	k.read_int( "linear_num_value_heads", &c.linear_num_v_heads );
+	k.read_int( "num_experts", &c.num_experts );
+	k.read_int( "num_experts_per_tok", &c.top_k );
+	k.read_int( "moe_intermediate_size", &c.moe_intermediate );
+	k.read_int( "shared_expert_intermediate_size", &c.shared_intermediate );
+	k.read_int( "ple_embed_dim", &c.ple_embed_dim );
+	c.linear_channels = ( 2 * c.linear_num_k_heads + c.linear_num_v_heads ) * c.linear_head_dim;
 	k.expect_int( "num_hidden_layers", c.num_layers );
 	k.expect_int( "hidden_size", c.hidden_size );
 	k.expect_int( "vocab_size", c.vocab_size );
@@ -580,10 +595,11 @@ bool Qwen4ExpPipeline::load_weights( const char* model_dir, backend::stream_t st
 	else lm_head_ = check( repo.load_linear_slice_padded( "lm_head", *arena_, 6, rank_, tp, lm_shard_cols_ - lm_shard_real_cols_, stream ), "lm_head" );
 
 	// GDN projections: q / k / v row groups of 128 / 128 / 384 blocks of 16, every rank takes its share of each
-	static const int QKV_BLOCKS[3] = { 128, 128, 384 };
-	const int qkv_rank_blocks[3] = { 128 / tp, 128 / tp, 384 / tp };
-	static const int CONV_CHANNELS[3] = { 2048, 2048, 6144 };
-	const int conv_rank_channels[3] = { 2048 / tp, 2048 / tp, 6144 / tp };
+	const int GQK = config_.gdn_qk(), GV = config_.gdn_v();
+	const int QKV_BLOCKS[3] = { GQK / 16, GQK / 16, GV / 16 };
+	const int qkv_rank_blocks[3] = { GQK / 16 / tp, GQK / 16 / tp, GV / 16 / tp };
+	const int CONV_CHANNELS[3] = { GQK, GQK, GV };
+	const int conv_rank_channels[3] = { GQK / tp, GQK / tp, GV / tp };
 
 	{
 		char pre[160];
@@ -635,8 +651,8 @@ bool Qwen4ExpPipeline::load_weights( const char* model_dir, backend::stream_t st
 		else {
 			std::snprintf( nm, sizeof( nm ), "%s.linear_attn.in_proj_qkv", pre );
 			if ( nv_on( "gdn" ) ) {
-				// q / k / v row groups of 2048 / 2048 / 6144, every rank takes its share of each
-				const int rows[3] = { 2048 / tp, 2048 / tp, 6144 / tp }, begin[3] = { rank_ * rows[0], 2048 + rank_ * rows[1], 4096 + rank_ * rows[2] };
+				// q / k / v row groups (2048 / 2048 / 6144 on Flash-Next), every rank takes its share of each
+				const int rows[3] = { GQK / tp, GQK / tp, GV / tp }, begin[3] = { rank_ * rows[0], GQK + rank_ * rows[1], 2 * GQK + rank_ * rows[2] };
 				const std::string key = std::string( nm ) + ".weight_scale_2";
 				const bool cal = ov_repo && ov_repo->find( key.c_str() );
 				++( cal ? nv_calibrated : nv_rtn );
@@ -666,7 +682,10 @@ bool Qwen4ExpPipeline::load_weights( const char* model_dir, backend::stream_t st
 		std::snprintf( nm, sizeof( nm ), "%s.mlp.experts.0.gate_proj.weight", pre );
 		const pod::SafeTensorMeta* em = nv_experts ? nullptr : repo.find( nm );
 		const bool gguf_experts = em != nullptr && em->dtype == pod::DType::GGUF;
-		mw.type = nv_experts ? pod::QuantType::NVFP4 : gguf_experts ? pod::QuantType::GGUF : pod::QuantType::TRELLIS;
+		// A Hugging Face checkpoint's own experts (Qwen4-35B-A3B): the stacked gate_up_proj [E, 2 I, H] and down_proj [E, H, I] in BF16, run as dense FP16
+		std::snprintf( nm, sizeof( nm ), "%s.mlp.experts.gate_up_proj", pre );
+		const bool fused_experts = !nv_experts && !gguf_experts && repo.find( nm ) != nullptr;
+		mw.type = nv_experts ? pod::QuantType::NVFP4 : gguf_experts ? pod::QuantType::GGUF : fused_experts ? pod::QuantType::FP16 : pod::QuantType::TRELLIS;
 		if ( gguf_experts && moe_scratch_.gguf_ws == nullptr ) {
 			moe_scratch_.gguf_ws = engine::core::arena_alloc( *arena_, engine::modules::MoEGguf::scratch_bytes( config_.top_k, H, config_.moe_intermediate ), 256 );
 		}
@@ -703,11 +722,32 @@ bool Qwen4ExpPipeline::load_weights( const char* model_dir, backend::stream_t st
 			tier_.add_layer( &mw, *arena_, host_arena_, tier_.initial_set( tier_layers_ ) );
 			tier_layer = tier_layers_++;
 		}
+		pod::TensorView fused_gu, fused_down;
+		if ( fused_experts ) {
+			ENGINE_ASSERT( tier_layer < 0 && tier_fraction >= 1.0, "Qwen4ExpPipeline: dense FP16 experts are not tiered" );
+			if ( moe_scratch_.fp16_ws == nullptr ) moe_scratch_.fp16_ws = engine::core::arena_alloc( *arena_, engine::modules::FP16MoE::scratch_bytes( config_.top_k, H, config_.moe_intermediate ), 256 );
+			std::snprintf( nm, sizeof( nm ), "%s.mlp.experts.gate_up_proj", pre );
+			fused_gu = repo.load_expert_stack_fp16( nm, *arena_, rank_ * per_rank, per_rank, stream );
+			ENGINE_ASSERT( fused_gu.data != nullptr, "Qwen4ExpPipeline: the stacked gate_up_proj did not load (3-D BF16 / FP16 expected, or the arena is full)" );
+			std::snprintf( nm, sizeof( nm ), "%s.mlp.experts.down_proj", pre );
+			fused_down = repo.load_expert_stack_fp16( nm, *arena_, rank_ * per_rank, per_rank, stream );
+			ENGINE_ASSERT( fused_down.data != nullptr, "Qwen4ExpPipeline: the stacked down_proj did not load (3-D BF16 / FP16 expected, or the arena is full)" );
+		}
 		// resident GGUF experts: one stack per part (expert-indexed kernels address them by stride)
 		ExpertStacks stacks;
 		const bool stacked = tier_layer < 0 && gguf_experts && runtime::options().expert_synth < 2 && alloc_expert_stacks( repo, *arena_, pre, rank_ * per_rank, per_rank, stacks );
 		for ( int e = 0; e < per_rank; ++e ) {
 			const int gid = rank_ * per_rank + e;
+			if ( fused_experts ) {
+				// gate_up_proj rows: the gate's I rows, then the up's (chunk( 2 ) of the fused projection); each [n, k] as the dense FP16 form (tagged k, n)
+				const size_t I = config_.moe_intermediate;
+				backend::half_t* gu = fused_gu.ptr<backend::half_t>() + static_cast<size_t>( e ) * 2 * I * H;
+				backend::half_t* dn = fused_down.ptr<backend::half_t>() + static_cast<size_t>( e ) * H * I;
+				mw.gate[e] = pod::LinearWeight::make_fp16( pod::make_tensor_2d( gu, pod::DType::FP16, H, static_cast<int>( I ) ) );
+				mw.up[e] = pod::LinearWeight::make_fp16( pod::make_tensor_2d( gu + I * H, pod::DType::FP16, H, static_cast<int>( I ) ) );
+				mw.down[e] = pod::LinearWeight::make_fp16( pod::make_tensor_2d( dn, pod::DType::FP16, static_cast<int>( I ), H ) );
+				continue;
+			}
 			pod::MemoryArena ca[3];
 			if ( tier_layer >= 0 ) for ( int p = 0; p < 3; ++p ) tier_.code_arena( tier_layer, e, p, ca[p] );
 			else if ( stacked ) for ( int p = 0; p < 3; ++p ) ca[p] = stacks.slot( e, p );
@@ -1466,7 +1506,8 @@ void Qwen4ExpPipeline::ple_prepare( const pod::BatchRows& rows, int m, backend::
 		if ( share.emb.size() < static_cast<size_t>( pod::MAX_ROWS ) * D ) share.emb.resize( static_cast<size_t>( pod::MAX_ROWS ) * D );
 	}
 	backend::half_t* shared_emb = tp_ > 1 ? share.emb.data() : emb.data();
-	std::vector<float> row( engine::loader::NgramTable::ROW_DIM );
+	const int RD = table.row_dim();
+	std::vector<float> row( RD );
 	const int NH = table.num_heads();
 	std::vector<uint64_t> all_uids( static_cast<size_t>( m ) * NH );
 	// this rank's rows: every row id first, their pages requested together (a cold row is a random NVMe read), then the decode
@@ -1484,8 +1525,8 @@ void Qwen4ExpPipeline::ple_prepare( const pod::BatchRows& rows, int m, backend::
 		const uint64_t* uids = all_uids.data() + static_cast<size_t>( r ) * NH;
 		for ( int h = 0; h < NH; ++h ) {
 			table.decode_row( uids[h], h, row.data() );
-			for ( int i = 0; i < engine::loader::NgramTable::ROW_DIM; ++i ) {
-				shared_emb[static_cast<size_t>( r ) * D + static_cast<size_t>( h ) * engine::loader::NgramTable::ROW_DIM + i] = backend::from_float_half( row[i] );
+			for ( int i = 0; i < RD; ++i ) {
+				shared_emb[static_cast<size_t>( r ) * D + static_cast<size_t>( h ) * RD + i] = backend::from_float_half( row[i] );
 			}
 		}
 	}
@@ -1651,7 +1692,7 @@ void Qwen4ExpPipeline::loop_upload( backend::stream_t stream ) {
 		return o;
 	};
 	const int kv_slice = tp >= 2 ? rank_ / ( tp / 2 ) : 0;
-	const int qkv_q = 2048 / tp, qkv_k = 2048 / tp, qkv_v = 6144 / tp, z_n = 6144 / tp;
+	const int qkv_q = config_.gdn_qk() / tp, qkv_k = config_.gdn_qk() / tp, qkv_v = config_.gdn_v() / tp, z_n = config_.gdn_v() / tp;
 	auto fold_half = [&]( const pod::TensorView& base, const std::vector<float>& delta ) {   // base + delta, fp16, same shape
 		const size_t n = static_cast<size_t>( base.shape[0] ) * base.shape[1];
 		std::vector<backend::half_t> w( n );
@@ -1674,7 +1715,7 @@ void Qwen4ExpPipeline::loop_upload( backend::stream_t stream ) {
 		if ( const Lora* l = find( "self_attn.v_proj" ) ) w.v = slice( *l, pass, 0, -1, { { kv_slice * hd, kvh * hd } } );
 		if ( const Lora* l = find( "self_attn.o_proj" ) ) w.o = slice( *l, pass, rank_ * qh * hd, qh * hd, {} );
 		if ( const Lora* l = find( "linear_attn.in_proj_qkv" ) )
-			w.qkv = slice( *l, pass, 0, -1, { { rank_ * qkv_q, qkv_q }, { 2048 + rank_ * qkv_k, qkv_k }, { 4096 + rank_ * qkv_v, qkv_v } } );
+			w.qkv = slice( *l, pass, 0, -1, { { rank_ * qkv_q, qkv_q }, { config_.gdn_qk() + rank_ * qkv_k, qkv_k }, { 2 * config_.gdn_qk() + rank_ * qkv_v, qkv_v } } );
 		if ( const Lora* l = find( "linear_attn.in_proj_z" ) ) w.z = slice( *l, pass, 0, -1, { { rank_ * z_n, z_n } } );
 		if ( const Lora* l = find( "linear_attn.out_proj" ) ) w.out = slice( *l, pass, rank_ * z_n, z_n, {} );
 		for ( int which = 0; which < 2; ++which ) {   // in_proj_a, in_proj_b: W[o, i] += sum_j B[j, o0 + o] A[i, j]

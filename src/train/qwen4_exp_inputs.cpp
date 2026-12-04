@@ -97,8 +97,8 @@ bool Inputs::open( const std::string& dir, int device, backend::stream_t stream 
 			return false;
 		}
 	}
-	if ( m.D != ngram_table().num_heads() * engine::loader::NgramTable::ROW_DIM ) {
-		LOG_ERROR( "[train] the n-gram table's rows (%d) are not the PLE projections' input (%d)", ngram_table().num_heads() * engine::loader::NgramTable::ROW_DIM, m.D );
+	if ( m.D != ngram_table().num_heads() * ngram_table().row_dim() ) {
+		LOG_ERROR( "[train] the n-gram table's rows (%d) are not the PLE projections' input (%d)", ngram_table().num_heads() * ngram_table().row_dim(), m.D );
 		return false;
 	}
 	m.blas = std::make_unique<Blas>( stream );
@@ -132,12 +132,12 @@ void Inputs::ple_rows( const int* ids, int n, int part, int parts, uint16_t* emb
 		t.row_ids( tok, uids.data() + static_cast<size_t>( pos ) * NH );
 		for ( int h = 0; h < NH; ++h ) t.prefetch_row( uids[static_cast<size_t>( pos ) * NH + h] );
 	}
-	float row[engine::loader::NgramTable::ROW_DIM];
+	std::vector<float> row( ngram_table().row_dim() );
 	for ( int pos = part; pos < n; pos += parts ) {
 		for ( int h = 0; h < NH; ++h ) {
-			t.decode_row( uids[static_cast<size_t>( pos ) * NH + h], h, row );
-			uint16_t* dst = emb + static_cast<size_t>( pos ) * D + static_cast<size_t>( h ) * engine::loader::NgramTable::ROW_DIM;
-			for ( int i = 0; i < engine::loader::NgramTable::ROW_DIM; ++i ) dst[i] = __half_as_ushort( __float2half_rn( row[i] ) );
+			t.decode_row( uids[static_cast<size_t>( pos ) * NH + h], h, row.data() );
+			uint16_t* dst = emb + static_cast<size_t>( pos ) * D + static_cast<size_t>( h ) * ngram_table().row_dim();
+			for ( int i = 0; i < ngram_table().row_dim(); ++i ) dst[i] = __half_as_ushort( __float2half_rn( row[i] ) );
 		}
 	}
 }

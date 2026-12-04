@@ -29,8 +29,15 @@ bool ends_with( const std::string& s, const char* suffix ) {
 }
 
 // Maps the API-level effort names onto what each template accepts; empty leaves the template default.
-std::string effort_for( engine::loader::ModelFamily fam, const std::string& e ) {
+// qwen4_efforts: a Qwen family template that takes xhigh / high / low / off (Qwen4-35B-A3B); Flash-Next's takes xhigh / medium / low
+std::string effort_for( engine::loader::ModelFamily fam, const std::string& e, bool qwen4_efforts = false ) {
 	if ( e.empty() ) return e;
+	if ( fam == engine::loader::ModelFamily::QWEN && qwen4_efforts ) {
+		if ( e == "minimal" || e == "low" ) return "low";
+		if ( e == "medium" || e == "high" ) return "high";
+		if ( e == "off" || e == "none" ) return "off";
+		return "xhigh";
+	}
 	if ( fam == engine::loader::ModelFamily::DEEPSEEK ) {
 		// DeepSeek-V4.1 takes a 1-100 budget or low (50) / high (75) / max (100)
 		if ( e == "minimal" || e == "low" ) return "low";
@@ -400,7 +407,7 @@ bool render_prompt( const PromptModel& m, const ServerConfig& cfg, const ChatReq
 	const auto family = m.chat_template.model_family();
 
 	bool thinking = req.enable_thinking >= 0 ? req.enable_thinking != 0 : cfg.default_enable_thinking;
-	const std::string effort = effort_for( family, req.reasoning_effort );
+	const std::string effort = effort_for( family, req.reasoning_effort, m.chat_template.mentions( "'xhigh', 'high', 'low', 'off'" ) );
 	if ( req.enable_thinking < 0 && !req.reasoning_effort.empty() ) thinking = true;
 
 	nlohmann::ordered_json vars;

@@ -42,6 +42,8 @@ public:
 	std::string render( const std::vector<ChatMessage>& messages, const ChatTemplateOptions& options = {} ) const;
 
 	ModelFamily model_family() const { return model_family_; }
+	// Whether the template text contains `text` (a template that lists its reasoning efforts names them: the server maps a request's effort onto them)
+	bool mentions( const std::string& text ) const { return template_raw_.find( text ) != std::string::npos; }
 
 private:
 	ModelFamily model_family_ = ModelFamily::UNKNOWN;

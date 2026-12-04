@@ -131,6 +131,9 @@ public:
 		backend::stream_t stream = nullptr,
 		pod::MemoryArena* code_arena = nullptr
 	);
+	// A stacked 3-D tensor [E, d1, d2] (the fused expert tensors of a Hugging Face MoE: gate_up_proj [E, 2 I, H], down_proj [E, H, I]) as FP16, experts
+	// [first, first + count) only, contiguous: [count, d1, d2]. Converted from BF16, FP16 or FP32; an empty view when it is missing or not 3-D
+	pod::TensorView load_expert_stack_fp16( const char* name, pod::MemoryArena& arena, int first, int count, backend::stream_t stream = nullptr );
 	// An MXFP4 weight (DeepSeek-V4.1's routed experts): `<base_name>.weight` [n, k / 2] (I8: two e2m1 codes a byte, the even value in the low
 	// nibble) beside `<base_name>.scale` [n, k / 32] (E8M0: the power of two of each run of 32 values along k)
 	bool mxfp4_weight( const char* base_name ) const;

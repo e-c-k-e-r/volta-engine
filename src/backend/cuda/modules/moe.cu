@@ -7,6 +7,7 @@
 #include "engine/backend/cuda/activation.cuh"
 #include "engine/modules/nvfp4_moe.h"
 #include "engine/modules/fp8_moe.h"
+#include "engine/modules/fp16_moe.h"
 #include "engine/modules/fp4_moe.h"
 #include "engine/runtime/options.h"
 #include "trellis_context.h"
@@ -858,6 +859,20 @@ void MoE::init_device_ptrs(
 		CUDA_CHECK( cudaStreamSynchronize( stream ) );
 		weights.device_ptrs = d;
 	}
+	if ( weights.type == pod::QuantType::FP16 ) {
+		// dense FP16 experts: 3 pointer arrays, gate / up / down weights (slices of stacked tensors, or one tensor each)
+		const int E = weights.num_local_experts;
+		std::vector<const void*> h_ptrs( 3 * E );
+		for ( int e = 0; e < E; ++e ) {
+			h_ptrs[0 * E + e] = weights.gate[e].w0.data;
+			h_ptrs[1 * E + e] = weights.up[e].w0.data;
+			h_ptrs[2 * E + e] = weights.down[e].w0.data;
+		}
+		void* d = engine::core::arena_alloc( arena, 3 * E * sizeof( const void* ) );
+		CUDA_CHECK( cudaMemcpyAsync( d, h_ptrs.data(), 3 * E * sizeof( const void* ), cudaMemcpyHostToDevice, stream ) );
+		CUDA_CHECK( cudaStreamSynchronize( stream ) );
+		weights.device_ptrs = d;
+	}
 	if ( weights.type == pod::QuantType::FP8 || weights.type == pod::QuantType::MXFP4 ) {
 		// 6 pointer arrays as NVFP4's: gate codes / scales, up codes / scales, down codes / scales
 		const int E = weights.num_local_experts;
@@ -943,7 +958,7 @@ pod::MoEScratch MoE::alloc_scratch(
 
 bool MoE::fused_decode( const pod::MoELayerWeights& weights, const pod::MoEScratch& scratch, int rows ) {
 	const int ebits = weights.bits_dev ? weights.bits_max : weights.gate[0].bits;
-	if ( weights.type == pod::QuantType::NVFP4 || weights.type == pod::QuantType::GGUF || weights.type == pod::QuantType::FP8 || weights.type == pod::QuantType::MXFP4 ) return true;   // no trellis workspace
+	if ( weights.type == pod::QuantType::NVFP4 || weights.type == pod::QuantType::GGUF || weights.type == pod::QuantType::FP8 || weights.type == pod::QuantType::MXFP4 || weights.type == pod::QuantType::FP16 ) return true;   // no trellis workspace
 #if defined(USE_ROCM)
 	const bool bits_ok = ebits >= 1 && ebits <= 8;   // the ROCm launch (exl3_moe.cu) takes any width
 #else
@@ -1005,6 +1020,22 @@ void MoE::forward(
 		t.inter = weights.gate[0].gguf_n;
 		t.act_limit = act_limit;
 		MoEGguf::forward( t, x.ptr<const half>(), rows, d_topk_indices, d_topk_weights, weights.top_k, out.ptr<half>(), scratch.gguf_ws, weights.heat, stream );
+		return;
+	}
+	if ( weights.type == pod::QuantType::FP16 ) {
+		ENGINE_ASSERT( scratch.fp16_ws != nullptr && weights.device_ptrs != nullptr, "MoE::forward: FP16 experts need their scratch and init_device_ptrs" );
+		const int E = weights.num_local_experts;
+		const half* const* pp = static_cast<const half* const*>( weights.device_ptrs );
+		FP16ExpertTable t;
+		t.gate = pp + 0 * E;
+		t.up = pp + 1 * E;
+		t.down = pp + 2 * E;
+		t.num_local = E;
+		t.min_expert = start_expert;
+		t.num_global = weights.num_experts;
+		t.hidden = x.shape[x.ndim - 1];
+		t.inter = weights.gate[0].w0.shape[1];   // tagged (k, n) like the other formats' codes
+		FP16MoE::forward( t, x.ptr<const half>(), rows, d_topk_indices, d_topk_weights, weights.top_k, out.ptr<half>(), scratch.fp16_ws, weights.heat, act_limit, stream );
 		return;
 	}
 	if ( weights.type == pod::QuantType::FP8 ) {
