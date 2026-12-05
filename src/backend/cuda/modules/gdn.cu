@@ -1,4 +1,5 @@
 #include "engine/modules/gdn.h"
+#include "engine/modules/gemm.h"
 #include "engine/backend/cuda/activation.cuh"
 #include "engine/backend/cuda/reduce.cuh"
 #include "engine/runtime/options.h"
@@ -706,6 +707,21 @@ __global__ void project_kda_stage1_rows_kernel(
 				}
 			}
 		}
+	}
+}
+
+// The tensor-core form of stage 1 (kda_gemm): z [rows, heads + 256] (FP32) holds hidden @ [b; f_a; g_a]^T; beta = sigmoid of the first
+// `heads` columns, f_a / g_a rounded to FP16 from the next 128 + 128
+__global__ void project_kda_stage1_epilogue_kernel( const float* __restrict__ z, int ld, int num_heads, float* __restrict__ beta_out,
+	half* __restrict__ f_a_buf, half* __restrict__ g_a_buf, int rows ) {
+	const int r = blockIdx.x;
+	if ( r >= rows ) return;
+	const float* zr = z + static_cast<size_t>( r ) * ld;
+	for ( int j = threadIdx.x; j < num_heads + 256; j += blockDim.x ) {
+		const float v = zr[j];
+		if ( j < num_heads ) { if ( beta_out != nullptr ) beta_out[r * num_heads + j] = engine::math::sigmoid( v ); }
+		else if ( j < num_heads + 128 ) { if ( f_a_buf != nullptr ) f_a_buf[r * 128 + j - num_heads] = __float2half_rn( v ); }
+		else if ( g_a_buf != nullptr ) g_a_buf[r * 128 + j - num_heads - 128] = __float2half_rn( v );
 	}
 }
 
@@ -2508,9 +2524,24 @@ void GDN::project_kda_gates(
 	(void) head_dim;
 	if ( rows > pod::MAX_BATCH && runtime::options().kda_rows ) {
 		constexpr int RB = 8;
-		project_kda_stage1_rows_kernel<RB><<<dim3( num_heads + 256, ( rows + RB - 1 ) / RB ), dim3( 256 ), 0, stream>>>(
-			norm_hidden.ptr<const half>(), b_proj.ptr<const half>(), f_a_proj.ptr<const half>(), g_a_proj.ptr<const half>(),
-			beta_out.ptr<float>(), f_a_buf.ptr<half>(), g_a_buf.ptr<half>(), hidden_size, num_heads, rows );
+		const int ns = num_heads + 256;
+		// kda_gemm: stage 1 on the tensor cores into g_decay_out (FP32, [rows, ns] fits its [rows, channels]); stage 2 overwrites it after the
+		// epilogue has read it
+		if ( runtime::options().kda_gemm && g_decay_out.data != nullptr && num_heads * head_dim >= ns && hidden_size % 8 == 0 && ns % 8 == 0 ) {
+			const half* x = norm_hidden.ptr<const half>();
+			float* z = g_decay_out.ptr<float>();
+			using engine::modules::Gemm;
+			if ( b_proj.data != nullptr ) Gemm::tn( x, hidden_size, b_proj.ptr<const half>(), hidden_size, z, ns, true, rows, num_heads, hidden_size, 0.0f, stream );
+			if ( f_a_proj.data != nullptr ) Gemm::tn( x, hidden_size, f_a_proj.ptr<const half>(), hidden_size, z + num_heads, ns, true, rows, 128, hidden_size, 0.0f, stream );
+			if ( g_a_proj.data != nullptr ) Gemm::tn( x, hidden_size, g_a_proj.ptr<const half>(), hidden_size, z + num_heads + 128, ns, true, rows, 128, hidden_size, 0.0f, stream );
+			project_kda_stage1_epilogue_kernel<<<rows, 256, 0, stream>>>( z, ns, num_heads, b_proj.data != nullptr ? beta_out.ptr<float>() : nullptr,
+				f_a_proj.data != nullptr ? f_a_buf.ptr<half>() : nullptr, g_a_proj.data != nullptr ? g_a_buf.ptr<half>() : nullptr, rows );
+		}
+		else {
+			project_kda_stage1_rows_kernel<RB><<<dim3( num_heads + 256, ( rows + RB - 1 ) / RB ), dim3( 256 ), 0, stream>>>(
+				norm_hidden.ptr<const half>(), b_proj.ptr<const half>(), f_a_proj.ptr<const half>(), g_a_proj.ptr<const half>(),
+				beta_out.ptr<float>(), f_a_buf.ptr<half>(), g_a_buf.ptr<half>(), hidden_size, num_heads, rows );
+		}
 		const int channels = num_heads * head_dim;
 		project_kda_stage2_rows_kernel<RB><<<dim3( ( channels + 255 ) / 256, ( rows + RB - 1 ) / RB ), dim3( 256 ), 0, stream>>>(
 			f_a_buf.ptr<const half>(), g_a_buf.ptr<const half>(), f_b_proj.ptr<const half>(), g_b_proj.ptr<const half>(),
