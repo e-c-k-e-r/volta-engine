@@ -197,6 +197,8 @@ private:
 		bool on = false;
 		int passes = 2, core0 = 0, core1 = 0, nlin = 0, nattn = 0, lin_base = 0, attn_base = 0, rank = 0;
 		float cd_omega = 0.0f;
+		int cd_groups = 1;                // LoopCD's RMS spans a row: 1 (global) or hc (per stream)
+		bool s_hat_rms = false, delta_rms = false;   // the adapter's s_hat_mode rms_match and delta_rms_match
 		std::unique_ptr<engine::loop::Adapter> host;
 		const float *norm_s = nullptr, *norm_a = nullptr, *ea = nullptr, *eb = nullptr;
 		struct Gates { const float *gs = nullptr, *gm = nullptr; };
@@ -204,7 +206,7 @@ private:
 		std::vector<LoopMixer> mixer;     // by layer - core0
 		std::vector<LoopLayer> core;      // [(p - 1) * (core1 - core0) + layer - core0]
 		std::vector<LoopLayer> coda;      // by layer - core1, the adapted ones
-		float *anchor = nullptr, *sprev = nullptr, *scratch = nullptr, *lora_main = nullptr, *lora_side = nullptr;
+		float *anchor = nullptr, *sprev = nullptr, *sfirst = nullptr, *scratch = nullptr, *lora_main = nullptr, *lora_side = nullptr;   // sfirst: pass 0's exit when LoopCD refers to it
 	} loop_;
 	const LoopLayer* lora_ = nullptr;   // the layer being run: its extra LoRAs (null: none)
 	void loop_init( pod::MemoryArena& arena, int* extra_linear, int* extra_attn );

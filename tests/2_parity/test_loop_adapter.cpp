@@ -8,6 +8,7 @@
 #include "engine/loader/safetensors.h"
 #include <nlohmann/json.hpp>
 #include <cmath>
+#include <fstream>
 #include <functional>
 #include <cstdio>
 #include <cstdlib>
@@ -79,9 +80,15 @@ static void run_cases( const std::string& model, const std::string& golden_path,
 			check( false, name + ": unknown kind " + kind );
 			continue;
 		}
+		// the entry and the mixers are judged on their edit of the input (out - anchor, out - x): published gates are small (Qwen4-35B-A3B: |tanh(gs)| ~ 0.015,
+		// |gm| ~ 0.002), so the full output would hide an error in the s_hat or delta terms
+		std::vector<float> want( expect, expect + n );
+		const float* base = kind == "entry" ? g.get( name + ".anchor" ) : kind == "mixer" ? g.get( name + ".x" ) : nullptr;
+		if ( base )
+			for ( size_t i = 0; i < n; ++i ) { out[i] -= base[i]; want[i] -= base[i]; }
 		double mag = 0;
-		for ( size_t i = 0; i < n; ++i ) mag = std::max( mag, static_cast<double>( std::fabs( expect[i] ) ) );
-		const double e = ran && mag > 0 ? rel_err( out.data(), expect, n ) : 1.0;   // an all-zero golden proves nothing
+		for ( size_t i = 0; i < n; ++i ) mag = std::max( mag, static_cast<double>( std::fabs( want[i] ) ) );
+		const double e = ran && mag > 0 ? rel_err( out.data(), want.data(), n ) : 1.0;   // an all-zero golden proves nothing
 		char buf[160];
 		std::snprintf( buf, sizeof buf, "%s %s (rel err %.2e)", model.c_str(), name.c_str(), e );
 		check( ran && e < tol, buf );
@@ -107,9 +114,14 @@ int main( int argc, char** argv ) {
 		Adapter ad;
 		std::string err;
 		check( load_qwen4_exp( argv[2], argv[3], 1, ad, &err ), "T=1 loads" );
-		check( ad.entry.pass.empty() && ad.core.empty() && !ad.coda.empty(), "T=1 has no extra-pass entry or core LoRA, only the coda's" );
+		check( ad.entry.pass.empty() && ad.core.empty(), "T=1 has no extra-pass entry or core LoRA" );
 		check( load_qwen4_exp( argv[2], argv[3], 2, ad, &err ), "T=2 loads" );
-		check( ad.mixers.size() == 16 && ad.entry.pass.size() == 1, "16 mixers, 1 entry pass" );
+		// a mixer before every core layer unless the adapter lists its mixer layers (Qwen4-35B-A3B: 4)
+		std::ifstream cf( argv[3] );
+		const nlohmann::json cj = nlohmann::json::parse( cf, nullptr, false );
+		const nlohmann::json& lc = cj.contains( "loop_config" ) ? cj["loop_config"] : cj;
+		const size_t want_mixers = lc.contains( "mixer_layers" ) ? lc["mixer_layers"].size() : static_cast<size_t>( ad.core_end - ad.core_start );
+		check( ad.mixers.size() == want_mixers && ad.entry.pass.size() == 1, std::to_string( want_mixers ) + " mixers, 1 entry pass" );
 		std::printf( "   core sites %zu, coda sites %zu, bridges %zu\n", ad.core.size(), ad.coda.size(), ad.bridges.size() );
 	} else if ( kind == "dsv41" ) {
 		run_cases( "deepseek_v41", argv[3], [&]( int T, Adapter& ad, std::string* err ) { return load_deepseek_v41( argv[2], T, ad, err ); } );

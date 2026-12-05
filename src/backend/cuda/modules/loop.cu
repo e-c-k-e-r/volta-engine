@@ -172,10 +172,11 @@ void loop_cd_kernel( float* __restrict__ f, const float* __restrict__ ref, float
 	for ( int i = threadIdx.x; i < span; i += blockDim.x ) m[i] = ( m[i] + omega * ( m[i] - q[i] ) ) * k;
 }
 
-// Flash-Next entry: cat[r] = [ns (hc * H), na (hc * H)] with weighted per-stream norms, kf[r * hc + s] = rms(a) of the stream; grid (rows, hc)
+// Flash-Next entry: cat[r] = [ns (hc * H), na (hc * H)] with weighted per-stream norms, ra[r * hc + s] = rms(a) of the stream and kf the scale of s_hat:
+// rms(a), or rms(a) / rms(ns) when s_hat is RMS matched; grid (rows, hc)
 __global__ __launch_bounds__( 256 )
 void entry_flat_norm_kernel( const float* __restrict__ anchor, const float* __restrict__ sp, const float* __restrict__ ws, const float* __restrict__ wa, float* __restrict__ cat,
-	float* __restrict__ kf, int hc, int hidden, float eps ) {
+	float* __restrict__ kf, float* __restrict__ ra, int hc, int hidden, float eps, int s_hat_rms_match ) {
 	const int r = blockIdx.x, s = blockIdx.y;
 	const size_t D = static_cast<size_t>( hc ) * hidden;
 	const float* a = anchor + r * D + s * hidden;
@@ -188,11 +189,51 @@ void entry_flat_norm_kernel( const float* __restrict__ anchor, const float* __re
 	ss = engine::math::block_sum<8>( ss );
 	__syncthreads();
 	const float ia = rsqrtf( sa / hidden + eps ), is = rsqrtf( ss / hidden + eps );
+	float sn = 0.0f;
 	for ( int i = threadIdx.x; i < hidden; i += blockDim.x ) {
-		c[i] = p[i] * is * ( 1.0f + ws[s * hidden + i] );
+		const float nv = p[i] * is * ( 1.0f + ws[s * hidden + i] );
+		c[i] = nv;
 		c[D + i] = a[i] * ia * ( 1.0f + wa[s * hidden + i] );
+		sn += nv * nv;
 	}
-	if ( threadIdx.x == 0 ) kf[r * hc + s] = sqrtf( sa / hidden + eps );
+	if ( s_hat_rms_match ) sn = engine::math::block_sum<8>( sn );
+	if ( threadIdx.x == 0 ) {
+		const float rms_a = sqrtf( sa / hidden + eps );
+		kf[r * hc + s] = s_hat_rms_match ? rms_a / sqrtf( sn / hidden + eps ) : rms_a;
+		ra[r * hc + s] = rms_a;
+	}
+}
+
+// dst[r * ld + g] = sum_j t[r, j] B[j, g], g < D: a row's low-rank delta; grid (rows, ceil(D / 64)), 256 threads
+__global__ __launch_bounds__( 256 )
+void lowrank_delta_kernel( const float* __restrict__ t, const float* __restrict__ b, float* __restrict__ dst, size_t ld, int D, int rank ) {
+	__shared__ float tr[128];
+	__shared__ float part[4][64];
+	const int r = blockIdx.x;
+	if ( threadIdx.x < rank ) tr[threadIdx.x] = t[static_cast<size_t>( r ) * rank + threadIdx.x];
+	__syncthreads();
+	const int g = blockIdx.y * 64 + ( threadIdx.x & 63 );
+	const float d = rank_dot( tr, b, D, g < D ? g : 0, rank, part );
+	if ( threadIdx.x < 64 && g < D ) dst[r * ld + g] = d;
+}
+
+// delta_rms_match entry: out = a + gs * (ns * kf - a) + gm * delta * (rms(a) / rms(delta)) per stream, delta in cat's na half; grid (rows, hc)
+__global__ __launch_bounds__( 256 )
+void entry_flat_apply_kernel( const float* __restrict__ anchor, const float* __restrict__ cat, const float* __restrict__ kf, const float* __restrict__ ra,
+	const float* __restrict__ gs, const float* __restrict__ gm, float* __restrict__ out, int hc, int hidden, float eps ) {
+	const int r = blockIdx.x, s = blockIdx.y;
+	const size_t D = static_cast<size_t>( hc ) * hidden;
+	const float* c = cat + r * 2 * D + s * hidden;
+	const float* dl = c + D;
+	float sd = 0.0f;
+	for ( int i = threadIdx.x; i < hidden; i += blockDim.x ) sd += dl[i] * dl[i];
+	sd = engine::math::block_sum<8>( sd );
+	const float k = ra[r * hc + s] / sqrtf( sd / hidden + eps ), ks = kf[r * hc + s];
+	for ( int i = threadIdx.x; i < hidden; i += blockDim.x ) {
+		const size_t g = static_cast<size_t>( s ) * hidden + i;
+		const float av = anchor[r * D + g];
+		out[r * D + g] = av + gs[g] * ( c[i] * ks - av ) + gm[g] * dl[i] * k;
+	}
 }
 
 // out = a + gs * (ns * rms(a) - a) + gm * delta, delta[g] = sum_j t[r, j] B[j, g]; grid (rows, ceil(hc * hidden / 64)), 256 threads
@@ -225,6 +266,25 @@ void mixer_norm_kernel( const float* __restrict__ m, const float* __restrict__ w
 	ss = engine::math::block_sum<8>( ss );
 	const float inv = rsqrtf( ss / hidden + eps );
 	for ( int i = threadIdx.x; i < hidden; i += blockDim.x ) o[i] = x[i] * inv * ( 1.0f + w[s * hidden + i] );
+}
+
+// delta_rms_match mixer, in place: x = opk * x + gamma * delta * (rms(x) / rms(delta)) per stream, delta [rows, D]; grid (rows, hc)
+__global__ __launch_bounds__( 256 )
+void mixer_apply_kernel( float* __restrict__ x, const float* __restrict__ delta, const float* __restrict__ gamma, const float* __restrict__ opk, int hc, int hidden, float eps ) {
+	const int r = blockIdx.x, s = blockIdx.y;
+	const size_t D = static_cast<size_t>( hc ) * hidden, off = r * D + static_cast<size_t>( s ) * hidden;
+	float* xs = x + off;
+	const float* dl = delta + off;
+	float sx = 0.0f, sd = 0.0f;
+	for ( int i = threadIdx.x; i < hidden; i += blockDim.x ) { sx += xs[i] * xs[i]; sd += dl[i] * dl[i]; }
+	sx = engine::math::block_sum<8>( sx );
+	__syncthreads();
+	sd = engine::math::block_sum<8>( sd );
+	const float k = sqrtf( sx / hidden + eps ) / sqrtf( sd / hidden + eps );
+	for ( int i = threadIdx.x; i < hidden; i += blockDim.x ) {
+		const int g = s * hidden + i;
+		xs[i] = opk[g] * xs[i] + gamma[g] * dl[i] * k;
+	}
 }
 
 // x = opk * x + gamma * delta, in place; grid (rows, ceil(D / 64)), 256 threads = 64 outputs x 4 slices of the rank (about 160 blocks per decode row, the
@@ -272,29 +332,43 @@ void Loop::entry( const float* anchor, const float* s_prev, float* out, const fl
 }
 
 void Loop::entry_flat( const float* anchor, const float* s_prev, float* out, const float* norm_s, const float* norm_a, const float* a, const float* b, const float* gs_tanh, const float* gm,
-	float* scratch, int rows, int hc, int hidden, int rank, float eps, cudaStream_t stream ) {
+	float* scratch, int rows, int hc, int hidden, int rank, float eps, bool s_hat_rms_match, bool delta_rms_match, cudaStream_t stream ) {
 	const size_t D = static_cast<size_t>( hc ) * hidden;
 	float* cat = scratch;
 	float* kf = scratch + static_cast<size_t>( kEntryTile ) * 2 * D;
-	float* t = kf + static_cast<size_t>( kEntryTile ) * hc;
+	float* ra = kf + static_cast<size_t>( kEntryTile ) * hc;
+	float* t = ra + static_cast<size_t>( kEntryTile ) * hc;
+	const unsigned cols = static_cast<unsigned>( ( D + 63 ) / 64 );
 	for ( int r0 = 0; r0 < rows; r0 += kEntryTile ) {
 		const int n = std::min( kEntryTile, rows - r0 );
-		entry_flat_norm_kernel<<<dim3( n, hc ), 256, 0, stream>>>( anchor + r0 * D, s_prev + r0 * D, norm_s, norm_a, cat, kf, hc, hidden, eps );
+		entry_flat_norm_kernel<<<dim3( n, hc ), 256, 0, stream>>>( anchor + r0 * D, s_prev + r0 * D, norm_s, norm_a, cat, kf, ra, hc, hidden, eps, s_hat_rms_match ? 1 : 0 );
 		skinny_mm<float>( cat, a, t, t + static_cast<size_t>( n ) * rank, n, static_cast<int>( 2 * D ), rank, rank, stream );
-		entry_flat_out_kernel<<<dim3( n, static_cast<unsigned>( ( D + 63 ) / 64 ) ), 256, 0, stream>>>( anchor + r0 * D, cat, t, kf, b, gs_tanh, gm, out + r0 * D, hc, hidden, rank );
+		if ( !delta_rms_match ) {
+			entry_flat_out_kernel<<<dim3( n, cols ), 256, 0, stream>>>( anchor + r0 * D, cat, t, kf, b, gs_tanh, gm, out + r0 * D, hc, hidden, rank );
+			continue;
+		}
+		// the delta goes where na was (skinny_mm has read it), then one block a stream matches its RMS
+		lowrank_delta_kernel<<<dim3( n, cols ), 256, 0, stream>>>( t, b, cat + D, 2 * D, static_cast<int>( D ), rank );
+		entry_flat_apply_kernel<<<dim3( n, hc ), 256, 0, stream>>>( anchor + r0 * D, cat, kf, ra, gs_tanh, gm, out + r0 * D, hc, hidden, eps );
 	}
 }
 
 void Loop::mixer( float* x, const float* m_src, const float* norm, const float* a, const float* b, const float* gamma, const float* one_plus_dkappa, float* scratch, int rows, int hc,
-	int hidden, int rank, float eps, cudaStream_t stream ) {
+	int hidden, int rank, float eps, bool delta_rms_match, cudaStream_t stream ) {
 	const size_t D = static_cast<size_t>( hc ) * hidden;
 	float* u = scratch;
 	float* t = scratch + static_cast<size_t>( kEntryTile ) * D;
+	const unsigned cols = static_cast<unsigned>( ( D + 63 ) / 64 );
 	for ( int r0 = 0; r0 < rows; r0 += kEntryTile ) {
 		const int n = std::min( kEntryTile, rows - r0 );
 		mixer_norm_kernel<<<dim3( n, hc ), 256, 0, stream>>>( m_src + r0 * D, norm, u, hc, hidden, eps );
 		skinny_mm<float>( u, a, t, t + static_cast<size_t>( n ) * rank, n, static_cast<int>( D ), rank, rank, stream );
-		mixer_out_kernel<<<dim3( n, static_cast<unsigned>( ( D + 63 ) / 64 ) ), 256, 0, stream>>>( x + r0 * D, t, b, gamma, one_plus_dkappa, static_cast<int>( D ), rank );
+		if ( !delta_rms_match ) {
+			mixer_out_kernel<<<dim3( n, cols ), 256, 0, stream>>>( x + r0 * D, t, b, gamma, one_plus_dkappa, static_cast<int>( D ), rank );
+			continue;
+		}
+		lowrank_delta_kernel<<<dim3( n, cols ), 256, 0, stream>>>( t, b, u, D, static_cast<int>( D ), rank );   // u is free once skinny_mm read it
+		mixer_apply_kernel<<<dim3( n, hc ), 256, 0, stream>>>( x + r0 * D, u, gamma, one_plus_dkappa, hc, hidden, eps );
 	}
 }
 

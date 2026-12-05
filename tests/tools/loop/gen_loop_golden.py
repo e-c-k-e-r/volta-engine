@@ -72,13 +72,23 @@ def loop_cd_stream(m, r, omega, hc):
     return (pushed * (rms(m4) / rms(pushed))).reshape(m.shape)
 
 
+def rms_match(src, ref):
+    return src * (rms(ref) / rms(src))
+
+
 def qwen(ckpt, cfg_path, out):
     w = read_st(ckpt)
-    cfg = json.load(open(cfg_path))["loop_config"]
+    raw = json.load(open(cfg_path))
+    cfg = raw["loop_config"]
     hc, H, cs = cfg["hc_count"], cfg["hidden_size"], cfg["core_start"]
     D = hc * H
     alpha = cfg["lora_alpha"]
-    mp, mt = cfg["max_passes"], cfg["max_trained_passes"]
+    mp = cfg["max_passes"]
+    mt = cfg.get("max_trained_passes", raw.get("T_max", mp + 1))
+    # loop_math.py LoopNextConfig.from_dict defaults for the v3 schema
+    s_hat_mode = cfg.get("s_hat_mode", "mul_ref_rms")
+    drm = bool(cfg.get("delta_rms_match", False))
+    cd_mode = cfg.get("loop_cd_rms_mode", "global")
     rng = np.random.default_rng(7)
     rows = 3
     tensors, cases = {}, []
@@ -96,11 +106,14 @@ def qwen(ckpt, cfg_path, out):
         # raw norm weights are stored 1-centered: the norm multiplies by the raw weight
         ns = sf / rms(sf) * w["workspace_entry.norm_s.weight"].reshape(hc, H)
         na = af / rms(af) * w["workspace_entry.norm_a.weight"].reshape(hc, H)
-        s_hat = ns * rms(af)
+        s_hat = ns * rms(af) if s_hat_mode == "mul_ref_rms" else rms_match(ns, af)
         cat = np.concatenate([ns.reshape(rows, D), na.reshape(rows, D)], axis=-1)
         delta = (cat @ w["workspace_entry.entry_a"].T) @ w["workspace_entry.entry_b"].T
         gs = w["workspace_entry.g_state_base"] + w["workspace_entry.g_state_pass"][pe] + w["workspace_entry.g_state_rem"][re]
         gm = w["workspace_entry.g_mix_base"] + w["workspace_entry.g_mix_pass"][pe] + w["workspace_entry.g_mix_rem"][re]
+        if drm:   # loop_math.py FourStreamWorkspaceEntry, delta_rms_match: tanh(gm) * rms_match(delta, anchor) per stream
+            delta = rms_match(delta.reshape(rows, hc, H), af).reshape(rows, D)
+            gm = np.tanh(gm)
         o = af.reshape(rows, D) + np.tanh(gs) * (s_hat.reshape(rows, D) - anchor) + gm * delta
         return anchor, s, o
 
@@ -120,9 +133,14 @@ def qwen(ckpt, cfg_path, out):
         delta = (u @ w[pfx + "mix_a"].T) @ w[pfx + "mix_b"].T
         g = w[pfx + "gamma"] + w[pfx + "gamma_pass"][pe] + w[pfx + "gamma_rem"][re]
         dk = w[pfx + "delta_kappa"] + w[pfx + "dkappa_pass"][pe] + w[pfx + "dkappa_rem"][re]
+        if drm:   # GroupedCrossPassMixer, delta_rms_match: x + tanh(dk) x + tanh(g) rms_match(delta, x) per stream
+            x4 = x.reshape(rows, hc, H)
+            return x, m, x + np.tanh(dk) * x + np.tanh(g) * rms_match(delta.reshape(rows, hc, H), x4).reshape(rows, D)
         return x, m, x + dk * x + g * delta
 
-    for step, T, p in [(0, 2, 1), (15, 2, 1), (7, 3, 2)]:
+    steps = sorted({int(k.split(".")[1]) for k in w if k.startswith("core_steps.") and ".mixer." in k})
+    picks = [(steps[0], 2, 1), (steps[-1], 2, 1), (steps[len(steps) // 2], 3, 2)]
+    for step, T, p in picks:
         x, m, o = mixer(step, p, T)
         name = f"mixer_s{step}_T{T}_p{p}"
         add(name, x=x, m=m, out=o)
@@ -145,6 +163,8 @@ def qwen(ckpt, cfg_path, out):
             if sub in seen:
                 continue
             seen.add(sub)
+            if not np.any(w[k[:-1] + "b"]):
+                continue   # B = 0: the site adds nothing and the engine does not load it
             for T, p in [(2, 1), (3, 2)]:
                 x, o = core_lora(step, sub, p, T)
                 name = f"core_{sub.replace('.', '_')}_s{step}_T{T}_p{p}"
@@ -161,6 +181,8 @@ def qwen(ckpt, cfg_path, out):
                 continue
             seen.add(sub)
             A, B = w[k], w[k[:-1] + "b"]
+            if not np.any(B):
+                continue
             x = rng.standard_normal((rows, A.shape[1])).astype(np.float32)
             o = (x @ A.T) @ B.T * (alpha / A.shape[0])
             name = f"coda_{sub.replace('.', '_')}_l{layer}"
@@ -169,7 +191,7 @@ def qwen(ckpt, cfg_path, out):
 
     fin = rng.standard_normal((rows, D)).astype(np.float32)
     ref = (fin + 0.3 * rng.standard_normal((rows, D))).astype(np.float32)
-    add("cd", final=fin, ref=ref, out=loop_cd_global(fin, ref, 0.15))
+    add("cd", final=fin, ref=ref, out=loop_cd_stream(fin, ref, 0.15, hc) if cd_mode == "per_stream" else loop_cd_global(fin, ref, 0.15))
     cases.append({"name": "cd", "kind": "cd", "omega": 0.15})
     write_st(out, tensors, {"cases": json.dumps(cases), "model": "qwen4_exp"})
     print(len(cases), "cases ->", out)

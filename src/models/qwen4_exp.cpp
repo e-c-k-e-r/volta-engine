@@ -1667,14 +1667,15 @@ void Qwen4ExpPipeline::moe_forward( const Qwen4ExpLayerWeights& lw, int m, backe
 
 // ---- Looped core (loop_dir) ---------------------------------------------------------------------------------------------------------------
 
-// loop_dir holds the merged adapter (ckpt_final.safetensors and ckpt_final.json). The extra passes' GDN state and KV are virtual layers after the trunk's
+// loop_dir holds the merged adapter (ckpt_final.safetensors and ckpt_final.json, or one version 3 pair under another name). The extra passes' GDN state and KV are virtual layers after the trunk's
 void Qwen4ExpPipeline::loop_init( pod::MemoryArena& arena, int* extra_linear, int* extra_attn ) {
 	const std::string& dir = runtime::options().loop_dir;
 	if ( dir.empty() ) return;
 	const int T = std::max( 1, runtime::options().loop_passes );
 	auto ad = std::make_unique<engine::loop::Adapter>();
 	std::string err;
-	ENGINE_ASSERT( engine::loop::load_qwen4_exp( dir + "/ckpt_final.safetensors", dir + "/ckpt_final.json", T, *ad, &err ), ( "Qwen4ExpPipeline: loop_dir: " + err ).c_str() );
+	std::string stem;
+	ENGINE_ASSERT( engine::loop::load_qwen4_exp_dir( dir, T, *ad, &err, &stem ), ( "Qwen4ExpPipeline: loop_dir: " + err ).c_str() );
 	if ( runtime::options().loop_zero ) engine::loop::zero_extra_passes( *ad );
 	const int H = config_.hidden_size, hc = config_.hc_mult, R = pod::MAX_ROWS;
 	ENGINE_ASSERT( ad->hidden == H && ad->hc == hc && ad->core_end <= config_.num_layers && ad->core_start > config_.ple_layer, "Qwen4ExpPipeline: the loop adapter does not fit this model" );
@@ -1695,19 +1696,23 @@ void Qwen4ExpPipeline::loop_init( pod::MemoryArena& arena, int* extra_linear, in
 	loop_.attn_base = total_attn;
 	loop_.rank = ad->entry.rank;
 	loop_.cd_omega = static_cast<float>( runtime::options().loop_cd_omega );
+	loop_.cd_groups = ad->cd_mode == engine::loop::CdMode::PerStream ? hc : 1;
+	loop_.s_hat_rms = !ad->entry.s_hat_mul_ref_rms;
+	loop_.delta_rms = ad->delta_rms_match;
 	*extra_linear = ( T - 1 ) * nlin;
 	*extra_attn = ( T - 1 ) * nattn;
 	const size_t n = static_cast<size_t>( R ) * hc * H;
 	if ( T > 1 ) {
 		loop_.anchor = static_cast<float*>( engine::core::arena_alloc( arena, n * sizeof( float ) ) );
 		loop_.sprev = static_cast<float*>( engine::core::arena_alloc( arena, n * sizeof( float ) ) );
+		if ( T > 2 && ad->cd_ref_first && loop_.cd_omega != 0.0f ) loop_.sfirst = static_cast<float*>( engine::core::arena_alloc( arena, n * sizeof( float ) ) );
 		loop_.scratch = static_cast<float*>( engine::core::arena_alloc( arena, engine::modules::Loop::entry_flat_scratch_floats( hc, H, ad->entry.rank ) * sizeof( float ) ) );
 	}
 	loop_.lora_main = static_cast<float*>( engine::core::arena_alloc( arena, engine::modules::Loop::lora_scratch_floats( R, 128 ) * sizeof( float ) ) );
 	loop_.lora_side = static_cast<float*>( engine::core::arena_alloc( arena, engine::modules::Loop::lora_scratch_floats( R, 128 ) * sizeof( float ) ) );
 	loop_.host = std::move( ad );
 	if ( rank_ == 0 )
-		LOG_INFO( "[loop] core layers %d-%d x %d passes (%s): %d GDN and %d attention layers of extra state, %.0f MiB of stream buffers\n", loop_.core0, loop_.core1 - 1, T, dir.c_str(),
+		LOG_INFO( "[loop] core layers %d-%d x %d passes (%s): %d GDN and %d attention layers of extra state, %.0f MiB of stream buffers\n", loop_.core0, loop_.core1 - 1, T, stem.c_str(),
 			*extra_linear, *extra_attn, T > 1 ? 2.0 * n * sizeof( float ) / 1048576.0 : 0.0 );
 }
 
@@ -1847,7 +1852,7 @@ void Qwen4ExpPipeline::core_passes( int m, backend::stream_t stream, int& linear
 		if ( p > 0 ) {
 			const auto& g = loop_.entry[p - 1];
 			engine::modules::Loop::entry_flat( loop_.anchor, loop_.sprev, streams_.ptr<float>(), loop_.norm_s, loop_.norm_a, loop_.ea, loop_.eb, g.gs, g.gm, loop_.scratch, m, hc, H,
-				loop_.rank, config_.rms_norm_eps, stream );
+				loop_.rank, config_.rms_norm_eps, loop_.s_hat_rms, loop_.delta_rms, stream );
 		}
 		int li = p == 0 ? lin0 : loop_.lin_base + ( p - 1 ) * loop_.nlin, ai = p == 0 ? attn0 : loop_.attn_base + ( p - 1 ) * loop_.nattn;
 		for ( int L = loop_.core0; L < loop_.core1; ++L ) {
@@ -1856,7 +1861,8 @@ void Qwen4ExpPipeline::core_passes( int m, backend::stream_t stream, int& linear
 			if ( p > 0 && loop_.mixer[L - loop_.core0].norm ) {
 				const LoopMixer& mx = loop_.mixer[L - loop_.core0];
 				flush_apply( m, stream );
-				engine::modules::Loop::mixer( streams_.ptr<float>(), loop_.sprev, mx.norm, mx.a, mx.b, mx.gamma[p - 1], mx.opk[p - 1], loop_.scratch, m, hc, H, loop_.rank, config_.rms_norm_eps, stream );
+				engine::modules::Loop::mixer( streams_.ptr<float>(), loop_.sprev, mx.norm, mx.a, mx.b, mx.gamma[p - 1], mx.opk[p - 1], loop_.scratch, m, hc, H, loop_.rank, config_.rms_norm_eps,
+					loop_.delta_rms, stream );
 			}
 			attn_site( lw, lw.is_full_attention ? ai++ : li++, L, m, stream, lw.mlp_hc.norm.ptr<const backend::half_t>() );
 			// the next site's pre-normed streams are only valid when nothing edits the streams in between
@@ -1872,11 +1878,13 @@ void Qwen4ExpPipeline::core_passes( int m, backend::stream_t stream, int& linear
 		if ( p + 1 < T ) {
 			flush_apply( m, stream );
 			backend::memcpy_async( loop_.sprev, streams_.data, bytes, backend::Copy::D2D, stream );
+			if ( p == 0 && loop_.sfirst ) backend::memcpy_async( loop_.sfirst, streams_.data, bytes, backend::Copy::D2D, stream );
 		}
 	}
-	if ( T > 1 && loop_.cd_omega != 0.0f ) {
+	if ( T > 1 && loop_.cd_omega != 0.0f ) {   // the reference: pass 0's exit (loop_cd_ref first) or the previous pass's
 		flush_apply( m, stream );
-		engine::modules::Loop::loop_cd( streams_.ptr<float>(), loop_.sprev, loop_.cd_omega, m, hc * H, 1, config_.rms_norm_eps, stream );
+		engine::modules::Loop::loop_cd( streams_.ptr<float>(), loop_.sfirst ? loop_.sfirst : loop_.sprev, loop_.cd_omega, m, hc * H / loop_.cd_groups, loop_.cd_groups,
+			config_.rms_norm_eps, stream );
 	}
 	lora_ = nullptr;
 	linear_idx = lin0 + loop_.nlin;

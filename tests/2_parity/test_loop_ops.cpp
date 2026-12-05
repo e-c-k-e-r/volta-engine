@@ -103,42 +103,68 @@ int main( int argc, char** argv ) {
 		std::vector<float> an( static_cast<size_t>( rows ) * QD ), sp( an.size() ), ref( an.size() );
 		for ( auto& v : an ) v = nd( rng );
 		for ( auto& v : sp ) v = 1.7f * nd( rng );
-		{   // the flat entry
-			entry_apply( q, 1, an.data(), sp.data(), rows, ref.data() );
-			const EntryPass& e = q.entry.pass[0];
-			float *da = up( an ), *ds = up( sp ), *dout = nullptr, *dA = up( *e.a ), *dB = up( *e.b ), *dgs = up( e.gs_tanh ), *dgm = up( e.gm ), *dns = up( q.entry.norm_s ), *dna = up( q.entry.norm_a ), *scr = nullptr;
-			CUDA_CHECK( cudaMalloc( &dout, an.size() * sizeof( float ) ) );
-			CUDA_CHECK( cudaMalloc( &scr, Loop::entry_flat_scratch_floats( hc, QH, r ) * sizeof( float ) ) );
-			Loop::entry_flat( da, ds, dout, dns, dna, dA, dB, dgs, dgm, scr, rows, hc, QH, r, q.eps, stream );
-			CUDA_CHECK( cudaStreamSynchronize( stream ) );
-			const double e2 = rel( down( dout, an.size() ), ref );
-			check( e2 < 3e-4, "entry_flat (40 rows)", e2 );
+		const bool file_s_hat = q.entry.s_hat_mul_ref_rms, file_delta = q.delta_rms_match;
+		{   // gates of order one, so that each term of the entry and the mixers shows in the output (published gates are small: |gm| ~ 2e-3)
+			std::uniform_real_distribution<float> ud( -0.9f, 0.9f );
+			for ( EntryPass& e : q.entry.pass ) { for ( float& v : e.gs_tanh ) v = ud( rng ); for ( float& v : e.gm ) v = ud( rng ); }
+			for ( float& v : q.entry.norm_s ) v = 0.6f * ud( rng );   // norm weights away from 0, so rms(ns) != 1 and the two s_hat forms differ
+			for ( auto& kv : q.mixers ) {
+				for ( Floats& g : kv.second.gamma ) for ( float& v : g ) v = ud( rng );
+				for ( Floats& k : kv.second.one_plus_dkappa ) for ( float& v : k ) v = 1.0f + 0.5f * ud( rng );
+			}
 		}
-		for ( int layer : { 16, 23, 31 } ) {   // mixers, in place
-			const auto it = q.mixers.find( layer );
-			if ( it == q.mixers.end() ) { check( false, "mixer present", 1 ); continue; }
-			const Mixer& mx = it->second;
-			std::vector<float> x( an.size() ), want( an.size() );
-			for ( auto& v : x ) v = nd( rng );
-			mixer_apply( q, layer, 1, x.data(), sp.data(), rows, want.data() );
-			float *dx = up( x ), *dm = up( sp ), *dn = up( mx.norm ), *dA = up( *mx.a ), *dB = up( *mx.b ), *dg = up( mx.gamma[0] ), *dk = up( mx.one_plus_dkappa[0] ), *scr = nullptr;
-			CUDA_CHECK( cudaMalloc( &scr, Loop::entry_flat_scratch_floats( hc, QH, r ) * sizeof( float ) ) );
-			Loop::mixer( dx, dm, dn, dA, dB, dg, dk, scr, rows, hc, QH, r, q.eps, stream );
-			CUDA_CHECK( cudaStreamSynchronize( stream ) );
-			char buf[64];
-			std::snprintf( buf, sizeof buf, "mixer layer %d (40 rows)", layer );
-			const double e2 = rel( down( dx, x.size() ), want );
-			check( e2 < 3e-4, buf, e2 );
+		// the checkpoint's own form first, then the other s_hat / delta forms on the same weights
+		for ( int form = 0; form < 4; ++form ) {
+			q.entry.s_hat_mul_ref_rms = ( form & 1 ) ? !file_s_hat : file_s_hat;
+			q.delta_rms_match = ( form & 2 ) ? !file_delta : file_delta;
+			char tag[64];
+			std::snprintf( tag, sizeof tag, "s_hat %s, delta%s", q.entry.s_hat_mul_ref_rms ? "mul_ref_rms" : "rms_match", q.delta_rms_match ? " rms matched" : "" );
+			{   // the flat entry
+				entry_apply( q, 1, an.data(), sp.data(), rows, ref.data() );
+				const EntryPass& e = q.entry.pass[0];
+				float *da = up( an ), *ds = up( sp ), *dout = nullptr, *dA = up( *e.a ), *dB = up( *e.b ), *dgs = up( e.gs_tanh ), *dgm = up( e.gm ), *dns = up( q.entry.norm_s ), *dna = up( q.entry.norm_a ), *scr = nullptr;
+				CUDA_CHECK( cudaMalloc( &dout, an.size() * sizeof( float ) ) );
+				CUDA_CHECK( cudaMalloc( &scr, Loop::entry_flat_scratch_floats( hc, QH, r ) * sizeof( float ) ) );
+				Loop::entry_flat( da, ds, dout, dns, dna, dA, dB, dgs, dgm, scr, rows, hc, QH, r, q.eps, !q.entry.s_hat_mul_ref_rms, q.delta_rms_match, stream );
+				CUDA_CHECK( cudaStreamSynchronize( stream ) );
+				const double e2 = rel( down( dout, an.size() ), ref );
+				char buf[128];
+				std::snprintf( buf, sizeof buf, "entry_flat (40 rows; %s)", tag );
+				check( e2 < 3e-4, buf, e2 );
+			}
+			if ( form & 1 ) continue;   // the mixers have no s_hat
+			int tested = 0;
+			for ( const auto& kv : q.mixers ) {   // mixers, in place
+				if ( tested++ == 3 ) break;
+				const int layer = kv.first;
+				const Mixer& mx = kv.second;
+				std::vector<float> x( an.size() ), want( an.size() );
+				for ( auto& v : x ) v = nd( rng );
+				mixer_apply( q, layer, 1, x.data(), sp.data(), rows, want.data() );
+				float *dx = up( x ), *dm = up( sp ), *dn = up( mx.norm ), *dA = up( *mx.a ), *dB = up( *mx.b ), *dg = up( mx.gamma[0] ), *dk = up( mx.one_plus_dkappa[0] ), *scr = nullptr;
+				CUDA_CHECK( cudaMalloc( &scr, Loop::entry_flat_scratch_floats( hc, QH, r ) * sizeof( float ) ) );
+				Loop::mixer( dx, dm, dn, dA, dB, dg, dk, scr, rows, hc, QH, r, q.eps, q.delta_rms_match, stream );
+				CUDA_CHECK( cudaStreamSynchronize( stream ) );
+				char buf[128];
+				std::snprintf( buf, sizeof buf, "mixer layer %d (40 rows; %s)", layer, tag );
+				const double e2 = rel( down( dx, x.size() ), want );
+				check( e2 < 3e-4, buf, e2 );
+			}
+			if ( !tested ) check( false, "mixer present", 1 );
 		}
-		{   // LoopCD over the whole row
+		q.entry.s_hat_mul_ref_rms = file_s_hat;
+		q.delta_rms_match = file_delta;
+		for ( const CdMode mode : { CdMode::Global, CdMode::PerStream } ) {   // LoopCD over the whole row and per stream
 			std::vector<float> cd( an.size() );
 			q.cd_omega = 0.15f;
+			q.cd_mode = mode;
 			loop_cd( q, sp.data(), an.data(), rows, cd.data() );
+			const int groups = mode == CdMode::Global ? 1 : hc;
 			float *df = up( sp ), *dr = up( an );
-			Loop::loop_cd( df, dr, 0.15f, rows, QD, 1, q.eps, stream );
+			Loop::loop_cd( df, dr, 0.15f, rows, QD / groups, groups, q.eps, stream );
 			CUDA_CHECK( cudaStreamSynchronize( stream ) );
 			const double e2 = rel( down( df, sp.size() ), cd );
-			check( e2 < 3e-4, "loop_cd (whole row)", e2 );
+			check( e2 < 3e-4, mode == CdMode::Global ? "loop_cd (whole row)" : "loop_cd (per stream)", e2 );
 		}
 	}
 	if ( argc >= 4 ) {   // decode-sized timings (one row), per call
@@ -149,7 +175,7 @@ int main( int argc, char** argv ) {
 		for ( auto& v : an ) v = nd( rng );
 		for ( auto& v : sp ) v = nd( rng );
 		const EntryPass& e = q.entry.pass[0];
-		const Mixer& mx = q.mixers.at( 16 );
+		const Mixer& mx = q.mixers.begin()->second;
 		float *da = up( an ), *ds = up( sp ), *dout = nullptr, *dA = up( *e.a ), *dB = up( *e.b ), *dgs = up( e.gs_tanh ), *dgm = up( e.gm ), *dns = up( q.entry.norm_s ), *dna = up( q.entry.norm_a ), *scr = nullptr;
 		float *dn = up( mx.norm ), *mA = up( *mx.a ), *mB = up( *mx.b ), *dg = up( mx.gamma[0] ), *dk = up( mx.one_plus_dkappa[0] );
 		CUDA_CHECK( cudaMalloc( &dout, an.size() * sizeof( float ) ) );
@@ -166,16 +192,20 @@ int main( int argc, char** argv ) {
 			cudaEventElapsedTime( &ms, e0, e1 );
 			std::printf( "   %-34s %7.1f us\n", what, ms * 1000.0 / 200 );
 		};
-		time( "mixer (1 row)", [&]() { Loop::mixer( dout, ds, dn, mA, mB, dg, dk, scr, 1, hc, QH, r, q.eps, stream ); } );
-		time( "entry_flat (1 row)", [&]() { Loop::entry_flat( da, ds, dout, dns, dna, dA, dB, dgs, dgm, scr, 1, hc, QH, r, q.eps, stream ); } );
-		const Lora& l = q.core.at( "layers.16.linear_attn.in_proj_qkv" );
-		std::vector<__half> xh( l.in );
-		for ( auto& v : xh ) v = __float2half( nd( rng ) );
-		std::vector<__half> yh( l.out );
-		__half *lx = up( xh ), *ly = up( yh );
-		float *lA = up( l.a ), *lB = up( l.b_for( 1 ) ), *lscr = nullptr;
-		CUDA_CHECK( cudaMalloc( &lscr, Loop::lora_scratch_floats( 16, l.rank ) * sizeof( float ) ) );
-		time( "lora_add qkv (1 row)", [&]() { Loop::lora_add( reinterpret_cast<const half*>( lx ), lA, lB, reinterpret_cast<half*>( ly ), lscr, 1, l.in, l.rank, l.out, stream ); } );
+		const bool sr = !q.entry.s_hat_mul_ref_rms, dr = q.delta_rms_match;
+		time( "mixer (1 row)", [&]() { Loop::mixer( dout, ds, dn, mA, mB, dg, dk, scr, 1, hc, QH, r, q.eps, dr, stream ); } );
+		time( "entry_flat (1 row)", [&]() { Loop::entry_flat( da, ds, dout, dns, dna, dA, dB, dgs, dgm, scr, 1, hc, QH, r, q.eps, sr, dr, stream ); } );
+		const auto lit = q.core.find( "layers." + std::to_string( q.core_start ) + ".linear_attn.in_proj_qkv" );
+		if ( lit != q.core.end() ) {
+			const Lora& l = lit->second;
+			std::vector<__half> xh( l.in );
+			for ( auto& v : xh ) v = __float2half( nd( rng ) );
+			std::vector<__half> yh( l.out );
+			__half *lx = up( xh ), *ly = up( yh );
+			float *lA = up( l.a ), *lB = up( l.b_for( 1 ) ), *lscr = nullptr;
+			CUDA_CHECK( cudaMalloc( &lscr, Loop::lora_scratch_floats( 16, l.rank ) * sizeof( float ) ) );
+			time( "lora_add qkv (1 row)", [&]() { Loop::lora_add( reinterpret_cast<const half*>( lx ), lA, lB, reinterpret_cast<half*>( ly ), lscr, 1, l.in, l.rank, l.out, stream ); } );
+		}
 	}
 	std::printf( fails ? "%d FAILED\n" : "all passed\n", fails );
 	return fails ? 1 : 0;

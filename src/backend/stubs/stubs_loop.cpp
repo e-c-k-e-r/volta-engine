@@ -14,12 +14,12 @@ __attribute__(( weak )) void Loop::entry( const float*, const float*, float*, co
 	__builtin_unreachable();
 }
 
-__attribute__(( weak )) void Loop::entry_flat( const float*, const float*, float*, const float*, const float*, const float*, const float*, const float*, const float*, float*, int, int, int, int, float, backend::stream_t ) {
+__attribute__(( weak )) void Loop::entry_flat( const float*, const float*, float*, const float*, const float*, const float*, const float*, const float*, const float*, float*, int, int, int, int, float, bool, bool, backend::stream_t ) {
 	ENGINE_UNSUPPORTED( "Loop::entry_flat" );
 	__builtin_unreachable();
 }
 
-__attribute__(( weak )) void Loop::mixer( float*, const float*, const float*, const float*, const float*, const float*, const float*, float*, int, int, int, int, float, backend::stream_t ) {
+__attribute__(( weak )) void Loop::mixer( float*, const float*, const float*, const float*, const float*, const float*, const float*, float*, int, int, int, int, float, bool, backend::stream_t ) {
 	ENGINE_UNSUPPORTED( "Loop::mixer" );
 	__builtin_unreachable();
 }

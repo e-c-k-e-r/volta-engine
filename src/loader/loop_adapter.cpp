@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 
@@ -93,8 +94,14 @@ bool load_qwen4_exp( const std::string& ckpt, const std::string& config, int pas
 	ad.coda_needs_loop = false;
 	ad.cd_omega = c.value( "loop_cd_omega", 0.0f );
 	ad.cd_ref_first = c.value( "loop_cd_ref", "prev" ) == "first";
-	ad.cd_mode = CdMode::Global;
-	const int max_passes = c.value( "max_passes", 8 ), max_trained = c.value( "max_trained_passes", 9 );
+	ad.cd_mode = c.value( "loop_cd_rms_mode", "global" ) == "per_stream" ? CdMode::PerStream : CdMode::Global;
+	if ( !c.value( "loop_cd_rms_match", true ) ) { if ( err ) *err = "loop_cd_rms_match false is not supported"; return false; }
+	if ( c.value( "mixer_source", "core_exit" ) != "core_exit" ) { if ( err ) *err = "mixer_source " + c.value( "mixer_source", "" ) + " is not supported (core_exit only)"; return false; }
+	const std::string s_hat_mode = c.value( "s_hat_mode", "mul_ref_rms" );
+	if ( s_hat_mode != "mul_ref_rms" && s_hat_mode != "rms_match" ) { if ( err ) *err = "unknown s_hat_mode " + s_hat_mode; return false; }
+	ad.delta_rms_match = c.value( "delta_rms_match", false );
+	// passes beyond the trained ones reuse the last trained slot; a v3 file without the key trained every slot
+	const int max_passes = c.value( "max_passes", 8 ), max_trained = c.value( "max_trained_passes", j.value( "T_max", max_passes + 1 ) );
 	const float alpha = c.value( "lora_alpha", 32.0f );
 	const int D = ad.stream_dim();
 
@@ -123,7 +130,7 @@ bool load_qwen4_exp( const std::string& ckpt, const std::string& config, int pas
 		}
 		ad.entry.kind = EntryKind::Flat;
 		ad.entry.rank = ea.shape[0];
-		ad.entry.s_hat_mul_ref_rms = true;
+		ad.entry.s_hat_mul_ref_rms = s_hat_mode == "mul_ref_rms";
 		ad.entry.norm_s = ns.v; minus_one( ad.entry.norm_s );
 		ad.entry.norm_a = na.v; minus_one( ad.entry.norm_a );
 		auto a = std::make_shared<Floats>( transpose( ea.v, ea.shape[0], ea.shape[1] ) );   // [2D, rank]
@@ -140,7 +147,7 @@ bool load_qwen4_exp( const std::string& ckpt, const std::string& config, int pas
 					gm += gmp.v[static_cast<size_t>( s.p_eff ) * D + i] + gmr.v[static_cast<size_t>( s.rem_eff ) * D + i];
 				}
 				e.gs_tanh[i] = std::tanh( gs );
-				e.gm[i] = gm;
+				e.gm[i] = ad.delta_rms_match ? std::tanh( gm ) : gm;
 			}
 			ad.entry.pass.push_back( std::move( e ) );
 		}
@@ -178,6 +185,7 @@ bool load_qwen4_exp( const std::string& ckpt, const std::string& config, int pas
 						gg += gp.v[static_cast<size_t>( s.p_eff ) * D + i] + gr.v[static_cast<size_t>( s.rem_eff ) * D + i];
 						kk += dp.v[static_cast<size_t>( s.p_eff ) * D + i] + dr.v[static_cast<size_t>( s.rem_eff ) * D + i];
 					}
+					if ( ad.delta_rms_match ) { gg = std::tanh( gg ); kk = std::tanh( kk ); }
 					gamma[i] = gg; opk[i] = 1.0f + kk;
 				}
 				m.gamma.push_back( std::move( gamma ) );
@@ -192,6 +200,7 @@ bool load_qwen4_exp( const std::string& ckpt, const std::string& config, int pas
 		Tensor ta, tb;
 		LOOP_TRY( vec( n, ta ) );
 		LOOP_TRY( vec( base + ".lora_b", tb ) );
+		if ( std::all_of( tb.v.begin(), tb.v.end(), []( float x ) { return x == 0.0f; } ) ) continue;   // B = 0 (a LoRA still at its init) adds exactly nothing
 		const int rank = ta.shape[0];
 		const float scale = alpha / static_cast<float>( std::max( 1, rank ) );
 		Lora l;
@@ -226,6 +235,31 @@ bool load_qwen4_exp( const std::string& ckpt, const std::string& config, int pas
 		}
 	}
 	return true;
+}
+
+bool load_qwen4_exp_dir( const std::string& dir, int passes, Adapter& ad, std::string* err, std::string* stem ) {
+	namespace fs = std::filesystem;
+	std::string pick = dir + "/ckpt_final";
+	if ( !fs::exists( pick + ".json" ) ) {   // otherwise the one v3-schema .json with a .safetensors beside it (published bundles name it after the run)
+		std::vector<std::string> found;
+		std::error_code ec;
+		for ( const auto& e : fs::directory_iterator( dir, ec ) ) {
+			if ( e.path().extension() != ".json" ) continue;
+			const std::string st = ( e.path().parent_path() / e.path().stem() ).string();
+			if ( !fs::exists( st + ".safetensors" ) ) continue;
+			nlohmann::json j;
+			if ( !read_json( e.path().string(), j, nullptr ) ) continue;
+			const nlohmann::json& c = j.contains( "loop_config" ) ? j["loop_config"] : j;
+			if ( j.value( "version", 0 ) == 3 || c.contains( "lora_moe_router" ) || c.value( "mode", "" ) == "gated_workspace" ) found.push_back( st );
+		}
+		if ( found.size() != 1 ) {
+			if ( err ) *err = dir + ": " + ( found.empty() ? "no ckpt_final.json nor a version 3 adapter .json with its .safetensors" : "more than one version 3 adapter .json" );
+			return false;
+		}
+		pick = found[0];
+	}
+	if ( stem ) *stem = pick;
+	return load_qwen4_exp( pick + ".safetensors", pick + ".json", passes, ad, err );
 }
 
 bool load_deepseek_v41( const std::string& dir, int passes, Adapter& ad, std::string* err ) {
@@ -378,6 +412,12 @@ void entry_apply( const Adapter& ad, int pass, const float* anchor, const float*
 				vec_mat( tmp.data(), e.b->data(), r, H, delta.data() + off );
 			}
 		}
+		if ( ad.delta_rms_match )
+			for ( int s = 0; s < hc; ++s ) {
+				const size_t off = static_cast<size_t>( s ) * H;
+				const float k = rms_of( af + off, H, ad.eps ) / rms_of( delta.data() + off, H, ad.eps );
+				for ( int i = 0; i < H; ++i ) delta[off + i] *= k;
+			}
 		for ( int i = 0; i < D; ++i ) o[i] = af[i] + e.gs_tanh[i] * ( s_hat[i] - af[i] ) + e.gm[i] * delta[i];
 	}
 }
@@ -398,6 +438,12 @@ void mixer_apply( const Adapter& ad, int layer, int pass, const float* x, const 
 		vec_mat( tmp.data(), m.b->data(), r, D, delta.data() );
 		const float* xr = x + static_cast<size_t>( row ) * D;
 		float* o = out + static_cast<size_t>( row ) * D;
+		if ( ad.delta_rms_match )
+			for ( int s = 0; s < ad.hc; ++s ) {
+				const size_t off = static_cast<size_t>( s ) * ad.hidden;
+				const float k = rms_of( xr + off, ad.hidden, ad.eps ) / rms_of( delta.data() + off, ad.hidden, ad.eps );
+				for ( int i = 0; i < ad.hidden; ++i ) delta[off + i] *= k;
+			}
 		const Floats& g = m.gamma[static_cast<size_t>( pass - 1 )];
 		const Floats& k = m.one_plus_dkappa[static_cast<size_t>( pass - 1 )];
 		for ( int i = 0; i < D; ++i ) o[i] = k[i] * xr[i] + g[i] * delta[i];
