@@ -21,6 +21,11 @@
 #include <string>
 #include <vector>
 
+// The option table lives in the host library, which the module-only smoke binaries do not link: bind it weakly (no option = defaults)
+namespace engine::runtime {
+__attribute__(( weak )) Options& options();
+}
+
 namespace engine::modules {
 
 namespace {

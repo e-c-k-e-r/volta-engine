@@ -6,12 +6,24 @@
 #include "engine/modules/expert_tier.h"
 #include "engine/backend/runtime.h"
 #include "engine/backend/vulkan/device.h"
+#include "engine/core/arena.h"
 #include "engine/core/log.h"
 #include "engine/runtime/options.h"
 #include <algorithm>
 #include <cstdio>
 #include <fstream>
 #include <numeric>
+
+// The option table, the arena and the log live in the host library, which the module-only smoke binaries do not link: bind them weakly (those binaries
+// never configure a tier)
+namespace engine::runtime {
+__attribute__(( weak )) Options& options();
+}
+namespace engine::core {
+__attribute__(( weak )) void* arena_alloc( pod::MemoryArena& arena, size_t bytes, size_t alignment );
+__attribute__(( weak )) bool arena_create_pinned( pod::MemoryArena& arena, size_t total_bytes );
+__attribute__(( weak )) void log_write( LogLevel level, const char* fmt, ... );
+}
 
 namespace engine::modules {
 
