@@ -90,6 +90,16 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
   spilled and took 9% more time, an L1 prefetch of the A rows was level, the completion counter fenced once a block instead of once a thread
   was level, and a 4-slice unroll took 6-7% more time than 8.
 
+* **The int8 EXL3 GEMV (sq kernel) at decode-sized 4 bpw shapes in the Volta order (Qwen4-35B-A3B's per-rank projections, 512 to 2048 wide, one
+  row).** A launch takes 10 to 13 us for 0.5 to 2 MB of codes: only 16 to 32 (slice x 256-column) units have work, and a working block spends
+  about 3.1 us staging its input slice (rotation, max, quantization), 3.3 us in the row loop (issue-bound: ~90 instructions a row a warp on the
+  few active SMs), 0.5 us on the completion counter and, in the last block of a column group, 2.6 us in the epilogue. Measured per phase with
+  clock64 marks; none of these paid: a minimum slice height of 8 rows (row loop -25%, but the epilogue's per-slice combine grows with the slice
+  count and the launch got 10-20% slower) or 32 rows (25-40% slower); a prefetch ring of 4 rows instead of 2 (row loop +30%); a 1024-thread
+  variant with four warps a column pair (row loop -13%, staging +25%, launch level); the epilogue's slice loads batched four at a time
+  (register pressure, every phase slower, +25%). What did pay: one int8 launch over the projections that share an input (GDN z and qkv,
+  attention k / v / q; decode 8.89 -> 8.24 ms at TP=4). At two rows the tensor-core GEMV stays the faster choice, merged or not.
+
 ## Prefill and multi-GPU balance
 
 * **Rotating Flash-Next's shared expert over the ranks in prefill:** rank imbalance halved, prefill +0.4% (within noise). A layer's
