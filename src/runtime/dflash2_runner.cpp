@@ -571,7 +571,7 @@ SpecResult DFlash2Runner::speculate( int slot, int anchor, int pos, float depth_
 	// Close the round: account the trailing segment and rewind the cursor.
 	if ( profile_on_ ) {
 		const double now = impl::now_ms();
-		prof_.ms[prof_last_] += now - prof_t0_;
+		prof_cur_->ms[prof_last_] += now - prof_t0_;
 		prof_last_ = SpecProfile::DRAFT;
 		prof_t0_ = now;
 	}
@@ -593,6 +593,9 @@ void DFlash2Runner::speculate_joint( int n, const int* slots, const int* anchors
 	ModelCluster& mc = *mc_;
 	const auto& meta = mc.metadata();
 	ENGINE_ASSERT( joint() && n >= 1 && n <= kMaxJoint, "DFlash2Runner::speculate_joint: needs per-slot contexts, the journaled commit and at most MAX_BATCH / 2 slots" );
+	prof_cur_ = &prof_joint_;
+	prof_last_ = SpecProfile::DRAFT;
+	prof_t0_ = impl::now_ms();
 
 	// 1. Draft each slot's block in turn. A slot too close to the end of the context for a block takes a round of its own.
 	int hd[kMaxJoint][M], active[kMaxJoint], base[kMaxJoint], who[kMaxJoint], k = 0, total = 0;
@@ -609,7 +612,10 @@ void DFlash2Runner::speculate_joint( int n, const int* slots, const int* anchors
 		total += active[k] + 1;
 		++k;
 	}
-	if ( k == 0 ) return;
+	if ( k == 0 ) {
+		prof_cur_ = &prof_;
+		return;
+	}
 	// The blocks share one forward of at most MAX_BATCH rows: cut the longest blocks (down to one draft token) until they fit
 	while ( total > pod::MAX_BATCH ) {
 		int longest = 0;
@@ -636,14 +642,18 @@ void DFlash2Runner::speculate_joint( int n, const int* slots, const int* anchors
 		}
 		any_sampled = any_sampled || ( sps[i] != nullptr && sps[i]->host() );
 	}
+	mark( SpecProfile::CHECKPOINT );
 	mc.set_spec_snapshot( true );
+	mark( SpecProfile::VERIFY );
 	mc.forward( vtok, pod::BatchRows::batched( total, vslot, vpos ) );
+	mark( SpecProfile::SAMPLE );
 	int vpred[pod::MAX_BATCH];
 	Candidates cs[pod::MAX_BATCH];
 	mc.sample( vpred, total );
 	const bool spool = TargetSpool::get().on();
 	if ( any_sampled || spool ) mc.sample_topk( total, cs );
-	++prof_.rounds;
+	mark( SpecProfile::REPAIR );
+	++prof_joint_.rounds;
 
 	// 3. Acceptance per slot (as in speculate), then the slot's state is the one after its last accepted row
 	for ( int j = 0; j < k; ++j ) {
@@ -681,11 +691,18 @@ void DFlash2Runner::speculate_joint( int n, const int* slots, const int* anchors
 		if ( !offered[j] ) observe( res.proposed, res.accepted );
 		if ( spool ) for ( int t = 0; t <= res.accepted; ++t ) TargetSpool::get().add( slots[i], poss[i] + 1 + t, cs[b + t] );
 		if ( res.accepted == act ) res.emitted[res.emitted_count++] = sampled ? sample_token( cs[b + act], *sps[i], *rngs[i] ) : vpred[b + act];
-		if ( res.accepted < act ) ++prof_.commits;
+		if ( res.accepted < act ) ++prof_joint_.commits;
 		mc.commit_spec_rows( slots[i], b, b + res.accepted );
 		res.next_pos = poss[i] + 1 + res.accepted;
 	}
 	mc.set_spec_snapshot( false );
+	if ( profile_on_ ) {
+		const double now = impl::now_ms();
+		prof_joint_.ms[prof_last_] += now - prof_t0_;
+		prof_last_ = SpecProfile::DRAFT;
+		prof_t0_ = now;
+	}
+	prof_cur_ = &prof_;
 }
 
 // Closes the segment that began at the previous mark, attributing it to the stage just finished, and
@@ -693,7 +710,7 @@ void DFlash2Runner::speculate_joint( int n, const int* slots, const int* anchors
 void DFlash2Runner::mark( SpecProfile::Stage stage ) {
 	if ( !profile_on_ ) return;
 	const double now = impl::now_ms();
-	if ( stage != prof_last_ ) prof_.ms[prof_last_] += now - prof_t0_;
+	if ( stage != prof_last_ ) prof_cur_->ms[prof_last_] += now - prof_t0_;
 	prof_last_ = stage;
 	prof_t0_ = now;
 }
@@ -702,18 +719,21 @@ void DFlash2Runner::profile_dump() {
 	static const char* names[SpecProfile::COUNT] = {
 		"draft(backbone+head+merge)", "walk(gate+lattice)", "snapshot_on", "verify_fwd", "sample(sync+merge)", "accept+commit"
 	};
-	double total = 0.0;
-	for ( int i = 0; i < SpecProfile::COUNT; ++i ) total += prof_.ms[i];
-	const int n = prof_.rounds;
-	LOG_INFO( "\n--- speculative round profile: %d rounds, %d commits (%.0f%%) ---\n",
-		n, prof_.commits, n ? 100.0 * prof_.commits / n : 0.0 );
-	for ( int i = 0; i < SpecProfile::COUNT; ++i ) {
-		LOG_INFO( "%-26s %8.2f ms total  %7.3f ms/round  %5.1f%%\n", names[i], prof_.ms[i],
-			n ? prof_.ms[i] / n : 0.0, total > 0.0 ? 100.0 * prof_.ms[i] / total : 0.0 );
+	for ( SpecProfile* p : { &prof_, &prof_joint_ } ) {
+		const int n = p->rounds;
+		if ( p == &prof_joint_ && n == 0 ) continue;
+		double total = 0.0;
+		for ( int i = 0; i < SpecProfile::COUNT; ++i ) total += p->ms[i];
+		LOG_INFO( "\n--- speculative round profile%s: %d rounds, %d commits (%.0f%%) ---\n", p == &prof_joint_ ? " (joint rounds)" : "",
+			n, p->commits, n ? 100.0 * p->commits / n : 0.0 );
+		for ( int i = 0; i < SpecProfile::COUNT; ++i ) {
+			LOG_INFO( "%-26s %8.2f ms total  %7.3f ms/round  %5.1f%%\n", names[i], p->ms[i],
+				n ? p->ms[i] / n : 0.0, total > 0.0 ? 100.0 * p->ms[i] / total : 0.0 );
+		}
+		LOG_INFO( "%-26s %8.2f ms total  %7.3f ms/round\n", "TOTAL", total, n ? total / n : 0.0 );
+		*p = SpecProfile{};
 	}
-	LOG_INFO( "%-26s %8.2f ms total  %7.3f ms/round\n", "TOTAL", total, n ? total / n : 0.0 );
 	std::fflush( stdout );
-	prof_ = SpecProfile{};
 }
 
 } // namespace engine::runtime

@@ -42,6 +42,11 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
 * **`spec_suffix` on Flash-Next DFlash2.** 166.1 / 160.9 tok/s at 8 / 4 against 165.1 off.
 * **DeepInfer-style confidence-scheduled verification (DeepSeek DSpark, one stream).** 32.0 ms per token against 41.4 for fixed blocks,
   the same as a plain threshold; its gain comes from a budget shared across a large batch.
+* **GLM DFlash2 joint rounds with the slots' drafts queued** (each slot's block drafted on the device right after the previous one, the verify
+  reading the gathered tokens on the device: one host wait a round instead of one a slot). 2 clients 139 / 4 clients 140 tok/s against 138 / 139
+  with a wait after every draft. A joint round is 42-44 ms, of which the drafts take about 2.5 ms (the walk's wait on each block's GPU work
+  2.1 ms, launching 0.4); the drafts are GPU-bound in turn, so hiding the host waits gains nothing, and drafting all blocks in one drafter
+  forward could save at most about half of those 2.5 ms (~3%).
 
 * **The Flash-Next shared expert rotated over the ranks** (layer L's on rank L mod tp, instead of all on rank 0): the per-rank kernel time evened
   out as intended (rank 0 -88 ms, the others +27 ms over a 4096-token prefill) but the prefill got 4% slower (1826 vs 1758 ms), idle gaps

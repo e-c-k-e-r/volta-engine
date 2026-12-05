@@ -126,6 +126,8 @@ private:
 
 	bool profile_on_ = false;
 	SpecProfile prof_;
+	SpecProfile prof_joint_;              // joint rounds (several slots' blocks in one verify), reported apart from the single-slot rounds
+	SpecProfile* prof_cur_ = &prof_;      // the one mark() accumulates into
 	int prof_last_ = 0;
 	double prof_t0_ = 0.0;
 };
