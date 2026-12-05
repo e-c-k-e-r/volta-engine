@@ -139,11 +139,17 @@ pod::TensorView load_router_transposed( engine::loader::SafeTensorsRepo& repo, c
 	if ( !meta || shard_idx < 0 ) return pod::TensorView{};
 	const int E = meta->shape[0], H = meta->shape[1];
 	const void* raw = engine::loader::safetensors_get_data_cpu( *repo.get_shard( shard_idx ), meta );
-	if ( !raw || ( meta->dtype != pod::DType::FP16 && meta->dtype != pod::DType::BF16 ) ) return pod::TensorView{};
-	// FP16 as stored, or BF16 (the NVFP4 checkpoint) converted: a BF16 gate read as FP16 routes every token to the wrong experts
+	if ( !raw || ( meta->dtype != pod::DType::FP16 && meta->dtype != pod::DType::BF16 && meta->dtype != pod::DType::FP32 ) ) return pod::TensorView{};
+	// FP16 as stored, or BF16 (the NVFP4 checkpoint) or FP32 (a GGUF conversion's router) converted: a BF16 gate read as FP16 routes every token to the wrong experts
 	std::vector<backend::half_t> conv;
 	const backend::half_t* src = static_cast<const backend::half_t*>( raw );
-	if ( meta->dtype == pod::DType::BF16 ) {
+	if ( meta->dtype == pod::DType::FP32 ) {
+		conv.resize( static_cast<size_t>( E ) * H );
+		const float* f32 = static_cast<const float*>( raw );
+		for ( size_t i = 0; i < conv.size(); ++i ) conv[i] = backend::from_float_half( f32[i] );
+		src = conv.data();
+	}
+	else if ( meta->dtype == pod::DType::BF16 ) {
 		conv.resize( static_cast<size_t>( E ) * H );
 		const uint16_t* bf = static_cast<const uint16_t*>( raw );
 		for ( size_t i = 0; i < conv.size(); ++i ) {

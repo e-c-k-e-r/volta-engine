@@ -167,10 +167,11 @@ bool NgramTable::open_gguf( const SafeTensorsRepo& repo, const std::string& name
 	using engine::modules::GgmlType;
 	int shard = -1;
 	const auto* m = repo.find( name.c_str(), &shard );
-	if ( !m || shard < 0 || m->ndim != 2 || m->shape[1] != row_dim_ ) {
-		LOG_ERROR( "NgramTable: no GGUF table %s of %d-wide rows\n", name.c_str(), row_dim_ );
+	if ( !m || shard < 0 || m->ndim != 2 || ( m->shape[1] != 160 && m->shape[1] != 128 ) ) {
+		LOG_ERROR( "NgramTable: no GGUF table %s of 160 or 128 wide rows\n", name.c_str() );
 		return false;
 	}
+	row_dim_ = m->shape[1];   // Flash-Next 160, Qwen4-35B-A3B 128
 	const pod::SafeTensorsFile& st = *repo.get_shard( shard );
 	const std::string arch = engine::loader::gguf_architecture( st );
 	int64_t ngram = 0, heads = 0;

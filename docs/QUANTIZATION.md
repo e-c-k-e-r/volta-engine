@@ -496,5 +496,9 @@ calibration being 710 prompts answered by the model at effort `high` (the nine p
 | NVFP4, calibrated (`volta_nvfp4 --experts` and `--model flash`) | 0.9224 | 0.0867 | 91.8% | | 6.2 ms |
 | EXL3 5.06 bpw (`volta_quantize`, experts 5 bits, the rest 6) | 0.9570 | 0.0298 | 95.3% | 5.9 GiB | 10.2 ms |
 
+GGUF conversions of this model load as they are (architecture `qwen4exp`, split files, `config.json` and the tokenizer files from the original beside them): unsloth's
+`UD-IQ1_M` and `UD-IQ2_XXS` were run on CUDA (TP=4 and one GPU) and on Vulkan. The router is stored as F32 (converted to FP16 at load, as the BF16 one is) and the
+n-gram table as IQ4_NL rows of 128 values (160,003,584 rows in the second split file; Flash-Next's are 160 wide).
+
 The EXL3 5 and 6 bit experts decode on the fused cooperative MoE kernel (tensor-core tile, one width a layer, plain trellises); 7 and 8 bit experts, mixed widths in
 a layer and the extended trellis take the persistent kernel.
