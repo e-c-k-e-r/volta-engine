@@ -344,9 +344,8 @@ void MoE::forward( const pod::TensorView& x, const pod::MoELayerWeights& weights
 	}
 	// TRELLIS experts on the device (decode and verify rows, the plain trellis): every route's expert through the layer's pointer tables, the rotations and products
 	// batched over the routes, no read-back of the routes
-	// (not inside a graph capture: a captured forward with these kernels faults on replay, so the capture falls back to eager runs through the read-back below)
 	if ( weights.type == pod::QuantType::TRELLIS && weights.device_ptrs != nullptr && weights.staged_ptrs == nullptr && rows <= pod::MAX_BATCH && !ref.extended() &&
-		!weights.gate[0].extended() && !weights.down[0].extended() && !backend::vk::capturing( stream ) ) {
+		!weights.gate[0].extended() && !weights.down[0].extended() ) {
 		constexpr float kRScale = 0.08838834764831845f;   // 1 / sqrt( 128 )
 		const int inter = weights.gate[0].w0.shape[1] * 16;
 		ENGINE_ASSERT( hidden % 128 == 0 && inter % 128 == 0, "MoE::forward (Vulkan): trellis experts need hidden and inter multiples of 128" );

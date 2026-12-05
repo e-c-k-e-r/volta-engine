@@ -43,8 +43,11 @@ void trellis_linear( const pod::TensorView& x, const pod::TensorView& trellis, c
 	ENGINE_ASSERT( code >= 1 && code <= 11, "LinearTrellis (Vulkan): width code out of range" );
 	const int cb = mcg ? 1 : ( mul1 ? 2 : 0 );
 	// Scratch slots: 0 = dequantized weight, 1 = rotated input, 2 = product
-	void* xh = vki::scratch( 1, static_cast<size_t>( m ) * k * 2, stream );
-	void* y = vki::scratch( 2, static_cast<size_t>( m ) * n * 2, stream );
+	// at least the largest decode-sized product (up to kGemvRows rows of 262144 columns, the head's width): a captured decode graph must not be the call that grows
+	// a scratch buffer (the commands it recorded before hold the old one)
+	constexpr size_t kDecodeFloor = static_cast<size_t>( kGemvRows ) * 262144 * 2;
+	void* xh = vki::scratch( 1, std::max( static_cast<size_t>( m ) * k * 2, kDecodeFloor ), stream );
+	void* y = vki::scratch( 2, std::max( static_cast<size_t>( m ) * n * 2, kDecodeFloor ), stream );
 	const TrHadParams h1{ vki::dp( x.data ), vki::dp( xh ), vki::dp( suh.data ), 0, k, kRScale };
 	vki::launch( "trellis_had128", h1, stream, k / 128, m );
 	if ( m <= kGemvRows && !recon ) {
