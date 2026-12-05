@@ -1,5 +1,6 @@
 // Gated residual, decode-sized calls: the streaming kernels (rows <= 16) against the row-tile kernels (mix_reference): mixed, post, and the time of
 // 96 calls over distinct weight sets (cold L2, the way a decode step meets 48 layers x 2 sublayers), graph replay.
+//   test_gr_decode [hidden rank]   (default Flash-Next's 2560 320; Qwen4-35B-A3B: 2048 256)
 #include "engine/config.h"
 #include "engine/core/arena.h"
 #include "engine/modules/gated_residual.h"
@@ -29,11 +30,13 @@ half_t* upload_half( const std::vector<float>& v ) {
 
 } // namespace
 
-int main() {
+int main( int argc, char** argv ) {
 	CUDA_CHECK( cudaSetDevice( 0 ) );
 	cudaStream_t s;
 	CUDA_CHECK( cudaStreamCreate( &s ) );
-	const int H = 2560, hc = 4, flat = hc * H, rank = 320, R = 16, SETS = 96;
+	const int H = argc > 2 ? std::atoi( argv[1] ) : 2560, rank = argc > 2 ? std::atoi( argv[2] ) : 320;
+	const int hc = 4, flat = hc * H, R = 16, SETS = 96;
+	std::printf( "[*] hidden %d, rank %d\n", H, rank );
 	const float eps = 1e-6f;
 	std::vector<half_t*> w_norm( SETS ), down( SETS ), up( SETS ), inject( SETS );
 	for ( int i = 0; i < SETS; ++i ) {
@@ -105,7 +108,7 @@ int main() {
 	CUDA_CHECK( cudaEventCreate( &e0 ) );
 	CUDA_CHECK( cudaEventCreate( &e1 ) );
 	for ( int pass = 0; pass < 2; ++pass ) {
-		for ( int rows : { 1, 4, 8, 12, 16 } ) {
+		for ( int rows : { 1, 2, 3, 4, 5, 6, 8, 12, 16 } ) {
 			auto run = [&]() {
 				for ( int i = 0; i < SETS; ++i ) {
 					if ( pass == 0 ) GatedResidual::mix_reference( x, w_norm[i], down[i], up[i], inject[i], mixed, post, scratch, rows, H, hc, rank, eps, s, prev_post, prev_y );

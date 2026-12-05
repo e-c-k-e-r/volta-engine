@@ -203,9 +203,9 @@ BF16 experts, a BF16 n-gram table and the tokenizer / chat template under `token
 * **Quantized checkpoints.** NVFP4 (`volta_nvfp4 --experts` for the stacked experts, `--model flash` for the dense groups) and EXL3 (`volta_quantize` without a template),
   see [QUANTIZATION.md](QUANTIZATION.md#qwen4-35b-a3b).
 * **Images and video** run on the Flash-Next tower code: the same vision config apart from the merger's output width (2048, read from `vision_config`).
-* **Speculation.** `speculator=mtp` with the checkpoint's own MTP block; single and joint rounds give the plain greedy output (`test_mtp`, BF16). An EXL3
-  checkpoint can flip a near-tie (a top-2 gap of a few tenths): its one-row projections run the int8 GEMV, which rounds the activations to int8, its verify
-  blocks the FP16 tiles.
+* **Speculation.** `speculator=mtp` with the checkpoint's own MTP block. Rounds can flip near-ties against plain greedy decoding (`test_mtp --max-gap 0.5`):
+  verify blocks of 5 rows and more sum the gated residual's gate in split-K order (Flash-Next does from 3), and an EXL3 checkpoint's one-row projections run
+  the int8 GEMV, which rounds the activations to int8, its verify blocks the FP16 tiles.
 * **Context.** The 1M positions of the config fit at BF16 with one slot (11.1 GiB of buffers a GPU at TP=4, about 11 KB a token); the needle test passes at
   32K, 128K, 256K and 1M. QSA keeps the attention at about 2K tokens a row, but its indexer reads every pooled key: prefill and the selection grow with
   the context (see [PERFORMANCE.md](PERFORMANCE.md)).

@@ -373,13 +373,13 @@ void gr_gate_splitk_kernel( const float* __restrict__ normed, const half* __rest
 	}
 }
 
-__global__ void gr_gate_reduce_kernel( float* __restrict__ t, float* __restrict__ post, int rank, int hc, int outputs, int rows ) {
+__global__ void gr_gate_reduce_kernel( float* __restrict__ t, float* __restrict__ post, int rank, int hc, int outputs, int rows, int slices ) {
 	const int idx = blockIdx.x * blockDim.x + threadIdx.x;
 	if ( idx >= rows * outputs ) return;
 	const int r = idx / outputs, j = idx % outputs;
 	float sum = 0.0f;
 	#pragma unroll 16
-	for ( int b = 0; b < GRS_SK; ++b ) sum += g_gr_partials[( static_cast<size_t>( b ) * GRS_ROWS + r ) * GRS_MAX_OUT + j];
+	for ( int b = 0; b < slices; ++b ) sum += g_gr_partials[( static_cast<size_t>( b ) * GRS_ROWS + r ) * GRS_MAX_OUT + j];
 	const float z = sum / hc;
 	if ( j < rank ) t[static_cast<size_t>( r ) * rank + j] = engine::math::silu( z );
 	else post[static_cast<size_t>( r ) * hc + ( j - rank )] = 2.0f / ( 1.0f + __expf( -z ) );
@@ -681,8 +681,13 @@ void mix_fast( const float* normed, const half* down, const half* up, const half
 	cudaStream_t stream ) {
 	const int flat = hc * hidden;
 	const int outputs = rank + ( inject != nullptr ? hc : 0 );
-	// 3..16 rows: split-K gate + the 2-outputs-per-thread up-mix (hc 4, flat 40 * 256, rank a multiple of 64 up to 384), 8 or 16 rows per pass
-	const bool several = rows >= 3 && hc == 4 && flat == GRS_SK * GRS_SLICE && outputs <= GRS_MAX_OUT && hidden % ( 8 * GRD_M ) == 0 && rank % 64 == 0 && rank <= 384;
+	// 3..16 rows: split-K gate (one block a 128-wide K slice, up to GRS_SK of them: Flash-Next's flat 10240 is 80, Qwen4-35B-A3B's 8192 is 64) + the
+	// 2-outputs-per-thread up-mix (hc 4, rank a multiple of 64 up to 384), 8 or 16 rows per pass
+	// From 3 rows at Flash-Next's 80 slices; from 5 at Qwen4-35B-A3B's 64, where the 4-row streaming kernel still wins at 3 and 4 rows
+	// (test_gr_decode 2048 256: 30.3 / 33.3 against 33.8 / 34.8 us a mix; 5 rows 36.2 against 43.8, 16 rows 50.9 against 87.9)
+	const int slices = flat / GRS_SLICE;
+	const bool several = rows >= ( slices == GRS_SK ? 3 : 5 ) && hc == 4 && flat % GRS_SLICE == 0 && slices <= GRS_SK && outputs <= GRS_MAX_OUT && hidden % ( 8 * GRD_M ) == 0 && rank % 64 == 0 &&
+		rank <= 384;
 	#define GR_UPMIX( NR ) \
 		gr_up_mix_decode_kernel<NR><<<hidden / GRD_CH, 256, static_cast<size_t>( NR ) * rank * sizeof( float ), stream>>>( normed, up, t, mixed, hidden, hc, rank, rows )
 	#define GR_FAST( NR ) \
@@ -691,9 +696,9 @@ void mix_fast( const float* normed, const half* down, const half* up, const half
 	if ( rows == 1 ) { GR_FAST( 1 ); }
 	else if ( rows == 2 ) { GR_FAST( 2 ); }
 	else if ( several ) {
-		if ( rows <= 8 ) gr_gate_splitk_kernel<8><<<GRS_SK, GRS_WARPS * 32, 0, stream>>>( normed, down, inject, flat, rank, outputs, rows );
-		else gr_gate_splitk_kernel<16><<<GRS_SK, GRS_WARPS * 32, 0, stream>>>( normed, down, inject, flat, rank, outputs, rows );
-		gr_gate_reduce_kernel<<<( rows * outputs + 127 ) / 128, 128, 0, stream>>>( t, post, rank, hc, outputs, rows );
+		if ( rows <= 8 ) gr_gate_splitk_kernel<8><<<slices, GRS_WARPS * 32, 0, stream>>>( normed, down, inject, flat, rank, outputs, rows );
+		else gr_gate_splitk_kernel<16><<<slices, GRS_WARPS * 32, 0, stream>>>( normed, down, inject, flat, rank, outputs, rows );
+		gr_gate_reduce_kernel<<<( rows * outputs + 127 ) / 128, 128, 0, stream>>>( t, post, rank, hc, outputs, rows, slices );
 		#define GR_UPMIX_ROWS( NR ) \
 			switch ( rank / 64 ) { \
 				case 5: gr_up_mix_rows_kernel<5, GRD_M, NR><<<hidden / ( 8 * GRD_M ), 256, NR * rank * sizeof( float ), stream>>>( normed, up, t, mixed, hidden, hc, rank, rows ); break; \

@@ -1,6 +1,6 @@
 // Flash-Next decode router: time of MoERouter::route_softmax_topk (logits + softmax/top-k select) for 1..8 rows over 48 distinct weight
 // copies (cycled so the L2 does not hold them), the way a decode step meets 48 layers. GLM=1: GLM's sigmoid router (route_topk); DS=1:
-// DeepSeek-V4.1's sqrt-softplus router (DSV4::route, hidden 5120, 384 experts, top 6).
+// DeepSeek-V4.1's sqrt-softplus router (DSV4::route, hidden 5120, 384 experts, top 6); Q4=1: Qwen4-35B-A3B's (hidden 2048, 256 experts, top 8).
 //   bench_router [rows ...]
 #include "engine/core/arena.h"
 #include "engine/modules/moe.h"
@@ -14,7 +14,8 @@ int main( int argc, char** argv ) {
 	setvbuf( stdout, nullptr, _IOLBF, 0 );
 	const bool glm = std::getenv( "GLM" ) != nullptr;   // GLM: sigmoid scores with a selection bias (route_topk)
 	const bool ds = std::getenv( "DS" ) != nullptr;
-	const int H = ds ? 5120 : glm ? 4096 : 2560, E = ds ? 384 : glm ? 288 : 512, K = ds ? 6 : glm ? 8 : 10, LAYERS = 48;
+	const bool q4 = std::getenv( "Q4" ) != nullptr;   // Qwen4-35B-A3B's softmax router: hidden 2048, 256 experts, top 8
+	const int H = ds ? 5120 : glm ? 4096 : q4 ? 2048 : 2560, E = ds ? 384 : glm ? 288 : q4 ? 256 : 512, K = ds ? 6 : glm ? 8 : q4 ? 8 : 10, LAYERS = 48;
 	CUDA_CHECK( cudaSetDevice( 0 ) );
 	cudaStream_t stream;
 	CUDA_CHECK( cudaStreamCreate( &stream ) );

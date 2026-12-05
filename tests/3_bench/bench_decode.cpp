@@ -28,7 +28,8 @@ void bench_model( const char* type, const char* dir, int steps ) {
 	const auto& meta = mc.metadata();
 	const std::vector<int> prompt = { 15, 16, 17, 18, 19, 20, 21, 22 };
 	mc.warm_graphs( std::getenv( "BENCH_VL" ) ? pod::MAX_BATCH : 8 );
-	// BENCH_ONLY=L: only verify blocks of L rows (1: plain steps), BENCH_ITERS of them, after the prompt (a per-kernel profile of one width)
+	// BENCH_ONLY=L: only verify blocks of L rows (1: plain steps), BENCH_ITERS of them, after the prompt (a per-kernel profile of one width,
+	// bracketed for nsys --capture-range=cudaProfilerApi)
 	if ( const char* only = std::getenv( "BENCH_ONLY" ) ) {
 		const int L = std::atoi( only ), n = std::getenv( "BENCH_ITERS" ) ? std::atoi( std::getenv( "BENCH_ITERS" ) ) : 100;
 		ENGINE_ASSERT( L >= 1 && L <= pod::MAX_BATCH, "bench_decode: BENCH_ONLY out of range" );
@@ -39,6 +40,8 @@ void bench_model( const char* type, const char* dir, int steps ) {
 		const int pos = static_cast<int>( ctx.size() );
 		int block[pod::MAX_BATCH], preds[pod::MAX_BATCH];
 		for ( int i = 0; i < L; ++i ) block[i] = prompt[i % 8] + i / 8;
+		// nsys --capture-range=cudaProfilerApi records only these forwards (not the load, the graph warm-up or the prompt)
+		PROFILER_START();
 		auto t0 = std::chrono::steady_clock::now();
 		for ( int i = 0; i < n; ++i ) {
 			mc.checkpoint( 0 );
@@ -46,7 +49,9 @@ void bench_model( const char* type, const char* dir, int steps ) {
 			mc.sample( preds, L );
 			mc.rollback( 0 );
 		}
-		std::printf( "   %d-row forward : %.3f ms (%d iterations)\n", L, test::ms_since( t0 ) / n, n );
+		const double ms = test::ms_since( t0 ) / n;
+		PROFILER_STOP();
+		std::printf( "   %d-row forward : %.3f ms (%d iterations)\n", L, ms, n );
 		mc.shutdown();
 		return;
 	}
