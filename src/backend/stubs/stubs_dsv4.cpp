@@ -49,7 +49,7 @@ __attribute__(( weak )) void DSV4::dspark_attend( const backend::half_t* q, cons
 	__builtin_unreachable();
 }
 
-__attribute__(( weak )) void DSV4::dfly_attend( const backend::half_t*, const uint8_t*, const uint8_t*, const int*, const int*, const uint8_t*, const float*, const float*, const float*, backend::half_t*, int, int, int, const pod::BatchRows*, int, int, int, size_t, size_t, int, int, float*, int, backend::stream_t ) {
+__attribute__(( weak )) void DSV4::dfly_attend( const backend::half_t*, const uint8_t*, const uint8_t*, const int*, const int*, const uint8_t*, const float*, const float*, const float*, backend::half_t*, int, int, int, const pod::BatchRows*, int, int, int, size_t, DSPool, int, int, float*, int, backend::stream_t ) {
 	ENGINE_UNSUPPORTED( "DSV4::dfly_attend" );
 	__builtin_unreachable();
 }
