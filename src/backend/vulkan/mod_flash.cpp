@@ -270,6 +270,16 @@ pod::MoEScratch MoE::alloc_scratch( pod::MemoryArena&, int, int, int, int, int, 
 
 // out[r] = sum over the routes (r, j) with the expert in [start_expert, end_expert) of w * down( swiglu( gate( x[r] ), up( x[r] ) ) ). The routes are read back to
 // the host and batched per expert (one trellis dequantization per weight and expert); the weighted sum runs on the device in route order.
+namespace {
+// The tier's route counters (a layer whose experts are tiered): this call's routes added to MoELayerWeights::heat
+void count_heat( const pod::MoELayerWeights& weights, const int* d_topk_indices, int routes, int start_expert, backend::stream_t stream ) {
+	if ( !weights.host_experts || weights.heat == nullptr ) return;
+	struct HeatP { uint64_t routes, heat; int n, min_expert, num_local; };
+	const HeatP h{ vki::dp( d_topk_indices ), vki::dp( weights.heat ), routes, start_expert, weights.num_local_experts };
+	vki::launch( "moe_heat", h, stream, 1 );
+}
+} // namespace
+
 void MoE::forward( const pod::TensorView& x, const pod::MoELayerWeights& weights, const int* d_topk_indices, const backend::half_t* d_topk_weights, pod::TensorView& out, int start_expert, int end_expert,
 	const pod::MoEScratch&, float act_limit, backend::stream_t stream ) {
 	ENGINE_ASSERT( weights.type == pod::QuantType::TRELLIS || weights.type == pod::QuantType::FP16 || weights.type == pod::QuantType::GGUF ||
@@ -327,6 +337,7 @@ void MoE::forward( const pod::TensorView& x, const pod::MoELayerWeights& weights
 				const GrpParams pd{ vki::dp( tbl ), gs, vki::dp( h ), vki::dp( route_out ), vki::dp( order ), vki::dp( grp ), topk, E, hidden, inter, act_limit };
 				vki::launch( "nvfp4_moe_down_grp", pd, stream, static_cast<uint32_t>( hidden / 32 ), ng );
 			}
+			count_heat( weights, d_topk_indices, rows * topk, start_expert, stream );
 			vki::MoeCombineParams pc{ vki::dp( route_out ), vki::dp( d_topk_weights ), vki::dp( d_topk_indices ), vki::dp( out.data ), hidden, topk, start_expert, end_expert };
 			vki::launch( "moe_combine_routes", pc, stream, tiles( hidden, 256 ), rows );
 			return;
@@ -338,6 +349,7 @@ void MoE::forward( const pod::TensorView& x, const pod::MoELayerWeights& weights
 			vki::Nvfp4MoeParams pd{ vki::dp( tbl ), gs, vki::dp( h ), vki::dp( d_topk_indices ), vki::dp( route_out ), vki::dp( order ), topk, E, start_expert, hidden, inter, act_limit };
 			vki::launch( "nvfp4_moe_down", pd, stream, static_cast<uint32_t>( hidden / 32 ), routes );
 		}
+		count_heat( weights, d_topk_indices, rows * topk, start_expert, stream );
 		vki::MoeCombineParams pc{ vki::dp( route_out ), vki::dp( d_topk_weights ), vki::dp( d_topk_indices ), vki::dp( out.data ), hidden, topk, start_expert, end_expert };
 		vki::launch( "moe_combine_routes", pc, stream, tiles( hidden, 256 ), rows );
 		return;
@@ -388,6 +400,7 @@ void MoE::forward( const pod::TensorView& x, const pod::MoELayerWeights& weights
 		had( act, rd, row( 7 ), 0, inter, 0 );
 		gemv( weights.down[0], 2, rd, yd, inter, hidden );
 		had( yd, route_out, 0, row( 8 ), hidden, 0 );
+		count_heat( weights, d_topk_indices, static_cast<int>( routes ), start_expert, stream );
 		vki::MoeCombineParams pc{ vki::dp( route_out ), vki::dp( d_topk_weights ), vki::dp( d_topk_indices ), vki::dp( out.data ), hidden, topk, start_expert, end_expert };
 		vki::launch( "moe_combine_routes", pc, stream, tiles( hidden, 256 ), rows );
 		return;

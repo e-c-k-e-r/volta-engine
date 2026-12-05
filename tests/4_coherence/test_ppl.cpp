@@ -1101,6 +1101,7 @@ int main( int argc, char** argv ) {
 		o.has_nl = off + r + 1 < n_tokens;
 		if ( o.has_nl ) o.nl = static_cast<float>( std::log( sum ) + mx - t_all[ids[off + r + 1]] );
 	};
+	int adapt_forwards = 0;
 	for ( int off = 0; off + 1 < n_tokens; ) {
 		const int pos = seq > 0 ? off % seq : off;   // --seq: independent rows, the slot restarts at each
 		// --kl-from over independent rows (no teacher written): a whole row before the measured positions adds nothing, skip it
@@ -1142,6 +1143,8 @@ int main( int argc, char** argv ) {
 			}
 			else mc.forward( ids.data() + off, pod::BatchRows::causal( count, pos, 0, calibrate && !flash ? pod::BatchRows::LOGITS_NONE : pod::BatchRows::LOGITS_ALL ) );
 		}
+		// tiered experts: fold the routing so far into the residency every expert_adapt_every forwards (the server does so between decode steps)
+		if ( const int adapt = engine::runtime::options().expert_adapt_every; adapt > 0 && ++adapt_forwards % adapt == 0 ) mc.rebalance_experts();
 		if ( mtp_calib ) {
 			const int c = std::min( { count, n_tokens - off - 1, seq > 0 ? seq - pos - 1 : count } );   // a row's last position has no next token inside the row
 			if ( c >= 1 ) mc.mtp_step( 0, pos, c, ids.data() + off + 1, 0, 0, false );

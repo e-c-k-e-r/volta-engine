@@ -684,6 +684,25 @@ void router_sm_select(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, unif
 	}
 }
 
+// The expert tier's route counters (MoELayerWeights::heat): one workgroup counts a layer's routes in [min_expert, min_expert + num_local) in shared memory, then adds
+// them to the counters (one workgroup per call: no atomics on the counters, the dispatches are ordered)
+struct MoeHeatParams { int* routes; uint* heat; int n; int min_expert; int num_local; };
+groupshared uint s_heat[512];
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void moe_heat(uint3 tid : SV_GroupThreadID, uniform MoeHeatParams p) {
+	let t = int(tid.x);
+	for (int e = t; e < 512; e += 256) s_heat[e] = 0u;
+	GroupMemoryBarrierWithGroupSync();
+	for (int i = t; i < p.n; i += 256) {
+		let e = p.routes[i] - p.min_expert;
+		if (e >= 0 && e < p.num_local) InterlockedAdd(s_heat[e], 1u);
+	}
+	GroupMemoryBarrierWithGroupSync();
+	for (int e = t; e < p.num_local; e += 256) p.heat[e] += s_heat[e];
+}
+
 struct MoeCombineParams { half* route_out; half* topk_w; int* topk_idx; half* out_; int hidden; int top_k; int start_expert; int end_expert; };
 
 // Thread (c, row): out = sum over the routes into [start, end) in route order, fp32, rounded to fp16 once
