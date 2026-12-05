@@ -10,8 +10,8 @@
 
 namespace engine::core {
 
-// Per-row-count CUDA graph cache for a model's decode body (optionally two variants per count, for bodies whose
-// launch sequence depends on a host-known row property such as all rows sharing one slot).
+// Per-row-count CUDA graph cache for a model's decode body (optionally up to four variants per count, for bodies whose
+// launch sequence depends on host-known row properties such as all rows sharing one slot).
 // The captured body must take every step-varying value (slots, positions, token ids,
 // all-reduce sequence numbers) from device memory so a replay is valid for any step.
 //   call 1 for m : eager (lazy one-time setup such as smem attributes happens outside capture)
@@ -30,7 +30,7 @@ public:
 
 	template <typename Body>
 	void run( int m, backend::stream_t stream, Body&& body, int variant = 0 ) {
-		ENGINE_ASSERT( variant >= 0 && variant < 2, "GraphCache::run: variant out of range" );
+		ENGINE_ASSERT( variant >= 0 && variant < kVariants, "GraphCache::run: variant out of range" );
 		ENGINE_ASSERT( m >= 1 && m <= pod::MAX_ROWS, "GraphCache::run: row count out of range" );
 #if !ENGINE_BACKEND_HAS_GRAPHS
 		// No capture on this backend: the body is the execution
@@ -72,7 +72,7 @@ public:
 	// Caller must have the owning device current
 	void reset() {
 		for ( int m = 0; m <= pod::MAX_BATCH; ++m ) {
-			for ( int v = 0; v < 2; ++v ) {
+			for ( int v = 0; v < kVariants; ++v ) {
 				if ( exec_[m][v] ) {
 					backend::graph_exec_destroy( exec_[m][v] );
 					exec_[m][v] = nullptr;
@@ -87,9 +87,10 @@ public:
 	unsigned long long replays() const { return replays_; }
 
 private:
-	backend::graph_exec_t exec_[pod::MAX_BATCH + 1][2] = {};
-	bool warm_[pod::MAX_BATCH + 1][2] = {};
-	bool eager_[pod::MAX_BATCH + 1][2] = {};   // the backend could not capture the body for this row count
+	static constexpr int kVariants = 4;
+	backend::graph_exec_t exec_[pod::MAX_BATCH + 1][kVariants] = {};
+	bool warm_[pod::MAX_BATCH + 1][kVariants] = {};
+	bool eager_[pod::MAX_BATCH + 1][kVariants] = {};   // the backend could not capture the body for this row count
 	bool enabled_ = true;
 	unsigned long long replays_ = 0;
 };

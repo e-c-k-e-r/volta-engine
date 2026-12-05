@@ -3,6 +3,7 @@
 #include "engine/modules/dsa.h"
 #include "engine/backend/cuda/rope_math.cuh"
 #include <cuda_fp16.h>
+#include <mma.h>
 #include <cmath>
 
 namespace engine::modules {
@@ -110,7 +111,84 @@ void qsa_score_kernel( const half* __restrict__ q, const half* __restrict__ pool
 	scores[static_cast<size_t>( r ) * score_stride + p] = __float2half_rn( total * scale );
 }
 
+namespace wmma = nvcuda::wmma;
+
+// Tensor-core form of qsa_score_kernel. Block = (tile of 128 pools, group of 4 consecutive rows), 4 warps of 2 column tiles of 16 pools. The
+// group's queries are a 16 x 128 matrix in shared memory (row 4 * i + h: row i's head h; rows past the call or dense are zeros), so a key tile
+// read from memory serves 4 rows (the scalar kernel reads every key once per row); logits = q . key on wmma m16n16k16 (fp16 operands, fp32
+// accumulate), then ReLU and the sum over a row's 4 heads in head order. A row's scores do not depend on the other rows of its group (each
+// output is one fragment element), so a decode row scores exactly as the same row in a prefill chunk. Rows of a group from different slots
+// (joint verify blocks) take one pass per slot.
+__global__ __launch_bounds__( 128 )
+void qsa_score_tc_kernel( const half* __restrict__ q, const half* __restrict__ pool_plane, half* __restrict__ scores, int score_stride, int layer,
+	int max_pools, const pod::BatchRows* __restrict__ rows, int nrows, size_t pool_slot_stride, float scale ) {
+	constexpr int G = 4;
+	__shared__ __align__( 32 ) half sq[G * QSA::HEADS * D];
+	__shared__ __align__( 32 ) float sl[4][16 * 16];
+	__shared__ int s_bound[G], s_slot[G];
+	const int r0 = blockIdx.y * G, tile = blockIdx.x;
+	if ( threadIdx.x < G ) {
+		const int r = r0 + threadIdx.x;
+		const int bound = r < nrows ? ( rows->pos[r] + 1 ) / QSA::POOL : 0;
+		s_bound[threadIdx.x] = bound > DSA::SEL_POOLS ? bound : 0;   // 0: nothing to score (past the call, or a dense row)
+		s_slot[threadIdx.x] = r < nrows ? rows->slot[r] : -1;
+	}
+	__syncthreads();
+	const int bmax = max( max( s_bound[0], s_bound[1] ), max( s_bound[2], s_bound[3] ) );
+	if ( tile * 128 >= bmax ) return;
+	for ( int i = threadIdx.x; i < G * QSA::HEADS * D / 8; i += 128 ) {
+		const int rr = i / ( QSA::HEADS * D / 8 );
+		uint4 v = make_uint4( 0u, 0u, 0u, 0u );
+		if ( s_bound[rr] > 0 ) v = reinterpret_cast<const uint4*>( q + static_cast<size_t>( r0 ) * QSA::HEADS * D )[i];
+		reinterpret_cast<uint4*>( sq )[i] = v;
+	}
+	__syncthreads();
+	const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+	for ( int si = 0; si < G; ++si ) {
+		const int slot = s_slot[si];
+		if ( s_bound[si] == 0 ) continue;
+		bool first = true;   // one pass per distinct slot among the group's rows
+		for ( int sj = 0; sj < si; ++sj ) first = first && !( s_bound[sj] > 0 && s_slot[sj] == slot );
+		if ( !first ) continue;
+		const half* keys = pool_plane + static_cast<size_t>( slot ) * pool_slot_stride + static_cast<size_t>( layer ) * max_pools * D;
+		for ( int c = 0; c < 2; ++c ) {
+			const int p0 = tile * 128 + ( warp * 2 + c ) * 16;
+			if ( p0 >= bmax ) break;
+			// pools past max_pools are not read: a 16-pool tile never crosses it (max_pools is a multiple of 16 here)
+			wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+			wmma::fill_fragment( acc, 0.0f );
+			#pragma unroll
+			for ( int k = 0; k < D; k += 16 ) {
+				wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> fb;
+				wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa;
+				wmma::load_matrix_sync( fb, keys + static_cast<size_t>( p0 ) * D + k, D );
+				wmma::load_matrix_sync( fa, sq + k, D );
+				wmma::mma_sync( acc, fa, fb, acc );
+			}
+			wmma::store_matrix_sync( sl[warp], acc, 16, wmma::mem_row_major );
+			__syncwarp();
+			for ( int o = lane; o < G * 16; o += 32 ) {
+				const int rr = o >> 4, j = o & 15;
+				if ( s_bound[rr] == 0 || s_slot[rr] != slot || p0 + j >= s_bound[rr] ) continue;
+				float total = 0.0f;
+				#pragma unroll
+				for ( int h = 0; h < QSA::HEADS; ++h ) total += fmaxf( sl[warp][( rr * QSA::HEADS + h ) * 16 + j], 0.0f );
+				scores[static_cast<size_t>( r0 + rr ) * score_stride + p0 + j] = __float2half_rn( total * scale );
+			}
+			__syncwarp();
+		}
+	}
+}
+
 } // namespace
+
+void QSA::score_tc( const backend::half_t* q, const backend::half_t* pool_plane, backend::half_t* scores, int score_stride, int layer, int max_pools, int rows,
+	const pod::BatchRows* d_rows, size_t pool_slot_stride, backend::stream_t stream ) {
+	ENGINE_ASSERT( max_pools % 16 == 0, "QSA::score_tc: max_pools must be a multiple of 16" );
+	qsa_score_tc_kernel<<<dim3( ( max_pools + 127 ) / 128, ( rows + 3 ) / 4 ), 128, 0, stream>>>( reinterpret_cast<const half*>( q ),
+		reinterpret_cast<const half*>( pool_plane ), reinterpret_cast<half*>( scores ), score_stride, layer, max_pools, d_rows, rows, pool_slot_stride,
+		1.0f / sqrtf( static_cast<float>( D ) ) );
+}
 
 void QSA::prep( const backend::half_t* qk, const backend::half_t* q_norm_w, backend::half_t* q_out, backend::half_t* ring, int layer, int rows,
 	const pod::BatchRows* d_rows, size_t ring_slot_stride, int rot_dim, float theta, float eps, backend::stream_t stream ) {

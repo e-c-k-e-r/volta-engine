@@ -391,6 +391,193 @@ void select_merge_kernel( void* const* __restrict__ cand_ptrs, int ranks, int* _
 	expand_selection( r, vis, s_sel, idx, nkeys );
 }
 
+// select_wide: the same selection as select_kernel, spread over the blocks of a row's span of pools (SPAN pools a block), so a decode row's
+// radix select no longer runs on one SM. Five passes over the scratch [rows][hist1 256 | hist2 256 | counts 2 * blocks | sel SEL_POOLS]:
+// both histograms summed over the blocks, the threshold and the tie quota each block derives from them as select_top does, then every
+// block's strictly-better and tied counts, and a compaction that places a block's entries after those of the blocks before it, so the
+// list is select_kernel's: strictly better pools in pool order, then the ties in pool order
+constexpr int WIDE_SPAN = 4096;
+constexpr int WIDE_THREADS = 256;
+
+__device__ __forceinline__ int wide_bound( const pod::BatchRows* rows, int r ) { return ( rows->pos[r] + 1 ) / P; }
+
+// threshold scan of a 256-bin histogram from the top, as select_top: the bin where the running count reaches need, the count above it
+__device__ __forceinline__ void wide_scan( const int* hist, int need, int& bin, int& above ) {
+	int cum = 0, b = 255;
+	for ( ; b > 0; --b ) {
+		if ( cum + hist[b] >= need ) break;
+		cum += hist[b];
+	}
+	bin = b;
+	above = cum;
+}
+
+__global__ __launch_bounds__( WIDE_THREADS )
+void select_wide_hist1_kernel( const half* __restrict__ scores, int score_stride, int* __restrict__ scratch, int scratch_row, const pod::BatchRows* __restrict__ rows ) {
+	__shared__ int h[256];
+	const int r = blockIdx.y, n = wide_bound( rows, r ), p0 = blockIdx.x * WIDE_SPAN;
+	if ( n <= DSA::SEL_POOLS || p0 >= n ) return;
+	for ( int i = threadIdx.x; i < 256; i += WIDE_THREADS ) h[i] = 0;
+	__syncthreads();
+	const half* sc = scores + static_cast<size_t>( r ) * score_stride;
+	const int p1 = min( n, p0 + WIDE_SPAN );
+	for ( int p = p0 + threadIdx.x; p < p1; p += WIDE_THREADS ) atomicAdd( &h[score_key( sc[p] ) >> 8], 1 );
+	__syncthreads();
+	int* g = scratch + static_cast<size_t>( r ) * scratch_row;
+	for ( int i = threadIdx.x; i < 256; i += WIDE_THREADS ) if ( h[i] ) atomicAdd( &g[i], h[i] );
+}
+
+__global__ __launch_bounds__( WIDE_THREADS )
+void select_wide_hist2_kernel( const half* __restrict__ scores, int score_stride, int* __restrict__ scratch, int scratch_row, const pod::BatchRows* __restrict__ rows ) {
+	__shared__ int h[256];
+	__shared__ int s_b1;
+	const int r = blockIdx.y, n = wide_bound( rows, r ), p0 = blockIdx.x * WIDE_SPAN;
+	if ( n <= DSA::SEL_POOLS || p0 >= n ) return;
+	int* g = scratch + static_cast<size_t>( r ) * scratch_row;
+	for ( int i = threadIdx.x; i < 256; i += WIDE_THREADS ) h[i] = 0;
+	if ( threadIdx.x == 0 ) {
+		int b1, above1;
+		wide_scan( g, DSA::SEL_POOLS, b1, above1 );
+		s_b1 = b1;
+	}
+	__syncthreads();
+	const half* sc = scores + static_cast<size_t>( r ) * score_stride;
+	const int p1 = min( n, p0 + WIDE_SPAN );
+	for ( int p = p0 + threadIdx.x; p < p1; p += WIDE_THREADS ) {
+		const unsigned key = score_key( sc[p] );
+		if ( ( key >> 8 ) == static_cast<unsigned>( s_b1 ) ) atomicAdd( &h[key & 255u], 1 );
+	}
+	__syncthreads();
+	for ( int i = threadIdx.x; i < 256; i += WIDE_THREADS ) if ( h[i] ) atomicAdd( &g[256 + i], h[i] );
+}
+
+// the threshold key and the tie quota, from both summed histograms (every block derives the same)
+__device__ __forceinline__ void wide_threshold( const int* g, unsigned& thr, int& need_eq ) {
+	int b1, above1, b2, above2;
+	wide_scan( g, DSA::SEL_POOLS, b1, above1 );
+	wide_scan( g + 256, DSA::SEL_POOLS - above1, b2, above2 );
+	thr = ( static_cast<unsigned>( b1 ) << 8 ) | static_cast<unsigned>( b2 );
+	need_eq = DSA::SEL_POOLS - above1 - above2;
+}
+
+__global__ __launch_bounds__( WIDE_THREADS )
+void select_wide_count_kernel( const half* __restrict__ scores, int score_stride, int* __restrict__ scratch, int scratch_row, const pod::BatchRows* __restrict__ rows ) {
+	__shared__ unsigned s_thr;
+	__shared__ int s_gt, s_eq;
+	const int r = blockIdx.y, n = wide_bound( rows, r ), p0 = blockIdx.x * WIDE_SPAN;
+	if ( n <= DSA::SEL_POOLS || p0 >= n ) return;
+	int* g = scratch + static_cast<size_t>( r ) * scratch_row;
+	if ( threadIdx.x == 0 ) {
+		int need_eq;
+		unsigned thr;
+		wide_threshold( g, thr, need_eq );
+		s_thr = thr;
+		s_gt = 0;
+		s_eq = 0;
+	}
+	__syncthreads();
+	const half* sc = scores + static_cast<size_t>( r ) * score_stride;
+	const int p1 = min( n, p0 + WIDE_SPAN );
+	int gt = 0, eq = 0;
+	for ( int p = p0 + threadIdx.x; p < p1; p += WIDE_THREADS ) {
+		const unsigned key = score_key( sc[p] );
+		gt += key > s_thr;
+		eq += key == s_thr;
+	}
+	#pragma unroll
+	for ( int o = 16; o > 0; o >>= 1 ) {
+		gt += __shfl_xor_sync( 0xffffffffu, gt, o );
+		eq += __shfl_xor_sync( 0xffffffffu, eq, o );
+	}
+	if ( ( threadIdx.x & 31 ) == 0 ) {
+		atomicAdd( &s_gt, gt );
+		atomicAdd( &s_eq, eq );
+	}
+	__syncthreads();
+	if ( threadIdx.x == 0 ) {
+		g[512 + 2 * blockIdx.x] = s_gt;
+		g[512 + 2 * blockIdx.x + 1] = s_eq;
+	}
+}
+
+__global__ __launch_bounds__( WIDE_THREADS )
+void select_wide_compact_kernel( const half* __restrict__ scores, int score_stride, int* __restrict__ scratch, int scratch_row, int max_blocks,
+	const pod::BatchRows* __restrict__ rows ) {
+	__shared__ unsigned s_thr;
+	__shared__ int s_need_eq, s_off_gt, s_off_eq, s_wsum[WIDE_THREADS / 32], s_carry_gt, s_carry_eq;
+	const int r = blockIdx.y, n = wide_bound( rows, r ), p0 = blockIdx.x * WIDE_SPAN;
+	if ( n <= DSA::SEL_POOLS || p0 >= n ) return;
+	int* g = scratch + static_cast<size_t>( r ) * scratch_row;
+	int* sel = g + 512 + 2 * max_blocks;
+	const int t = threadIdx.x;
+	if ( t == 0 ) {
+		unsigned thr;
+		int need_eq;
+		wide_threshold( g, thr, need_eq );
+		s_thr = thr;
+		s_need_eq = need_eq;
+		int og = 0, oe = 0;
+		for ( int b = 0; b < static_cast<int>( blockIdx.x ); ++b ) {
+			og += g[512 + 2 * b];
+			oe += g[512 + 2 * b + 1];
+		}
+		s_off_gt = og;
+		s_off_eq = oe;
+		s_carry_gt = 0;
+		s_carry_eq = 0;
+	}
+	__syncthreads();
+	const unsigned thr = s_thr;
+	const int need_eq = s_need_eq, total_gt = DSA::SEL_POOLS - need_eq;
+	const half* sc = scores + static_cast<size_t>( r ) * score_stride;
+	const int p1 = min( n, p0 + WIDE_SPAN );
+	for ( int base = p0; base < p1; base += WIDE_THREADS ) {
+		const int p = base + t;
+		const unsigned key = p < p1 ? score_key( sc[p] ) : 0u;
+		const bool gt = p < p1 && key > thr, eq = p < p1 && key == thr;
+		const unsigned lane_mask = ( 1u << ( t & 31 ) ) - 1u;
+		const unsigned bg = __ballot_sync( 0xffffffff, gt ), be = __ballot_sync( 0xffffffff, eq );
+		if ( ( t & 31 ) == 0 ) s_wsum[t >> 5] = __popc( bg ) | ( __popc( be ) << 16 );
+		__syncthreads();
+		int wg = 0, we = 0;
+		for ( int w2 = 0; w2 < ( t >> 5 ); ++w2 ) {
+			wg += s_wsum[w2] & 0xFFFF;
+			we += s_wsum[w2] >> 16;
+		}
+		const int pos_gt = s_off_gt + s_carry_gt + wg + __popc( bg & lane_mask );
+		const int pos_eq = s_off_eq + s_carry_eq + we + __popc( be & lane_mask );
+		if ( gt ) sel[pos_gt] = p;
+		if ( eq && pos_eq < need_eq ) sel[total_gt + pos_eq] = p;
+		__syncthreads();
+		if ( t == 0 ) {
+			int sg = 0, se = 0;
+			for ( int w2 = 0; w2 < WIDE_THREADS / 32; ++w2 ) {
+				sg += s_wsum[w2] & 0xFFFF;
+				se += s_wsum[w2] >> 16;
+			}
+			s_carry_gt += sg;
+			s_carry_eq += se;
+		}
+		__syncthreads();
+	}
+}
+
+__global__ __launch_bounds__( 1024 )
+void select_wide_expand_kernel( const int* __restrict__ scratch, int scratch_row, int max_blocks, int* __restrict__ idx, int* __restrict__ nkeys,
+	const pod::BatchRows* __restrict__ rows ) {
+	__shared__ int s_sel[DSA::SEL_POOLS];
+	const int r = blockIdx.x;
+	const int vis = rows->pos[r] + 1;
+	if ( vis / P <= DSA::SEL_POOLS ) {
+		if ( threadIdx.x == 0 ) nkeys[r] = -1;
+		return;
+	}
+	const int* sel = scratch + static_cast<size_t>( r ) * scratch_row + 512 + 2 * max_blocks;
+	for ( int i = threadIdx.x; i < DSA::SEL_POOLS; i += 1024 ) s_sel[i] = sel[i];
+	__syncthreads();
+	expand_selection( r, vis, s_sel, idx, nkeys );
+}
+
 } // namespace
 
 void DSA::project_small( const half* w, const half* x, half* proj, int rows, int n, int k, cudaStream_t stream ) {
@@ -424,6 +611,24 @@ void DSA::score( const half* q_idx, const half* w, const half* pool_plane, half*
 
 void DSA::select( const half* scores, int score_stride, int* idx, int* nkeys, int rows, const pod::BatchRows* d_rows, cudaStream_t stream ) {
 	select_kernel<<<dim3( rows ), dim3( 1024 ), 0, stream>>>( scores, score_stride, idx, nkeys, d_rows );
+}
+
+size_t DSA::select_wide_scratch_ints( int rows, int max_pools ) {
+	const int blocks = ( max_pools + WIDE_SPAN - 1 ) / WIDE_SPAN;
+	return static_cast<size_t>( rows ) * ( 512 + 2 * blocks + SEL_POOLS );
+}
+
+void DSA::select_wide( const half* scores, int score_stride, int* idx, int* nkeys, int rows, const pod::BatchRows* d_rows, int max_pools, int* scratch,
+	cudaStream_t stream ) {
+	const int blocks = ( max_pools + WIDE_SPAN - 1 ) / WIDE_SPAN;
+	const int row_ints = 512 + 2 * blocks + SEL_POOLS;
+	CUDA_CHECK( cudaMemsetAsync( scratch, 0, static_cast<size_t>( rows ) * row_ints * sizeof( int ), stream ) );
+	const dim3 grid( blocks, rows );
+	select_wide_hist1_kernel<<<grid, WIDE_THREADS, 0, stream>>>( scores, score_stride, scratch, row_ints, d_rows );
+	select_wide_hist2_kernel<<<grid, WIDE_THREADS, 0, stream>>>( scores, score_stride, scratch, row_ints, d_rows );
+	select_wide_count_kernel<<<grid, WIDE_THREADS, 0, stream>>>( scores, score_stride, scratch, row_ints, d_rows );
+	select_wide_compact_kernel<<<grid, WIDE_THREADS, 0, stream>>>( scores, score_stride, scratch, row_ints, blocks, d_rows );
+	select_wide_expand_kernel<<<dim3( rows ), 1024, 0, stream>>>( scratch, row_ints, blocks, idx, nkeys, d_rows );
 }
 
 void DSA::select_local( const half* scores, int score_stride, int* cand_id, unsigned short* cand_key, int* cand_n, int rows, const pod::BatchRows* d_rows,

@@ -1,9 +1,12 @@
 // Long-context needle retrieval: a filler prompt of ~N tokens with a secret code buried at a given depth, greedy
 // (or speculative) decode, and a check that the answer carries the code. Context window set by ENGINE_MAX_SEQ (Qwen).
-//   test_longctx [--model qwen3_5 | qwen4_exp | glm5_next | DIR] [--tokens N] [--depth PCT] [--spec]
+//   test_longctx [--model qwen3_5 | qwen4_exp | glm5_next | DIR] [--tokens N] [--depth PCT] [--spec] [--decode N]
+//   --decode N: after the answer, N more greedy steps (past the end token) timed from the fifth on, so a graph variant's first eager step and
+//   capture are not in the rate (the answer's few tokens are)
 #include "engine/runtime/test_driver.h"
 #include "engine/loader/tokenizer.h"
 #include "engine/loader/chat_template.h"
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -13,6 +16,7 @@ using namespace engine::runtime;
 int main( int argc, char** argv ) {
 	setvbuf( stdout, nullptr, _IOLBF, 0 );
 	bool spec = false;
+	int extra_decode = 0;
 	int n_tokens = 8000;
 	int depth = 50;
 	for ( int i = 1; i < argc; ++i ) {
@@ -20,6 +24,7 @@ int main( int argc, char** argv ) {
 		else if ( !std::strcmp( argv[i], "--spec" ) ) spec = true;
 		else if ( !std::strcmp( argv[i], "--tokens" ) && i + 1 < argc ) n_tokens = std::atoi( argv[++i] );
 		else if ( !std::strcmp( argv[i], "--depth" ) && i + 1 < argc ) depth = std::atoi( argv[++i] );
+		else if ( !std::strcmp( argv[i], "--decode" ) && i + 1 < argc ) extra_decode = std::atoi( argv[++i] );
 	}
 	const test::TestModel tm = test::model_arg( argc, argv, "qwen3_5" );
 	ENGINE_ASSERT( tm.is( "qwen3_5" ) || tm.is( "qwen4_exp" ) || tm.is( "glm5_next" ), "test_longctx: --model qwen3_5, qwen4_exp or glm5_next" );
@@ -82,6 +87,17 @@ int main( int argc, char** argv ) {
 	std::printf( "    prefill %.1f s (%.0f tok/s), decode %.1f tok/s\n    answer: \"%.60s\"\n", st.prefill_ms / 1000.0,
 		ids.size() * 1000.0 / st.prefill_ms, st.decode_tok_s(), out.c_str() );
 	std::printf( "%s needle retrieval at %zu tokens\n", ok ? "[+] PASS" : "[-] FAIL", ids.size() );
+	if ( extra_decode > 4 && !spec ) {
+		int tok = st.tokens.back(), pos = static_cast<int>( ids.size() + st.tokens.size() ) - 1;
+		std::chrono::steady_clock::time_point t0;
+		for ( int i = 0; i < extra_decode && pos + 1 < mc.metadata().max_seq_len; ++i ) {
+			if ( i == 4 ) t0 = std::chrono::steady_clock::now();
+			mc.forward( &tok, 1, pos++, 0 );
+			tok = mc.sample_one();
+		}
+		const double ms = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - t0 ).count();
+		std::printf( "    steady decode %.1f tok/s (%d steps at %d+ tokens of context)\n", ( extra_decode - 4 ) * 1000.0 / ms, extra_decode - 4, static_cast<int>( ids.size() ) );
+	}
 	mc.shutdown();
 	return ok ? 0 : 1;
 }

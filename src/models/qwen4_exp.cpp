@@ -346,6 +346,8 @@ bool Qwen4ExpPipeline::init( int device_id, pod::MemoryArena& arena, engine::com
 		qsa_scores_ = static_cast<backend::half_t*>( engine::core::arena_alloc( arena, static_cast<size_t>( R ) * qsa_max_pools_ * sizeof( backend::half_t ) ) );
 		qsa_idx_ = static_cast<int*>( engine::core::arena_alloc( arena, static_cast<size_t>( R ) * engine::modules::DSA::KPAD * sizeof( int ) ) );
 		qsa_nkeys_ = static_cast<int*>( engine::core::arena_alloc( arena, static_cast<size_t>( R ) * sizeof( int ) ) );
+		if ( runtime::options().qsa_wide > 0 && config_.max_seq > runtime::options().qsa_wide )
+			qsa_wide_scratch_ = static_cast<int*>( engine::core::arena_alloc( arena, engine::modules::DSA::select_wide_scratch_ints( pod::MAX_BATCH, qsa_max_pools_ ) * sizeof( int ) ) );
 	}
 	// Logits (vocabulary-parallel head) and the sampling scratch
 	{
@@ -984,13 +986,16 @@ void Qwen4ExpPipeline::forward( const pod::BatchRows& rows, backend::stream_t st
 	backend::memcpy_async( d_rows_, &rows, rows.upload_bytes(), backend::Copy::H2D, stream );
 	attn_tc_ = true;
 	for ( int r = 1; r < m; ++r ) attn_tc_ = attn_tc_ && rows.slot[r] == rows.slot[0];
+	qsa_wide_ = false;
+	if ( qsa_wide_scratch_ != nullptr && m <= pod::MAX_BATCH )
+		for ( int r = 0; r < m; ++r ) qsa_wide_ = qsa_wide_ || rows.pos[r] + 1 > runtime::options().qsa_wide;
 	// Prefill rows decode the n-gram embeddings on the host while the GPU runs the layers before the PLE layer (forward_body); decode rows
 	// (replayed graph) have them ready up front
 	ple_rows_ = ( m > pod::MAX_BATCH ) ? &rows : nullptr;
 	if ( !ple_rows_ ) ple_prepare( rows, m, stream );
 	// Decode-sized forwards replay a per-row-count graph (the body reads slots, positions and the n-gram rows from device memory)
 	if ( steer_.capturing() ) forward_body( m, stream );   // a probe: the capture list is host state a graph would freeze
-	else graphs_.run( m, stream, [&]( backend::stream_t s ) { forward_body( m, s ); }, attn_tc_ ? 1 : 0 );   // the attention path differs for rows of one slot
+	else graphs_.run( m, stream, [&]( backend::stream_t s ) { forward_body( m, s ); }, ( attn_tc_ ? 1 : 0 ) | ( qsa_wide_ ? 2 : 0 ) );   // the attention path differs for rows of one slot, the QSA selection past qsa_wide
 }
 
 void Qwen4ExpPipeline::trace_rows( int tag, const void* dev, bool streams, int m, backend::stream_t stream, int cols ) {
@@ -1392,8 +1397,14 @@ void Qwen4ExpPipeline::attention_forward( const Qwen4ExpLayerWeights& lw, int at
 	// Decode-sized rows always take the sparse path (it runs rows below the budget densely): the captured graph cannot depend on the position
 	const bool sparse = !qsa_off && ( m <= pod::MAX_BATCH || key_hint_ >= ( config_.indexer_budget / QSA::POOL + 1 ) * QSA::POOL );
 	if ( sparse ) {
-		QSA::score( qsa_q_.ptr<const backend::half_t>(), qsa_pool_, qsa_scores_, qsa_max_pools_, attn_idx, qsa_max_pools_, m, d_rows_, qsa_pool_slot_, sx );
-		engine::modules::DSA::select( qsa_scores_, qsa_max_pools_, qsa_idx_, qsa_nkeys_, m, d_rows_, sx );
+		// the tensor-core scorer from 4 rows (a 16-row fragment holds 4 rows' heads), and for every row count past qsa_wide; one to three rows
+		// below it score faster on the scalar kernel (bench_qsa: 18 against 26 us a layer at 128K tokens, 46 against 36 at 256K)
+		static const bool qsa_tc = runtime::options().qsa_tc;
+		if ( qsa_tc && qsa_max_pools_ % 16 == 0 && ( m >= 4 || qsa_wide_ ) )
+			QSA::score_tc( qsa_q_.ptr<const backend::half_t>(), qsa_pool_, qsa_scores_, qsa_max_pools_, attn_idx, qsa_max_pools_, m, d_rows_, qsa_pool_slot_, sx );
+		else QSA::score( qsa_q_.ptr<const backend::half_t>(), qsa_pool_, qsa_scores_, qsa_max_pools_, attn_idx, qsa_max_pools_, m, d_rows_, qsa_pool_slot_, sx );
+		if ( qsa_wide_ ) engine::modules::DSA::select_wide( qsa_scores_, qsa_max_pools_, qsa_idx_, qsa_nkeys_, m, d_rows_, qsa_max_pools_, qsa_wide_scratch_, sx );
+		else engine::modules::DSA::select( qsa_scores_, qsa_max_pools_, qsa_idx_, qsa_nkeys_, m, d_rows_, sx );
 		dump_qsa( attn_idx, m, sx );
 		replay_qsa( attn_idx, m, sx );
 	}
@@ -2161,6 +2172,9 @@ void Qwen4ExpPipeline::mtp_step_impl( const pod::BatchRows& rows, const int* tok
 	key_hint_ = rows.pos[m - 1] + 1;
 	attn_tc_ = true;
 	for ( int r = 1; r < m; ++r ) attn_tc_ = attn_tc_ && rows.slot[r] == rows.slot[0];
+	qsa_wide_ = false;
+	if ( qsa_wide_scratch_ != nullptr && m <= pod::MAX_BATCH )
+		for ( int r = 0; r < m; ++r ) qsa_wide_ = qsa_wide_ || rows.pos[r] + 1 > runtime::options().qsa_wide;
 	set_rows( m );
 	backend::memcpy_async( d_rows_, &rows, rows.upload_bytes(), backend::Copy::H2D, stream );
 

@@ -30,6 +30,10 @@ struct QSA {
 	// scores[r][p] (fp16, row stride score_stride) for p < (pos + 1) / POOL, for rows with more than DSA::SEL_POOLS such pools
 	static void score( const backend::half_t* q, const backend::half_t* pool_plane, backend::half_t* scores, int score_stride, int layer, int max_pools, int rows,
 		const pod::BatchRows* d_rows, size_t pool_slot_stride, backend::stream_t stream );
+	// The same scores on the tensor cores (4 rows share each key tile; fp32 accumulation in the MMA's order, so the last bits differ from score;
+	// a row scores the same in any batch). max_pools a multiple of 16
+	static void score_tc( const backend::half_t* q, const backend::half_t* pool_plane, backend::half_t* scores, int score_stride, int layer, int max_pools, int rows,
+		const pod::BatchRows* d_rows, size_t pool_slot_stride, backend::stream_t stream );
 };
 
 } // namespace engine::modules

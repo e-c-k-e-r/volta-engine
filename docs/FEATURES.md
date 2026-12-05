@@ -57,7 +57,7 @@ The model type is read from the checkpoint, never configured. Anything else is a
 | Sliding-window layers keep a ring of the window plus one prefill chunk per slot (Gemma 4) | default | | `test_attention_prefill`, `test_prefix_restore --gemma` |
 | GLM absorbed MLA latent cache (512 halves per token and layer) | default | | `test_mla_latent` |
 | GLM DSA indexer with k-pool compression (top 2048 keys + raw tail, tensor-core scorer) | default | `dsa` | `test_dsa` |
-| Flash-Next QSA block selection past 2048 tokens of context | default | `qsa_off` (debug, dense) | `test_sparse_attn`, `test_ops_flash` |
+| Flash-Next QSA block selection past 2048 tokens of context (Qwen4-35B-A3B too): the indexer scores the pooled keys on the tensor cores, four rows to a key tile (one to three rows below 128K tokens on the scalar kernel); decode-sized forwards past 128K tokens select their pools over many blocks a row (the same pools and order) | default | `qsa_off` (debug, dense), `qsa_tc`, `qsa_wide` (A/B) | `test_sparse_attn`, `test_ops_flash`, `bench_qsa` |
 | DeepSeek-V4.1 caches in the checkpoint's own codes (window rows E4M3, compressed entries and index keys E2M1, with their block scales; `kv_format` does not apply), indexer on tensor cores for prefill rows | default | `indexer_tc` (A/B) | `test_dsv4_indexer`, `test_dsv41` |
 | Shared KV token pool for all slots (GLM: latent cache and indexer keys in pages of 512 tokens, admission by free pages, length finish when full) | opt-in | `kv_pool` | `test_kv_pages` |
 | GLM latent cache and indexer pools spread over the GPUs (page p on GPU p % tp, latent read over NVLink, per-GPU top-512 candidates merged) | opt-in | `kv_shard` | `test_kv_shard` |

@@ -105,6 +105,13 @@ void DSA::select( const backend::half_t* scores, int score_stride, int* idx, int
 	}
 }
 
+// The CUDA backend's many-block selection: here the plain one (the same pools and order)
+size_t DSA::select_wide_scratch_ints( int, int ) { return 1; }
+
+void DSA::select_wide( const backend::half_t* scores, int score_stride, int* idx, int* nkeys, int rows, const pod::BatchRows* d_rows, int, int*, backend::stream_t stream ) {
+	select( scores, score_stride, idx, nkeys, rows, d_rows, stream );
+}
+
 // kv_shard's per-rank selection reads paged pools spread over the GPUs: CUDA only (the CPU backend has no shared token pool)
 void DSA::select_local( const backend::half_t*, int, int*, unsigned short*, int*, int, const pod::BatchRows*, const pod::KVPages&, backend::stream_t ) {
 	ENGINE_ASSERT( false, "DSA::select_local (CPU): kv_shard needs the CUDA backend" );

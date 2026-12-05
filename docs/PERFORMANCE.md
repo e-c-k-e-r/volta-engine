@@ -123,6 +123,18 @@ Cold prompts of 11-13K new tokens, tok/s:
 | Gemma 4 E4B | GGUF Q4_0, one GPU | 6050-6190 |
 | | GGUF Q4_0, one GPU, Vulkan build | 5460-5930 |
 
+### Long context (Qwen4-35B-A3B)
+
+BF16 original, TP=4, one slot, `max_seq` just above the prompt; `test_longctx --decode 64` (a needle at half depth, then 60 timed greedy steps past
+the answer). Prefill is the whole prompt's average rate.
+
+| Context | Prefill, tok/s | Decode, tok/s |
+|---|---|---|
+| 32K | 4164 | 113 |
+| 128K | 3905 | 109 |
+| 256K | 3580 | 109 |
+| 1M | 2421 | 99 |
+
 ## Earlier session (2026-11-12 to 14)
 
 The Qwen3.8-27B and Flash-Next numbers come from one session on 2026-11-12 (master 54e2f89), the GLM-5.3-Flash and DeepSeek-V4.1-Flash numbers

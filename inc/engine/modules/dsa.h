@@ -50,6 +50,11 @@ struct DSA {
 
 	// Top SEL_POOLS pools per row, expanded to token indices + tail: idx[r][0 .. nkeys[r]); nkeys[r] = -1 marks a dense row
 	static void select( const backend::half_t* scores, int score_stride, int* idx, int* nkeys, int rows, const pod::BatchRows* d_rows, backend::stream_t stream );
+	// The same selection (the same pools, the same order) with a row's pools spread over blocks of 4096: a decode row no longer selects on one
+	// SM. scratch: select_wide_scratch_ints( rows, max_pools ) ints of device memory (zeroed by the call); max_pools bounds every row's pools
+	static size_t select_wide_scratch_ints( int rows, int max_pools );
+	static void select_wide( const backend::half_t* scores, int score_stride, int* idx, int* nkeys, int rows, const pod::BatchRows* d_rows, int max_pools, int* scratch,
+		backend::stream_t stream );
 
 	// kv_shard (pages.ranks > 0): a 128-pool tile is one page, and a rank keeps the pools of its own pages (page p on rank p % ranks, at the
 	// page pages.shard_table gives in pool_plane), builds only those (pool_update) and scores only those (score: scores[r][(page / ranks) * 128

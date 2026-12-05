@@ -82,6 +82,12 @@ void QSA::pool_update( const backend::half_t* ring, backend::half_t* pool_plane,
 	}
 }
 
+// The CUDA backend's tensor-core scorer: here the scalar one
+void QSA::score_tc( const backend::half_t* q, const backend::half_t* pool_plane, backend::half_t* scores, int score_stride, int layer, int max_pools, int rows,
+	const pod::BatchRows* d_rows, size_t pool_slot_stride, backend::stream_t stream ) {
+	score( q, pool_plane, scores, score_stride, layer, max_pools, rows, d_rows, pool_slot_stride, stream );
+}
+
 void QSA::score( const backend::half_t* q, const backend::half_t* pool_plane, backend::half_t* scores, int score_stride, int layer, int max_pools, int rows,
 	const pod::BatchRows* d_rows, size_t pool_slot_stride, backend::stream_t ) {
 	const float scale = 1.0f / std::sqrt( static_cast<float>( D ) );

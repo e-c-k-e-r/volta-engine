@@ -174,6 +174,18 @@ void DSA::select( const backend::half_t* scores, int score_stride, int* idx, int
 	vki::launch( "dsa_select", p, stream, rows );
 }
 
+// The CUDA backend's tensor-core scorer and many-block selection: here the plain kernels (the same selection; scores in the scalar rounding)
+void QSA::score_tc( const backend::half_t* q, const backend::half_t* pool_plane, backend::half_t* scores, int score_stride, int layer, int max_pools, int rows,
+	const pod::BatchRows* d_rows, size_t pool_slot_stride, backend::stream_t stream ) {
+	score( q, pool_plane, scores, score_stride, layer, max_pools, rows, d_rows, pool_slot_stride, stream );
+}
+
+size_t DSA::select_wide_scratch_ints( int, int ) { return 1; }
+
+void DSA::select_wide( const backend::half_t* scores, int score_stride, int* idx, int* nkeys, int rows, const pod::BatchRows* d_rows, int, int*, backend::stream_t stream ) {
+	select( scores, score_stride, idx, nkeys, rows, d_rows, stream );
+}
+
 // kv_shard's per-rank selection reads paged pools spread over the GPUs: CUDA only (the Vulkan backend has no shared token pool)
 void DSA::select_local( const backend::half_t*, int, int*, unsigned short*, int*, int, const pod::BatchRows*, const pod::KVPages&, backend::stream_t ) {
 	ENGINE_ASSERT( false, "DSA::select_local (Vulkan): kv_shard needs the CUDA backend" );

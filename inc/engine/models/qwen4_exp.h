@@ -331,6 +331,7 @@ private:
 	int q_heads_ = 0, kv_heads_ = 0;
 	engine::runtime::KVCachePool kv_pool_;
 	bool attn_tc_ = false;     // all rows of the forward share one slot
+	bool qsa_wide_ = false;    // a decode-sized forward past qsa_wide tokens of context: its QSA selection spreads over blocks (a graph variant)
 	pod::TensorView q_gate_buf_, q_buf_, gate_attn_buf_, k_buf_, v_buf_, attn_out_;
 	// QSA indexer: raw-key ring and pooled-key plane per slot and attention layer, selection scratch
 	backend::half_t* qsa_ring_ = nullptr;     // [slots, attention layers, RING, 128]
@@ -341,6 +342,7 @@ private:
 	backend::half_t* qsa_scores_ = nullptr;   // [R, max_pools]
 	int* qsa_idx_ = nullptr;                  // [R, DSA::KPAD]
 	int* qsa_nkeys_ = nullptr;                // [R]
+	int* qsa_wide_scratch_ = nullptr;         // DSA::select_wide scratch for MAX_BATCH rows
 	// GDN buffers
 	pod::TensorView qkv_buf_, conv_out_, z_buf_, gdn_out_, gdn_gate_, gdn_beta_;
 	void* gdn_chunk_scratch_ = nullptr;   // GDN::recurrent_step_chunked scratch for prefill chunks

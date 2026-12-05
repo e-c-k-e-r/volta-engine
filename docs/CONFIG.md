@@ -228,6 +228,8 @@ shown. Debug options use `ENGINE_DEBUG_<NAME>`. Test-only variables are listed a
 | `mtp_chain` | bool | `true` | `ENGINE_DEBUG_MTP_CHAIN` | MTP speculation (Flash-Next): the draft steps of a round run back to back on the device, each fed the previous step's argmax, with one host round trip per round (false = a round trip per step, for A/B) |
 | `mtp_graph` | bool | `true` | `ENGINE_DEBUG_MTP_GRAPH` | MTP speculation (Flash-Next): decode-sized head steps (the chain's one-row steps and the catch-up) replay CUDA graphs instead of launching their kernels one by one (false for A/B) |
 | `qsa_off` | bool | `false` | `ENGINE_DEBUG_QSA_OFF` | qwen4_exp: attend densely past the QSA budget (A/B against the sparse selection) |
+| `qsa_tc` | bool | `true` | `ENGINE_DEBUG_QSA_TC` | qwen4_exp: the QSA indexer scores on the tensor cores (four rows share each pooled-key tile; scores within an FP16 ulp of the scalar kernel); false = the scalar kernel (A/B) |
+| `qsa_wide` | int | `131072` | `ENGINE_DEBUG_QSA_WIDE` | qwen4_exp: decode-sized forwards whose context passes this many tokens select their QSA pools over many blocks a row (the same pools and order as the one-block selection, which is faster at shorter contexts); 0 = never |
 | `router_fp16` | bool | `false` | `ENGINE_DEBUG_ROUTER_FP16` | qwen4_exp: round the router logits to fp16 before the top-k, as the exllamav3 router stores them |
 | `spec_ctrl_log` | bool | `false` | `ENGINE_DEBUG_SPEC_CTRL_LOG` | speculation controller decisions |
 | `draft_per_slot` | bool | `true` | `ENGINE_DEBUG_DRAFT_PER_SLOT` | DFlash2 on GLM: every slot keeps its own drafter context and tap ring, so several slots speculate; false keeps one context that the newest request takes over (A/B; slot 0 only) |
