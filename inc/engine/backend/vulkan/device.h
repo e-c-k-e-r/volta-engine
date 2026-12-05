@@ -49,6 +49,8 @@ void pipeline_destroy( Pipeline* p );
 Pipeline* pipeline_create_bound( const char* spv_path, uint32_t push_bytes, uint32_t buffers, const uint32_t* spec, uint32_t spec_count );
 // VK_KHR_push_descriptor is enabled: pipelines with bound buffers can be created and recorded (also into graphs)
 bool bound_pipelines();
+// The stream is recording a graph capture (commands recorded now run later, with the addresses they hold now)
+bool capturing( stream_t stream );
 
 // Cross-device synchronization without the host (the multi-device collective): a host allocation every device imports as addressable memory
 // (VK_EXT_external_memory_host) and timeline semaphores one device signals and the others wait on (VK_KHR_external_semaphore_fd)

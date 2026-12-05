@@ -1673,6 +1673,11 @@ void scratch_use( stream_t st ) {
 }
 
 bool bound_pipelines() { return ctx().push_descriptor != nullptr; }
+bool capturing( stream_t st ) {
+	ctx();
+	if ( !cur().default_stream ) cur().default_stream = make_stream();
+	return resolve_stream( st )->capture;
+}
 
 bool shared_sync() { return ctx().host_import && ctx().sem_fd; }
 size_t host_import_alignment() { return ctx().host_import_align; }

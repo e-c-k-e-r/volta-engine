@@ -217,6 +217,31 @@ void MoERouter::route_softmax_topk( const pod::TensorView& x, const pod::TensorV
 // arrays (gate codes / scales, up codes / scales, down codes / scales), then the three global-scale arrays
 void MoE::init_device_ptrs( pod::MoELayerWeights& weights, pod::MemoryArena& arena, backend::stream_t stream ) {
 	weights.device_ptrs = nullptr;
+	if ( weights.type == pod::QuantType::TRELLIS ) {
+		// trellis experts: nine pointer arrays, per projection (gate, up, down) the codes, the input sign vectors and the output sign vectors (the layout of the CUDA table)
+		const int E = weights.num_local_experts;
+		std::vector<const void*> ptrs( 9 * static_cast<size_t>( E ) );
+		for ( int e = 0; e < E; ++e ) {
+			const pod::LinearWeight* lw[3] = { &weights.gate[e], &weights.up[e], &weights.down[e] };
+			for ( int p = 0; p < 3; ++p ) {
+				ptrs[( 3 * p ) * E + e] = lw[p]->w0.data;
+				ptrs[( 3 * p + 1 ) * E + e] = lw[p]->w1.data;
+				ptrs[( 3 * p + 2 ) * E + e] = lw[p]->w2.data;
+			}
+		}
+		char* d = static_cast<char*>( engine::core::arena_alloc( arena, ptrs.size() * sizeof( const void* ) ) );
+		backend::memcpy_async( d, ptrs.data(), ptrs.size() * sizeof( const void* ), backend::Copy::H2D, stream );
+		backend::stream_sync( stream );
+		weights.device_ptrs = d;
+		// the device path's scratch at its largest, now: a captured decode graph must not be the call that grows (and syncs) it (MoE::forward)
+		if ( !weights.gate[0].extended() ) {
+			const size_t rmax = static_cast<size_t>( pod::MAX_BATCH ) * weights.top_k;
+			const size_t hb = rmax * weights.gate[0].w0.shape[0] * 16 * sizeof( backend::half_t ), ib = rmax * weights.gate[0].w0.shape[1] * 16 * sizeof( backend::half_t );
+			for ( int slot : { 45, 46, 51, 52 } ) vki::scratch( slot, hb, stream );
+			for ( int slot : { 47, 48, 49, 50 } ) vki::scratch( slot, ib, stream );
+		}
+		return;
+	}
 	if ( weights.type != pod::QuantType::NVFP4 ) return;
 	const int E = weights.num_local_experts;
 	std::vector<const void*> ptrs( 6 * E );
@@ -313,6 +338,57 @@ void MoE::forward( const pod::TensorView& x, const pod::MoELayerWeights& weights
 			vki::Nvfp4MoeParams pd{ vki::dp( tbl ), gs, vki::dp( h ), vki::dp( d_topk_indices ), vki::dp( route_out ), vki::dp( order ), topk, E, start_expert, hidden, inter, act_limit };
 			vki::launch( "nvfp4_moe_down", pd, stream, static_cast<uint32_t>( hidden / 32 ), routes );
 		}
+		vki::MoeCombineParams pc{ vki::dp( route_out ), vki::dp( d_topk_weights ), vki::dp( d_topk_indices ), vki::dp( out.data ), hidden, topk, start_expert, end_expert };
+		vki::launch( "moe_combine_routes", pc, stream, tiles( hidden, 256 ), rows );
+		return;
+	}
+	// TRELLIS experts on the device (decode and verify rows, the plain trellis): every route's expert through the layer's pointer tables, the rotations and products
+	// batched over the routes, no read-back of the routes
+	// (not inside a graph capture: a captured forward with these kernels faults on replay, so the capture falls back to eager runs through the read-back below)
+	if ( weights.type == pod::QuantType::TRELLIS && weights.device_ptrs != nullptr && weights.staged_ptrs == nullptr && rows <= pod::MAX_BATCH && !ref.extended() &&
+		!weights.gate[0].extended() && !weights.down[0].extended() && !backend::vk::capturing( stream ) ) {
+		constexpr float kRScale = 0.08838834764831845f;   // 1 / sqrt( 128 )
+		const int inter = weights.gate[0].w0.shape[1] * 16;
+		ENGINE_ASSERT( hidden % 128 == 0 && inter % 128 == 0, "MoE::forward (Vulkan): trellis experts need hidden and inter multiples of 128" );
+		const size_t routes = static_cast<size_t>( rows ) * topk, rmax = static_cast<size_t>( pod::MAX_BATCH ) * topk;
+		const size_t hb = rmax * hidden * sizeof( backend::half_t ), ib = rmax * inter * sizeof( backend::half_t );
+		backend::half_t* xg = static_cast<backend::half_t*>( vki::scratch( 45, hb, stream ) );
+		backend::half_t* xu = static_cast<backend::half_t*>( vki::scratch( 46, hb, stream ) );
+		backend::half_t* yg = static_cast<backend::half_t*>( vki::scratch( 47, ib, stream ) );
+		backend::half_t* yu = static_cast<backend::half_t*>( vki::scratch( 48, ib, stream ) );
+		backend::half_t* act = static_cast<backend::half_t*>( vki::scratch( 49, ib, stream ) );
+		backend::half_t* rd = static_cast<backend::half_t*>( vki::scratch( 50, ib, stream ) );
+		backend::half_t* yd = static_cast<backend::half_t*>( vki::scratch( 51, hb, stream ) );
+		backend::half_t* route_out = static_cast<backend::half_t*>( vki::scratch( 52, hb, stream ) );
+		const char* tbl = static_cast<const char*>( weights.device_ptrs );
+		auto row = [&]( int r ) { return vki::dp( tbl + static_cast<size_t>( r ) * E * sizeof( const void* ) ); };   // rows: 3 p codes, 3 p + 1 suh, 3 p + 2 svh
+		struct HadP { uint64_t src, dst, pre, post, routes; int cols; float r_scale; int src_div, min_expert, num_local; };
+		struct GemvP { uint64_t codes, x, y, routes; int k, n, cb, volta, min_expert, num_local; };
+		const uint64_t rt = vki::dp( d_topk_indices );
+		auto had = [&]( const void* src, void* dst, uint64_t pre, uint64_t post, int cols, int src_div ) {
+			const HadP h{ vki::dp( src ), vki::dp( dst ), pre, post, rt, cols, kRScale, src_div, start_expert, E };
+			vki::launch( "trellis_moe_had128", h, stream, static_cast<uint32_t>( cols / 128 ), static_cast<uint32_t>( routes ) );
+		};
+		auto gemv = [&]( const pod::LinearWeight& w, int p, const void* x, void* y, int k, int n ) {
+			const char* name = [&] {
+				static thread_local char nm[48];
+				std::snprintf( nm, sizeof( nm ), "trellis_moe_gemv_c%d%s", w.bits, backend::vk::int_dot() ? "_dot" : "" );
+				return nm;
+			}();
+			const GemvP g{ row( 3 * p ), vki::dp( x ), vki::dp( y ), rt, k, n, w.mcg ? 1 : 2, w.volta_tiles ? 1 : 0, start_expert, E };
+			vki::launch( name, g, stream, static_cast<uint32_t>( n / 16 ), static_cast<uint32_t>( routes ) );
+		};
+		had( x.data, xg, row( 1 ), 0, hidden, topk );
+		had( x.data, xu, row( 4 ), 0, hidden, topk );
+		gemv( weights.gate[0], 0, xg, yg, hidden, inter );
+		gemv( weights.up[0], 1, xu, yu, hidden, inter );
+		had( yg, yg, 0, row( 2 ), inter, 0 );
+		had( yu, yu, 0, row( 5 ), inter, 0 );
+		const vki::SwigluParams sp{ vki::dp( yg ), vki::dp( yu ), vki::dp( act ), static_cast<int>( routes * inter ), act_limit, 0 };
+		vki::launch( "swiglu", sp, stream, static_cast<uint32_t>( ( routes * inter + 255 ) / 256 ) );
+		had( act, rd, row( 7 ), 0, inter, 0 );
+		gemv( weights.down[0], 2, rd, yd, inter, hidden );
+		had( yd, route_out, 0, row( 8 ), hidden, 0 );
 		vki::MoeCombineParams pc{ vki::dp( route_out ), vki::dp( d_topk_weights ), vki::dp( d_topk_indices ), vki::dp( out.data ), hidden, topk, start_expert, end_expert };
 		vki::launch( "moe_combine_routes", pc, stream, tiles( hidden, 256 ), rows );
 		return;

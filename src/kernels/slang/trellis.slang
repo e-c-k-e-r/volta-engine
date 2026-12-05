@@ -265,6 +265,100 @@ void trellis_gemv(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uniform 
 	}
 }
 
+// ---- the routed experts on the device (MoE::forward, TRELLIS experts, decode rows): every route's expert through pointer tables, no read-back of the routes. The
+// grid's second axis is the route (token * topk + j); a route whose expert is not in [min_expert, min_expert + num_local) returns without writing (the combine
+// skips it)
+
+struct TrMoeHadParams { half* src; half* dst; half** pre; half** post; int* routes; int cols; float r_scale; int src_div; int min_expert; int num_local; };
+
+// trellis_had128 for the route's expert: pre / post are the layer's tables of the experts' sign vectors (null: none); src row = route / src_div (src_div 0: the route)
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void trellis_moe_had128(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uniform TrMoeHadParams p) {
+	let e = p.routes[gid.y] - p.min_expert;
+	if (e < 0 || e >= p.num_local) return;
+	let j = int(tid.x);
+	let srow = p.src_div > 0 ? int(gid.y) / p.src_div : int(gid.y);
+	let sbase_row = int64_t(srow) * p.cols + int64_t(gid.x) * 128;
+	let dbase = int64_t(gid.y) * p.cols + int64_t(gid.x) * 128;
+	let sbase = int(gid.x) * 128;
+	float v = float(p.src[sbase_row + j]);
+	if (p.pre != nullptr) v = float(half(v * float(p.pre[e][sbase + j])));
+	s_had[j] = v;
+	GroupMemoryBarrierWithGroupSync();
+	for (int h = 1; h < 128; h <<= 1) {
+		let mine = s_had[j];
+		let other = s_had[j ^ h];
+		GroupMemoryBarrierWithGroupSync();
+		s_had[j] = (j & h) != 0 ? other - mine : mine + other;
+		GroupMemoryBarrierWithGroupSync();
+	}
+	var o = float(half(s_had[j] * p.r_scale));
+	if (p.post != nullptr) o = float(half(o * float(p.post[e][sbase + j])));
+	p.dst[dbase + j] = half(o);
+}
+
+struct TrMoeGemvParams { uint** codes; half* x; half* y; int* routes; int k; int n; int cb; int volta; int min_expert; int num_local; };
+
+// trellis_gemv (one row) for the route's expert: x row and y row = the route's
+[shader("compute")]
+[numthreads(TR_THREADS, 1, 1)]
+void trellis_moe_gemv(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uniform TrMoeGemvParams p) {
+	let e = p.routes[gid.y] - p.min_expert;
+	if (e < 0 || e >= p.num_local) return;
+	uint* codes = p.codes[e];
+	half* xr = p.x + int64_t(gid.y) * p.k;
+	let t = int(tid.x);
+	let lane = t & 31;
+	let warp = t >> 5;
+	let nt = int(gid.x);
+	let n_tiles = p.n / 16;
+	let k_tiles = p.k / 16;
+	float acc[TR_ROWS][2];
+	[ForceUnroll]
+	for (int r = 0; r < TR_ROWS; ++r) { acc[r][0] = 0.0f; acc[r][1] = 0.0f; }
+	for (int kt0 = TR_UNROLL * warp; kt0 < k_tiles; kt0 += TR_UNROLL * TR_WARPS) {
+		TrWords tw[TR_UNROLL];
+		[ForceUnroll]
+		for (int u = 0; u < TR_UNROLL; ++u) {
+			let ti = int64_t(min(kt0 + u, k_tiles - 1)) * n_tiles + nt;
+			tw[u] = tr_words(codes, ti * TILE_WORDS, lane);
+		}
+		[ForceUnroll]
+		for (int u = 0; u < TR_UNROLL; ++u) {
+			if (kt0 + u < k_tiles) {
+				half2 v[4];
+				tr_decode(tw[u], p.cb, v);
+				tr_accumulate(xr, p.k, 1, kt0 + u, lane, p.volta, v, acc);
+			}
+		}
+	}
+	[ForceUnroll]
+	for (int r = 0; r < TR_ROWS; ++r) {
+		s_tr[((warp * 32 + lane) * TR_ROWS + r) * 2] = acc[r][0];
+		s_tr[((warp * 32 + lane) * TR_ROWS + r) * 2 + 1] = acc[r][1];
+	}
+	GroupMemoryBarrierWithGroupSync();
+	if (t < 16) {
+		let col = t & 15;
+		float sum = 0.0f;
+		[ForceUnroll]
+		for (int w = 0; w < TR_WARPS; ++w) {
+			if (p.volta != 0) {
+				let lb = 16 * ((col >> 2) & 1) + 4 * (col >> 3) + (col & 3);
+				sum += s_tr[((w * 32 + lb) * TR_ROWS) * 2] + s_tr[((w * 32 + lb + 8) * TR_ROWS) * 2];
+			}
+			else {
+				let lb = 8 * ((col & 7) >> 1) + 4 * (col & 1);
+				let slot = col >> 3;
+				[ForceUnroll]
+				for (int u = 0; u < 4; ++u) sum += s_tr[((w * 32 + lb + u) * TR_ROWS) * 2 + slot];
+			}
+		}
+		p.y[int64_t(gid.y) * p.n + nt * 16 + col] = half(sum);
+	}
+}
+
 // ---- the matmul's split-K partials (FP32 slabs of n values) summed in order into the FP16 product
 
 struct TrSplitSumParams { half* out_; float* parts; int64_t n; int splits; };

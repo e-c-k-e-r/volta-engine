@@ -39,8 +39,16 @@ void* scratch( int slot, size_t bytes, stream_t stream ) {
 	Slot& s = slots[slot];
 	if ( bytes > s.bytes ) {
 		if ( s.p ) {
-			stream_sync( stream );   // recorded commands may reference the old buffer
-			device_free( s.p );
+			if ( vk::capturing( stream ) ) {
+				// a graph being captured: the commands it recorded before this call hold the old buffer's address and run later, so it is not freed (each of those
+				// commands uses the slot on its own, the later ones the new buffer); the graphs keep it alive for the run
+				static std::vector<void*> retired;
+				retired.push_back( s.p );
+			}
+			else {
+				stream_sync( stream );   // recorded commands may reference the old buffer
+				device_free( s.p );
+			}
 		}
 		s.p = device_malloc( bytes );
 		s.bytes = bytes;

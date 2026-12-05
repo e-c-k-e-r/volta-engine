@@ -94,7 +94,7 @@ if(ENGINE_BACKEND STREQUAL "VULKAN")
 		list(APPEND VK_FLASH_SPV ${sout})
 	endforeach()
 	# EXL3 trellis linear (src/kernels/slang/trellis.slang): the rotation once, the GEMV and the dequantization once per width code
-	foreach(entry trellis_had128 trellis_split_sum)
+	foreach(entry trellis_had128 trellis_split_sum trellis_moe_had128)
 		set(sout ${SLANG_OUT}/${entry}.spv)
 		add_custom_command(OUTPUT ${sout}
 			COMMAND ${SLANGC} ${PROJECT_SOURCE_DIR}/src/kernels/slang/trellis.slang -target spirv -stage compute -entry ${entry} -DENGINE_TARGET_CPU=0 -o ${sout}
@@ -130,6 +130,22 @@ if(ENGINE_BACKEND STREQUAL "VULKAN")
 					list(APPEND VK_FLASH_SPV ${sout})
 				endforeach()
 			endforeach()
+		endforeach()
+	endforeach()
+	# the routed experts of a MoE layer on the device: one row a route (trellis_moe_gemv, up to the extended trellis none), per width code
+	foreach(code 1 2 3 4 5 6 7 8 9 10 11)
+		foreach(dot 0 1)
+			set(suffix "")
+			if(dot)
+				set(suffix "_dot")
+			endif()
+			set(sout ${SLANG_OUT}/trellis_moe_gemv_c${code}${suffix}.spv)
+			add_custom_command(OUTPUT ${sout}
+				COMMAND ${SLANGC} ${PROJECT_SOURCE_DIR}/src/kernels/slang/trellis.slang -target spirv -stage compute -entry trellis_moe_gemv -DENGINE_TARGET_CPU=0 -DTR_CODE=${code}
+					-DTR_GEMV_ROWS=1 -DTR_UNROLL=4 -DTR_THREADS=256 -DTR_DOT=${dot} -DTR_EXT=0 -o ${sout}
+				DEPENDS ${PROJECT_SOURCE_DIR}/src/kernels/slang/trellis.slang
+				COMMENT "slangc trellis_moe_gemv (code ${code}${suffix}) -> spirv")
+			list(APPEND VK_FLASH_SPV ${sout})
 		endforeach()
 	endforeach()
 	# vall-e TTS and NeMo codec operators (src/kernels/slang/tts.slang)
