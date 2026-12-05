@@ -28,6 +28,7 @@
 #include <map>
 #include <mutex>
 #include "engine/modules/linear.h"
+#include "engine/modules/trellis.h"
 #if ENGINE_BACKEND_CUDA
 #include "trellis_context.h"
 #endif
@@ -133,6 +134,21 @@ bool check_layout( const char* model_dir, Qwen4ExpConfig& c, bool log ) {
 
 // The router kernel reads the gate as [hidden, experts]; the checkpoint stores [experts, hidden]. rows (not null): also the stored layout,
 // [experts, hidden], for router_dump's logits GEMM (out = x w^T)
+// 2 to 4 EXL3 projections of the same input in one launch (the int8 GEMV over their columns together) at one or two rows, when they are of one width, codebook and tile
+// order: false when they do not qualify, nothing launched (the caller runs them one by one)
+bool trellis_multi( const pod::TensorView& x, int n, const pod::LinearWeight* const* w, pod::TensorView* const* out, backend::stream_t stream ) {
+	if ( x.ndim < 2 || x.shape[0] > 2 ) return false;
+	pod::TensorView tr[4], su[4], sv[4], in[4];
+	for ( int i = 0; i < n; ++i ) {
+		if ( w[i]->type != pod::QuantType::TRELLIS || w[i]->extended() || w[i]->bits != w[0]->bits || w[i]->mcg != w[0]->mcg || w[i]->volta_tiles != w[0]->volta_tiles ) return false;
+		in[i] = x;
+		tr[i] = w[i]->w0;
+		su[i] = w[i]->w1;
+		sv[i] = w[i]->w2;
+	}
+	return engine::modules::trellis_forward_multi( in, n, tr, su, sv, out, w[0]->bits, w[0]->mcg, !w[0]->mcg, stream, w[0]->volta_tiles );
+}
+
 pod::TensorView load_router_transposed( engine::loader::SafeTensorsRepo& repo, const char* name, pod::MemoryArena& arena, pod::TensorView* rows = nullptr ) {
 	int shard_idx = -1;
 	const auto* meta = repo.find( name, &shard_idx );
@@ -1381,12 +1397,19 @@ void Qwen4ExpPipeline::attention_forward( const Qwen4ExpLayerWeights& lw, int at
 		dump_qsa( attn_idx, m, sx );
 		replay_qsa( attn_idx, m, sx );
 	}
-	engine::modules::Linear::forward( mixed_, lw.k_proj, k_buf_, sk );
+	// not overlapped (the trellis projections share a workspace): k, v and q of the normed input in one launch at decode rows
+	bool fused3 = false;
+	if ( !overlap && !lora_ ) {
+		const pod::LinearWeight* ws[3] = { &lw.k_proj, &lw.v_proj, &lw.q_proj };
+		pod::TensorView* outs[3] = { &k_buf_, &v_buf_, &q_gate_buf_ };
+		fused3 = trellis_multi( mixed_, 3, ws, outs, stream );
+	}
+	if ( !fused3 ) engine::modules::Linear::forward( mixed_, lw.k_proj, k_buf_, sk );
 	if ( lora_ ) lora_site( lora_->k, mixed_.data, k_buf_.data, m, sk, true );
 	engine::modules::RMSNorm::forward_heads( k_buf_, lw.k_norm, kv_heads_, hd, config_.rms_norm_eps, 1.0f, sk );
-	engine::modules::Linear::forward( mixed_, lw.v_proj, v_buf_, sk );
+	if ( !fused3 ) engine::modules::Linear::forward( mixed_, lw.v_proj, v_buf_, sk );
 	if ( lora_ ) lora_site( lora_->v, mixed_.data, v_buf_.data, m, sk, true );
-	engine::modules::Linear::forward( mixed_, lw.q_proj, q_gate_buf_, stream );
+	if ( !fused3 ) engine::modules::Linear::forward( mixed_, lw.q_proj, q_gate_buf_, stream );
 	if ( lora_ ) lora_site( lora_->q, mixed_.data, q_gate_buf_.data, m, stream, false );
 	engine::modules::Attention::unpack_q_gate( q_gate_buf_, q_buf_, gate_attn_buf_, q_heads_, hd, stream );
 	engine::modules::RMSNorm::forward_heads( q_buf_, lw.q_norm, q_heads_, hd, config_.rms_norm_eps, 1.0f, stream );
@@ -1417,12 +1440,19 @@ void Qwen4ExpPipeline::gdn_forward( const Qwen4ExpLayerWeights& lw, int linear_i
 	const bool overlap = overlap_on && side_stream_ != nullptr && m <= pod::MAX_BATCH && !lw.in_proj_z.shares_workspace() && !lw.in_proj_qkv.shares_workspace();
 	backend::stream_t sk = overlap ? side_stream_ : stream;
 	if ( overlap ) backend::stream_fork( stream, sk );
-	engine::modules::Linear::forward( mixed_, lw.in_proj_z, z_buf_, sk );
+	// not overlapped (the trellis projections share a workspace): z and qkv of the normed input in one launch at decode rows
+	bool fused2 = false;
+	if ( !overlap && !lora_ ) {
+		const pod::LinearWeight* ws[2] = { &lw.in_proj_z, &lw.in_proj_qkv };
+		pod::TensorView* outs[2] = { &z_buf_, &qkv_buf_ };
+		fused2 = trellis_multi( mixed_, 2, ws, outs, stream );
+	}
+	if ( !fused2 ) engine::modules::Linear::forward( mixed_, lw.in_proj_z, z_buf_, sk );
 	if ( lora_ ) lora_site( lora_->z, mixed_.data, z_buf_.data, m, sk, true );
 	pod::TensorView gate_rows = pod::make_tensor_2d( gdn_gate_.ptr<float>(), pod::DType::FP32, m, v_heads );
 	pod::TensorView beta_rows = pod::make_tensor_2d( gdn_beta_.ptr<float>(), pod::DType::FP32, m, v_heads );
 	engine::modules::GDN::project_gates( mixed_, lora_ && lora_->in_a.data ? lora_->in_a : lw.in_proj_a, lora_ && lora_->in_b.data ? lora_->in_b : lw.in_proj_b, lw.A_log, lw.dt_bias, gate_rows, beta_rows, v_heads, config_.hidden_size, sk, m );
-	engine::modules::Linear::forward( mixed_, lw.in_proj_qkv, qkv_buf_, stream );
+	if ( !fused2 ) engine::modules::Linear::forward( mixed_, lw.in_proj_qkv, qkv_buf_, stream );
 	if ( lora_ ) lora_site( lora_->qkv, mixed_.data, qkv_buf_.data, m, stream, false );
 
 	float* hist = state_.conv_history + static_cast<size_t>( linear_idx ) * channels * 3;
@@ -1586,8 +1616,17 @@ void Qwen4ExpPipeline::moe_forward( const Qwen4ExpLayerWeights& lw, int m, backe
 	backend::stream_t sh_stream = overlap ? side_stream_ : stream;
 	if ( overlap ) backend::stream_fork( stream, sh_stream );
 	if ( rank_ == 0 ) {
-		engine::modules::Linear::forward( mixed_, lw.shared_gate, sh_gate_buf_, sh_stream );
-		engine::modules::Linear::forward( mixed_, lw.shared_up, sh_up_buf_, sh_stream );
+		// one launch for gate and up (on the side stream beside the routed experts when it overlaps: the fused MoE kernels use no trellis workspace)
+		bool fused_sh = false;
+		if ( !lora_ ) {
+			const pod::LinearWeight* ws[2] = { &lw.shared_gate, &lw.shared_up };
+			pod::TensorView* outs[2] = { &sh_gate_buf_, &sh_up_buf_ };
+			fused_sh = trellis_multi( mixed_, 2, ws, outs, sh_stream );
+		}
+		if ( !fused_sh ) {
+			engine::modules::Linear::forward( mixed_, lw.shared_gate, sh_gate_buf_, sh_stream );
+			engine::modules::Linear::forward( mixed_, lw.shared_up, sh_up_buf_, sh_stream );
+		}
 		if ( lora_ ) {
 			lora_site( lora_->sh_gate, mixed_.data, sh_gate_buf_.data, m, sh_stream, true );
 			lora_site( lora_->sh_up, mixed_.data, sh_up_buf_.data, m, sh_stream, true );
