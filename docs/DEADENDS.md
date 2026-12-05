@@ -105,6 +105,15 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
   (register pressure, every phase slower, +25%). What did pay: one int8 launch over the projections that share an input (GDN z and qkv,
   attention k / v / q; decode 8.89 -> 8.24 ms at TP=4). At two rows the tensor-core GEMV stays the faster choice, merged or not.
 
+* **Qwen4-35B-A3B verify blocks (2-16 rows), 2026-12-05.** After the gated residual's split-K gate was opened to its width (d5dd1c1):
+  - The router's 16-rows-a-block logits kernel for 2-16 rows: level or slower (bench_router Q4=1: 16 rows 19.1 against 17.2 us a layer; Flash-Next
+    21.2 against 19.5). The router weights (1-2 MB a layer) stay in L2, so the per-row re-reads cost little.
+  - The gated residual on the tensor cores at verify rows (the prefill path's hi / lo FP16 GEMM pairs at the call's rows, test_gr_decode's third
+    timing pass): 61-69 us a mix at 1-16 rows against 23-51 us for the streaming and split-K kernels; the generic GEMM's small-row cost and seven
+    launches a mix.
+  - More blocks for the split-K kernels at Qwen4's 64 slices (outputs split over 2-3 blocks a slice; the up-mix at one channel pair a thread,
+    256 blocks): level or slower (16 rows 53 / 60 against 51 us). They are not occupancy-bound.
+
 ## Prefill and multi-GPU balance
 
 * **Rotating Flash-Next's shared expert over the ranks in prefill:** rank imbalance halved, prefill +0.4% (within noise). A layer's
