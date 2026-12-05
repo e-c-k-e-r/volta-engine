@@ -7,7 +7,7 @@
 namespace engine::modules {
 
 // No host-memory tier on this backend: every expert is resident (the models ask before they decide how to place the expert codes)
-double ExpertTier::resident_fraction() {
+__attribute__(( weak )) double ExpertTier::resident_fraction() {
 	return 1.0;
 }
 

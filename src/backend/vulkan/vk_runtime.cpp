@@ -1100,11 +1100,58 @@ void memset_sync( void* dst, int value, size_t bytes ) {
 	stream_sync( nullptr );
 }
 
-void* host_alloc_pinned( size_t bytes, Pin mode ) {
-	if ( mode != Pin::Default ) return nullptr; // device-visible mapped host memory not implemented
-	return std::malloc( bytes );
+// Pin::Mapped: page-aligned host memory imported as a storage buffer with a device address (VK_EXT_external_memory_host), so shaders read it in place over the
+// link. The pointer returned is that device address (the one kernels, copies and the loaders take, as for every device buffer); the host's own pointer is kept
+// beside it, a host dereference of the returned pointer is not valid. Null when the device cannot import host memory
+namespace {
+std::mutex g_imported_mu;
+std::map<uint64_t, void*> g_imported;   // device address -> the malloc'd host pointer behind it
 }
-void host_free_pinned( void* p ) { std::free( p ); }
+void* host_alloc_pinned( size_t bytes, Pin mode ) {
+	if ( mode == Pin::Default ) return std::malloc( bytes );
+	if ( mode != Pin::Mapped ) return nullptr;
+	const size_t align = vk::host_import_alignment();
+	if ( align == 0 ) return nullptr;
+	const size_t rounded = ( bytes + align - 1 ) / align * align;
+	void* host = std::aligned_alloc( align, rounded );
+	if ( host == nullptr ) return nullptr;
+	void* va = vk::import_host_memory( host, rounded );
+	if ( va == nullptr ) {
+		std::free( host );
+		return nullptr;
+	}
+	std::lock_guard<std::mutex> lk( g_imported_mu );
+	g_imported[reinterpret_cast<uint64_t>( va )] = host;
+	return va;
+}
+void host_free_pinned( void* p ) {
+	void* host = nullptr;
+	{
+		std::lock_guard<std::mutex> lk( g_imported_mu );
+		auto it = g_imported.find( reinterpret_cast<uint64_t>( p ) );
+		if ( it != g_imported.end() ) {
+			host = it->second;
+			g_imported.erase( it );
+		}
+	}
+	if ( host == nullptr ) {
+		std::free( p );
+		return;
+	}
+	Alloc a{};
+	{
+		std::lock_guard<std::mutex> lk( cur().mu );
+		auto it = cur().allocs.find( reinterpret_cast<uint64_t>( p ) );
+		if ( it != cur().allocs.end() ) {
+			a = it->second;
+			cur().allocs.erase( it );   // not counted in `allocated`: host memory
+		}
+	}
+	{ std::lock_guard<std::mutex> qlk( queue_mutex( cur() ) ); vkQueueWaitIdle( cur().queue ); }
+	if ( a.buffer != VK_NULL_HANDLE ) vkDestroyBuffer( cur().device, a.buffer, nullptr );
+	if ( a.memory != VK_NULL_HANDLE ) vkFreeMemory( cur().device, a.memory, nullptr );
+	std::free( host );
+}
 
 bool last_error_ok() { return true; }
 void check_last_error() {}
