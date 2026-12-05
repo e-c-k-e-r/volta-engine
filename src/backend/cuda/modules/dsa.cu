@@ -180,6 +180,89 @@ void score_kernel( const half* __restrict__ q_idx, const half* __restrict__ w, c
 	}
 }
 
+// score_kernel for G = 4 rows a block: a key tile read once serves the 4 rows (score_kernel reads every key once per row), each row's two head
+// fragments through the same m16n16k16 MMAs in the same k order and the same epilogue, so every score is bit-identical to score_kernel's.
+// Grid (row groups, tiles); rows of a group from different slots (joint verify blocks) take one pass per slot
+__global__ __launch_bounds__( 128 )
+void score_rows_kernel( const half* __restrict__ q_idx, const half* __restrict__ w, const half* __restrict__ pool_plane, half* __restrict__ scores,
+	int score_stride, int layer, int max_seq, const pod::BatchRows* __restrict__ rows, int nrows, size_t pool_slot_stride, pod::KVPages pg ) {
+	constexpr int G = 4;
+	__shared__ __align__( 32 ) half sq[G * H * D];   // 32 KB
+	__shared__ __align__( 32 ) float sl[4][H * 16];
+	__shared__ float sw[G][H];
+	__shared__ int s_bound[G], s_slot[G];
+	const int r0 = blockIdx.x * G;
+	const int tile = pg.ranks > 0 ? static_cast<int>( blockIdx.y ) * pg.ranks + pg.rank : static_cast<int>( blockIdx.y );
+	if ( threadIdx.x < G ) {
+		const int r = r0 + threadIdx.x;
+		const int bound = r < nrows ? ( rows->pos[r] + 1 ) / P : 0;
+		s_bound[threadIdx.x] = bound > DSA::SEL_POOLS && tile * 128 < bound ? bound : 0;   // 0: nothing to score here
+		s_slot[threadIdx.x] = r < nrows ? rows->slot[r] : -1;
+	}
+	__syncthreads();
+	if ( s_bound[0] == 0 && s_bound[1] == 0 && s_bound[2] == 0 && s_bound[3] == 0 ) return;
+	const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+	for ( int i = threadIdx.x; i < G * H * D / 8; i += 128 ) {
+		const int rr = i / ( H * D / 8 );
+		uint4 v = make_uint4( 0u, 0u, 0u, 0u );
+		if ( s_bound[rr] > 0 ) v = reinterpret_cast<const uint4*>( q_idx + static_cast<size_t>( r0 ) * H * D )[i];
+		reinterpret_cast<uint4*>( sq )[i] = v;
+	}
+	for ( int i = threadIdx.x; i < G * H; i += 128 ) {
+		const int rr = i / H;
+		sw[rr][i % H] = s_bound[rr] > 0 ? __half2float( w[static_cast<size_t>( r0 + rr ) * H + i % H] ) : 0.0f;
+	}
+	__syncthreads();
+	const int col0 = pg.ranks > 0 ? static_cast<int>( blockIdx.y ) * 128 - tile * 128 : 0;   // score column of pool p: col0 + p
+	for ( int si = 0; si < G; ++si ) {
+		if ( s_bound[si] == 0 ) continue;
+		const int slot = s_slot[si];
+		bool first = true;   // one pass per distinct slot among the group's rows
+		for ( int sj = 0; sj < si; ++sj ) first = first && !( s_bound[sj] > 0 && s_slot[sj] == slot );
+		if ( !first ) continue;
+		int bmax = 0;
+		for ( int rr = 0; rr < G; ++rr ) if ( s_bound[rr] > 0 && s_slot[rr] == slot ) bmax = max( bmax, s_bound[rr] );
+		const half* keys = pg.ranks > 0 ? pool_plane + static_cast<size_t>( layer ) * ( pg.shard_pool_tokens / P ) * D
+		                 : pg.table ? pool_plane + static_cast<size_t>( layer ) * ( pg.pool_tokens / P ) * D
+		                            : pool_plane + static_cast<size_t>( slot ) * pool_slot_stride + static_cast<size_t>( layer ) * ( max_seq / P ) * D;
+		for ( int c = 0; c < 2; ++c ) {
+			const int p0 = tile * 128 + ( warp * 2 + c ) * 16;
+			if ( p0 >= bmax ) break;
+			const half* kt = keys + ( pg.ranks > 0 ? shard_token( pg, slot, p0 * P ) / P : pg.table ? pg.token( slot, p0 * P ) / P : static_cast<size_t>( p0 ) ) * D;
+			wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[G][2];
+			#pragma unroll
+			for ( int rr = 0; rr < G; ++rr ) { wmma::fill_fragment( acc[rr][0], 0.0f ); wmma::fill_fragment( acc[rr][1], 0.0f ); }
+			#pragma unroll
+			for ( int k = 0; k < D; k += 16 ) {
+				wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> fb;
+				wmma::load_matrix_sync( fb, kt + k, D );
+				#pragma unroll
+				for ( int rr = 0; rr < G; ++rr ) {
+					wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa;
+					wmma::load_matrix_sync( fa, sq + rr * H * D + k, D );
+					wmma::mma_sync( acc[rr][0], fa, fb, acc[rr][0] );
+					wmma::load_matrix_sync( fa, sq + rr * H * D + 16 * D + k, D );
+					wmma::mma_sync( acc[rr][1], fa, fb, acc[rr][1] );
+				}
+			}
+			#pragma unroll
+			for ( int rr = 0; rr < G; ++rr ) {
+				wmma::store_matrix_sync( sl[warp], acc[rr][0], 16, wmma::mem_row_major );
+				wmma::store_matrix_sync( sl[warp] + 16 * 16, acc[rr][1], 16, wmma::mem_row_major );
+				__syncwarp();
+				const int pl = lane & 15, h0 = ( lane >> 4 ) * 16;
+				float a = 0.0f;
+				#pragma unroll
+				for ( int h = 0; h < 16; ++h ) a = fmaf( fmaxf( sl[warp][( h0 + h ) * 16 + pl], 0.0f ), sw[rr][h0 + h], a );
+				a += __shfl_xor_sync( 0xffffffffu, a, 16 );
+				if ( lane < 16 && s_bound[rr] > 0 && s_slot[rr] == slot && p0 + pl < s_bound[rr] )
+					scores[static_cast<size_t>( r0 + rr ) * score_stride + col0 + p0 + pl] = __float2half_rn( a * rsqrtf( static_cast<float>( D * H ) ) );
+				__syncwarp();
+			}
+		}
+	}
+}
+
 __device__ __forceinline__ unsigned score_key( half s ) {
 	const unsigned b = __half_as_ushort( s );
 	return ( b & 0x8000u ) ? ( ~b & 0xFFFFu ) : ( b | 0x8000u );
@@ -605,7 +688,15 @@ void DSA::score( const half* q_idx, const half* w, const half* pool_plane, half*
 	ENGINE_ASSERT( pages.ranks == 0 || ( pages.shift == 9 && score_stride >= shard_score_stride( max_seq, pages.ranks ) ),
 		"DSA score: kv_shard needs pages of 512 tokens (a 128-pool tile per page) and the rank's score columns" );
 	const int tiles = ( max_seq / P + 127 ) / 128;
-	score_kernel<<<dim3( rows, pages.ranks > 0 ? ( tiles + pages.ranks - 1 ) / pages.ranks : tiles ), dim3( 128 ), 0, stream>>>( q_idx, w, pool_plane, scores,
+	const int ytiles = pages.ranks > 0 ? ( tiles + pages.ranks - 1 ) / pages.ranks : tiles;
+	// several rows: four to a block, each key tile read once for them (bit-identical scores; bench_qsa BENCH_DSA=1: a 512-row chunk at 32K
+	// 3.49 -> 2.76 ms, at 512K 47.2 -> 43.9 ms a layer, where the MMAs and the head-sum epilogue bound it)
+	if ( rows > 1 ) {
+		score_rows_kernel<<<dim3( ( rows + 3 ) / 4, ytiles ), dim3( 128 ), 0, stream>>>( q_idx, w, pool_plane, scores, score_stride, layer, max_seq, d_rows, rows,
+			pool_slot_stride, pages );
+		return;
+	}
+	score_kernel<<<dim3( rows, ytiles ), dim3( 128 ), 0, stream>>>( q_idx, w, pool_plane, scores,
 		score_stride, layer, max_seq, d_rows, pool_slot_stride, pages );
 }
 

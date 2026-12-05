@@ -2,6 +2,8 @@
 // synthetic queries and pools for one slot and one layer, for a decode row (1), a verify block (8) and a prefill chunk (512 rows, positions
 // ending at the context), at each context length; also how far the two scorers' scores lie apart and how many rows select different pools.
 // The per-layer times multiply by the model's full-attention layers (Qwen4-35B-A3B 10, Flash-Next 12) for a step.
+// BENCH_DSA=1: GLM's DSA::score instead (32 heads with per-head weights, one row a block), unsharded; kv_shard scores a quarter of the pools
+// a rank.
 //   bench_qsa [context ...]   (default 32768 131072 262144 1048576)
 #include "engine/core/batch.h"
 #include "engine/modules/dsa.h"
@@ -29,6 +31,67 @@ int main( int argc, char** argv ) {
 	std::mt19937 rng( 3 );
 	std::normal_distribution<float> nd( 0.0f, 1.0f );
 	const int iters = std::getenv( "BENCH_ITERS" ) ? std::atoi( std::getenv( "BENCH_ITERS" ) ) : 20;
+	if ( std::getenv( "BENCH_DSA" ) && std::atoi( std::getenv( "BENCH_DSA" ) ) ) {
+		std::printf( "%10s %6s %14s %10s\n", "context", "rows", "DSA score us", "select us" );
+		for ( const int ctx : ctxs ) {
+			const int max_pools = ctx / DSA::POOL;
+			std::vector<__half> pools( static_cast<size_t>( max_pools ) * DSA::DIM );
+			for ( auto& v : pools ) v = __float2half( nd( rng ) );
+			__half* d_pools = nullptr;
+			CUDA_CHECK( cudaMalloc( &d_pools, pools.size() * sizeof( __half ) ) );
+			CUDA_CHECK( cudaMemcpy( d_pools, pools.data(), pools.size() * sizeof( __half ), cudaMemcpyHostToDevice ) );
+			for ( const int rows : { 1, 8, 512 } ) {
+				std::vector<__half> q( static_cast<size_t>( rows ) * DSA::HEADS * DSA::DIM ), w( static_cast<size_t>( rows ) * DSA::HEADS );
+				for ( auto& v : q ) v = __float2half( nd( rng ) );
+				for ( auto& v : w ) v = __float2half( nd( rng ) );
+				pod::BatchRows br;
+				br.count = rows;
+				for ( int r = 0; r < rows; ++r ) { br.slot[r] = 0; br.pos[r] = ctx - rows + r; }
+				__half *d_q = nullptr, *d_w = nullptr, *d_scores = nullptr;
+				int *d_idx = nullptr, *d_nkeys = nullptr;
+				pod::BatchRows* d_rows = nullptr;
+				CUDA_CHECK( cudaMalloc( &d_q, q.size() * sizeof( __half ) ) );
+				CUDA_CHECK( cudaMemcpy( d_q, q.data(), q.size() * sizeof( __half ), cudaMemcpyHostToDevice ) );
+				CUDA_CHECK( cudaMalloc( &d_w, w.size() * sizeof( __half ) ) );
+				CUDA_CHECK( cudaMemcpy( d_w, w.data(), w.size() * sizeof( __half ), cudaMemcpyHostToDevice ) );
+				CUDA_CHECK( cudaMalloc( &d_scores, static_cast<size_t>( rows ) * max_pools * sizeof( __half ) ) );
+				CUDA_CHECK( cudaMalloc( &d_idx, static_cast<size_t>( rows ) * DSA::KPAD * sizeof( int ) ) );
+				CUDA_CHECK( cudaMalloc( &d_nkeys, rows * sizeof( int ) ) );
+				CUDA_CHECK( cudaMalloc( &d_rows, sizeof( pod::BatchRows ) ) );
+				CUDA_CHECK( cudaMemcpy( d_rows, &br, br.upload_bytes(), cudaMemcpyHostToDevice ) );
+				cudaEvent_t e0, e1;
+				CUDA_CHECK( cudaEventCreate( &e0 ) );
+				CUDA_CHECK( cudaEventCreate( &e1 ) );
+				auto time = [&]( auto&& fn ) {
+					for ( int i = 0; i < 3; ++i ) fn();
+					CUDA_CHECK( cudaEventRecord( e0, stream ) );
+					for ( int i = 0; i < iters; ++i ) fn();
+					CUDA_CHECK( cudaEventRecord( e1, stream ) );
+					CUDA_CHECK( cudaEventSynchronize( e1 ) );
+					float ms = 0.0f;
+					CUDA_CHECK( cudaEventElapsedTime( &ms, e0, e1 ) );
+					return 1000.0 * ms / iters;
+				};
+				const double ts = time( [&]() {
+					DSA::score( reinterpret_cast<const engine::backend::half_t*>( d_q ), reinterpret_cast<const engine::backend::half_t*>( d_w ),
+						reinterpret_cast<const engine::backend::half_t*>( d_pools ), reinterpret_cast<engine::backend::half_t*>( d_scores ), max_pools, 0, ctx, rows, d_rows,
+						static_cast<size_t>( max_pools ) * DSA::DIM, stream );
+				} );
+				const double tl = time( [&]() { DSA::select( reinterpret_cast<const engine::backend::half_t*>( d_scores ), max_pools, d_idx, d_nkeys, rows, d_rows, stream ); } );
+				// a hash of every row's visible scores, to compare runs (builds, kernels) bit for bit
+				std::vector<unsigned short> hs( static_cast<size_t>( rows ) * max_pools );
+				CUDA_CHECK( cudaMemcpy( hs.data(), d_scores, hs.size() * sizeof( unsigned short ), cudaMemcpyDeviceToHost ) );
+				unsigned long long hash = 1469598103934665603ull;
+				for ( int r = 0; r < rows; ++r )
+					for ( int p = 0; p < ( br.pos[r] + 1 ) / DSA::POOL; ++p ) { hash ^= hs[static_cast<size_t>( r ) * max_pools + p]; hash *= 1099511628211ull; }
+				std::printf( "%10d %6d %14.1f %10.1f   scores %016llx\n", ctx, rows, ts, tl, hash );
+				CUDA_CHECK( cudaFree( d_q ) ); CUDA_CHECK( cudaFree( d_w ) ); CUDA_CHECK( cudaFree( d_scores ) );
+				CUDA_CHECK( cudaFree( d_idx ) ); CUDA_CHECK( cudaFree( d_nkeys ) ); CUDA_CHECK( cudaFree( d_rows ) );
+			}
+			CUDA_CHECK( cudaFree( d_pools ) );
+		}
+		return 0;
+	}
 	std::printf( "%10s %6s %10s %12s %10s %14s %9s %15s %12s\n", "context", "rows", "score us", "score_tc us", "select us", "select_wide us", "max |d|",
 		"rows differing", "wide == sel" );
 	for ( const int ctx : ctxs ) {
