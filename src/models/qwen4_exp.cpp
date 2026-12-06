@@ -1342,19 +1342,25 @@ void Qwen4ExpPipeline::gr_mix( const Qwen4ExpGatedResidual& g, bool with_post, i
 		using half_t = backend::half_t;
 		static const bool hilo = runtime::options().gr_hilo;
 		const int H = config_.hidden_size, hc = config_.hc_mult, flat = hc * H, rank = config_.hc_rank;
-		GR::norm( streams_.ptr<float>(), g.norm.ptr<const half_t>(), gr_scratch_, gr16_hi_.ptr<half_t>(), hilo ? gr16_lo_.ptr<half_t>() : nullptr, m, H, hc, config_.rms_norm_eps,
-			apply_pending_ ? post_ : nullptr, apply_pending_ ? y_.ptr<const half_t>() : nullptr, stream );
+		// row ownership: this rank's rows [own0_, own1_) only, the GEMMs at a fixed capacity of a rank's share of MAX_ROWS, then the mixed rows gathered
+		const int r0 = row_own_ ? own0_ : 0, mr = row_own_ ? own1_ - own0_ : m, cap = row_own_ ? ( ( pod::MAX_ROWS + tp_ - 1 ) / tp_ + 15 ) / 16 * 16 : gemm_rows( m );
+		GR::norm( streams_.ptr<float>() + static_cast<size_t>( r0 ) * hc * H, g.norm.ptr<const half_t>(), gr_scratch_, gr16_hi_.ptr<half_t>(), hilo ? gr16_lo_.ptr<half_t>() : nullptr,
+			mr, H, hc, config_.rms_norm_eps, apply_pending_ ? post_ + static_cast<size_t>( r0 ) * hc : nullptr,
+			apply_pending_ ? y_.ptr<const half_t>() + static_cast<size_t>( r0 ) * H : nullptr, stream );
 		apply_pending_ = false;
 		const half_t* wd = g.down_lw.w0.ptr<const half_t>();
 		const half_t* wu = g.up_lw.w0.ptr<const half_t>();
-		GR::gemm_f32( gr16_hi_.ptr<const half_t>(), wd, gr16_z_.ptr<float>(), gemm_rows( m ), rank + 8, flat, false, stream );
-		if ( hilo ) GR::gemm_f32( gr16_lo_.ptr<const half_t>(), wd, gr16_z_.ptr<float>(), gemm_rows( m ), rank + 8, flat, true, stream );
-		GR::gate_act( gr16_z_.ptr<const float>(), rank + 8, gr16_thi_.ptr<half_t>(), hilo ? gr16_tlo_.ptr<half_t>() : nullptr, post_, m, rank, hc, true, stream );
-		GR::gemm_f32( gr16_thi_.ptr<const half_t>(), wu, gr16_u_.ptr<float>(), gemm_rows( m ), flat, rank, false, stream );
-		if ( hilo ) GR::gemm_f32( gr16_tlo_.ptr<const half_t>(), wu, gr16_u_.ptr<float>(), gemm_rows( m ), flat, rank, true, stream );
-		GR::up_epilogue( gr16_u_.ptr<const float>(), gr_scratch_, mixed_.ptr<half_t>(), m, H, hc, stream );
+		GR::gemm_f32( gr16_hi_.ptr<const half_t>(), wd, gr16_z_.ptr<float>(), cap, rank + 8, flat, false, stream );
+		if ( hilo ) GR::gemm_f32( gr16_lo_.ptr<const half_t>(), wd, gr16_z_.ptr<float>(), cap, rank + 8, flat, true, stream );
+		GR::gate_act( gr16_z_.ptr<const float>(), rank + 8, gr16_thi_.ptr<half_t>(), hilo ? gr16_tlo_.ptr<half_t>() : nullptr, post_ + static_cast<size_t>( r0 ) * hc, mr, rank, hc,
+			true, stream );
+		GR::gemm_f32( gr16_thi_.ptr<const half_t>(), wu, gr16_u_.ptr<float>(), cap, flat, rank, false, stream );
+		if ( hilo ) GR::gemm_f32( gr16_tlo_.ptr<const half_t>(), wu, gr16_u_.ptr<float>(), cap, flat, rank, true, stream );
+		GR::up_epilogue( gr16_u_.ptr<const float>(), gr_scratch_, mixed_.ptr<half_t>() + static_cast<size_t>( r0 ) * H, mr, H, hc, stream );
+		if ( row_own_ ) ring_->all_gather_rows( mixed_.data, static_cast<size_t>( H ) * sizeof( half_t ), m, own_per_, stream );
 		return;
 	}
+	ENGINE_ASSERT( !row_own_, "Qwen4ExpPipeline::gr_mix: row ownership needs the tensor-core gated residual" );
 #if ENGINE_BACKEND_CUDA
 	if ( normed_ready_ ) {
 		// The fused all-reduce wrote the normed rows of all m
@@ -1378,7 +1384,9 @@ void Qwen4ExpPipeline::defer_apply() {
 
 void Qwen4ExpPipeline::flush_apply( int m, backend::stream_t stream ) {
 	if ( !apply_pending_ ) return;
-	engine::modules::GatedResidual::apply( streams_.ptr<float>(), post_, y_.ptr<const backend::half_t>(), m, config_.hidden_size, config_.hc_mult, stream );
+	const int r0 = row_own_ ? own0_ : 0, mr = row_own_ ? own1_ - own0_ : m, H = config_.hidden_size, hc = config_.hc_mult;   // row ownership: this rank's rows
+	engine::modules::GatedResidual::apply( streams_.ptr<float>() + static_cast<size_t>( r0 ) * hc * H, post_ + static_cast<size_t>( r0 ) * hc,
+		y_.ptr<const backend::half_t>() + static_cast<size_t>( r0 ) * H, mr, H, hc, stream );
 	apply_pending_ = false;
 }
 
@@ -1991,7 +1999,8 @@ void Qwen4ExpPipeline::site_reduce( int m, const backend::half_t* next_norm, bac
 		return;
 	}
 #endif
-	ring_->all_reduce( y_, stream );
+	if ( row_own_ ) ring_->reduce_scatter_rows( y_, own_per_, stream );   // this rank's rows summed (it applies only those)
+	else ring_->all_reduce( y_, stream );
 }
 
 void Qwen4ExpPipeline::attn_site( const Qwen4ExpLayerWeights& lw, int idx, int L, int m, backend::stream_t stream, const backend::half_t* next_norm ) {
@@ -2024,6 +2033,20 @@ void Qwen4ExpPipeline::mlp_site( const Qwen4ExpLayerWeights& lw, int L, int m, b
 void Qwen4ExpPipeline::forward_body( int m, backend::stream_t stream ) {
 	const int H = config_.hidden_size, hc = config_.hc_mult;
 	apply_pending_ = false;
+	// Prefill chunks without readers of every row's streams mid-forward (drafter taps, steering, a looped core, layer traces / Hessians): row ownership.
+	// Each rank mixes its own rows of every gated residual; the sublayer outputs are reduce-scattered by row (instead of all-reduced) and the mixed rows
+	// all-gathered (the same bytes over the links), the streams gathered whole before the PLE layer and after the last layer
+#if ENGINE_BACKEND_CUDA
+	static const bool rows_on = runtime::options().gr_rows && runtime::options().hessian_dir.empty() && runtime::options().trace_layers.empty();
+#else
+	constexpr bool rows_on = false;   // the CUDA collectives only
+#endif
+	row_own_ = rows_on && ring_ != nullptr && tp_ > 1 && m > kGrDecodeRows && !snap_taps_ && !steer_.on() && !loop_.on;
+	if ( row_own_ ) {
+		own_per_ = ( m + tp_ - 1 ) / tp_;
+		own0_ = MIN( m, rank_ * own_per_ );
+		own1_ = rank_ == tp_ - 1 ? m : MIN( m, own0_ + own_per_ );
+	}
 	dump_train_input( 0, embed_rows_.data, m, H, nullptr, 0, stream );
 	engine::modules::GatedResidual::init_streams( embed_rows_.ptr<const backend::half_t>(), streams_.ptr<float>(), m, H, hc, stream );
 	trace_rows( 1000, streams_.data, true, m, stream );
@@ -2041,6 +2064,10 @@ void Qwen4ExpPipeline::forward_body( int m, backend::stream_t stream ) {
 		}
 		if ( L == config_.ple_layer ) {
 			if ( ple_rows_ ) ple_prepare( *ple_rows_, m, stream );
+			if ( row_own_ ) {   // the PLE layer reads and updates every row's streams
+				flush_apply( m, stream );
+				ring_->all_gather_rows( streams_.data, static_cast<size_t>( hc ) * H * sizeof( float ), m, own_per_, stream );
+			}
 			ple_forward( m, stream );
 			trace_rows( 800, streams_.data, true, m, stream );
 		}
@@ -2056,6 +2083,10 @@ void Qwen4ExpPipeline::forward_body( int m, backend::stream_t stream ) {
 	}
 	lora_ = nullptr;
 	flush_apply( m, stream );
+	if ( row_own_ ) {   // every row's streams for the head's mixer and the MTP head
+		ring_->all_gather_rows( streams_.data, static_cast<size_t>( hc ) * H * sizeof( float ), m, own_per_, stream );
+		row_own_ = false;
+	}
 
 	// Final mixer (the gated residual without the post gate) collapses the streams into the head's input; every rank projects its vocabulary shard
 	if ( lm_mode_ == pod::BatchRows::LOGITS_NONE ) return;

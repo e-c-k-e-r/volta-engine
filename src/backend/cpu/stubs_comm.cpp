@@ -37,6 +37,14 @@ __attribute__(( weak )) void CollectiveRing::all_reduce_normed_add( pod::TensorV
 	ENGINE_UNSUPPORTED( "CollectiveRing::all_reduce_normed_add" );
 }
 
+__attribute__(( weak )) void CollectiveRing::reduce_scatter_rows( pod::TensorView&, int, backend::stream_t ) {
+	ENGINE_UNSUPPORTED( "CollectiveRing::reduce_scatter_rows" );
+}
+
+__attribute__(( weak )) void CollectiveRing::all_gather_rows( void*, size_t, int, int, backend::stream_t ) {
+	ENGINE_UNSUPPORTED( "CollectiveRing::all_gather_rows" );
+}
+
 __attribute__(( weak )) void CollectiveRing::all_reduce( pod::TensorView& x, backend::stream_t stream ) {
 	ENGINE_UNSUPPORTED( "CollectiveRing::all_reduce" );
 	__builtin_unreachable();

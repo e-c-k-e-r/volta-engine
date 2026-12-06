@@ -163,7 +163,8 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
 ## Prefill and multi-GPU balance
 
 * **Rotating Flash-Next's shared expert over the ranks in prefill:** rank imbalance halved, prefill +0.4% (within noise). A layer's
-  all-reduce waits for the slowest rank of that layer.
+  all-reduce waits for the slowest rank of that layer. With the row-owned gated residual, every rank running the shared expert for its own
+  rows (a copy on every rank) was level too: Qwen4-35B-A3B 8K 6031 vs 6008 tok/s, Flash-Next 4K 3713 vs 3724.
 * **Overlapping rank 0's shared expert with the routed experts in prefill:** +0.2%. Rank 0's shared-expert work does not limit a chunk.
 * **Flash-Next routed experts placed by route counts** (each layer's experts dealt to the ranks heaviest first from calibration texts, the
   router's columns permuted to match): on held-out code and agent transcripts the most-loaded rank's expert work per 512-row chunk fell from

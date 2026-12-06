@@ -140,7 +140,10 @@ after the sublayer: x[:, s, :] += post[:, s] * sublayer_out
 ```
 
 The final mixer is the same without `post` and gives the head's input. Decode rows compute it in FP32; prefill chunks run `flat @ down^T` and
-`t @ up^T` as tensor-core GEMMs on the FP16-rounded operands (`gr_hilo` adds a second GEMM on the rounding errors).
+`t @ up^T` as tensor-core GEMMs on the FP16-rounded operands (`gr_hilo` adds a second GEMM on the rounding errors). At `tp` above 1 a prefill
+chunk's rows are owned a quarter per rank (`gr_rows`): a rank mixes, gates and applies only its own rows, the sublayer outputs are reduce-scattered
+by row instead of all-reduced and the mixed rows all-gathered, and the streams are gathered whole before the PLE layer and the head. Forwards with
+drafter taps, steering or a looped core mix every row on every rank.
 
 * Parallelism: `tp` 1, 2 or 4. GDN, attention and the dense projections are split over the ranks, the routed experts are placed whole (512 / `tp` per
   rank), the shared expert runs on rank 0 beside the routed ones, and the vocabulary is sharded for the head. The EXL3 conversion keeps 61 GB of

@@ -226,6 +226,8 @@ private:
 	pod::TensorView gr16_hi_, gr16_lo_, gr16_z_, gr16_thi_, gr16_tlo_, gr16_u_;   // operands / results of the tensor-core gated residual (prefill rows)
 	bool normed_ready_ = false;    // gr_scratch_ already holds the next gr_mix's normed streams (the fused all-reduce wrote them)
 	bool apply_pending_ = false;   // a gated add (post_, y_) waits to be folded into the next gr_mix
+	bool row_own_ = false;         // this prefill forward: each rank mixes its own rows [own0_, own1_) of the gated residual (own_per_ rows a rank)
+	int own_per_ = 0, own0_ = 0, own1_ = 0;
 	// N-gram embedding layer: host gather of the rows for the forward (called from forward()), device gate / conv (from forward_body)
 	void ple_prepare( const pod::BatchRows& rows, int m, backend::stream_t stream );
 	void ple_forward( int m, backend::stream_t stream );

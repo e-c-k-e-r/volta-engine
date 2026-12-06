@@ -36,6 +36,11 @@ struct CollectiveRing {
 		backend::stream_t stream = nullptr
 	);
 
+	// Row ownership (prefill): rank q owns rows [q * per, q * per + per) (the last rank the rest). reduce_scatter_rows: a rank's own rows of x [rows, hidden]
+	// become the sums over the ranks (the other rows are left as they were); all_gather_rows: every rank receives the owners' rows of buf (row_bytes each)
+	void reduce_scatter_rows( pod::TensorView& x, int per, backend::stream_t stream = nullptr );
+	void all_gather_rows( void* buf, size_t row_bytes, int rows, int per, backend::stream_t stream = nullptr );
+
 	// Flash-Next decode: y = all_reduce(y), then the gated add x[r, s, :] += post[r, s] * y[r, :] over the fp32 streams x [rows, hc, hidden]
 	// and the next site's per-stream norm normed[r, s, :] = x * rsqrt(mean(x^2) + eps) * (1 + norm_w[s, :]) (what GatedResidual::apply and
 	// ::norm do one after the other), in the one kernel that reduces y. hc is 4; y is not written back.

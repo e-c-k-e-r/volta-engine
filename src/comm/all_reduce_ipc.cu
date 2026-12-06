@@ -362,6 +362,82 @@ void all_reduce_ring_kernel(
 	ar_retire( flags[rank], seq );
 }
 
+// Row ownership in prefill (a rank owns rows [rank * per, rank * per + per) of a chunk): reduce_scatter_rows leaves a rank the sums of its own rows of
+// x (every rank stages every row, the owner adds the four in the ring kernel's order: its own first, then the peers in rank order from it);
+// all_gather_rows hands every rank the owners' rows (row_bytes each, from row0 on: a call covers the rows one staging slot holds)
+template <int NR>
+__global__ __launch_bounds__( 256 )
+void reduce_scatter_rows_kernel( int rank, const void* __restrict__ p0, const void* __restrict__ p1, const void* __restrict__ p2, const void* __restrict__ p3,
+	uint32_t* __restrict__ f0, uint32_t* __restrict__ f1, uint32_t* __restrict__ f2, uint32_t* __restrict__ f3, half* __restrict__ x, int hidden_size, int per ) {
+	const int row = blockIdx.x;
+	const size_t n4 = static_cast<size_t>( hidden_size ) / 8;
+	const void* peer_slots[4] = { p0, p1, p2, p3 };
+	uint32_t* flags[4] = { f0, f1, f2, f3 };
+	const uint32_t seq = ar_next_seq( flags[rank] ), stage = seq & 3;
+	uint4* my_slot = reinterpret_cast<uint4*>( static_cast<uint8_t*>( const_cast<void*>( peer_slots[rank] ) ) + ( (size_t) stage * 4 + rank ) * IPC_SLOT_BYTES ) + row * n4;
+	const uint4* src_x = reinterpret_cast<const uint4*>( x + static_cast<size_t>( row ) * hidden_size );
+	for ( size_t i = threadIdx.x; i < n4; i += blockDim.x ) my_slot[i] = src_x[i];
+	__threadfence_system();
+	__syncthreads();
+	if ( min( row / per, NR - 1 ) != rank ) {
+		// not this rank's row: publish it for its owner and go
+		if ( threadIdx.x == 0 ) stg_release_sys_u32( ar_flag( flags[rank], stage, row, rank ), seq );
+		ar_retire( flags[rank], seq );
+		return;
+	}
+	ar_publish_wait<NR>( flags, rank, stage, row, seq );
+	const uint4* r_ptrs[NR];
+	#pragma unroll
+	for ( int offset = 0; offset < NR; ++offset ) {
+		const int p = ( rank + offset ) % NR;
+		r_ptrs[offset] = reinterpret_cast<const uint4*>( static_cast<const uint8_t*>( peer_slots[p] ) + ( (size_t) stage * 4 + p ) * IPC_SLOT_BYTES ) + row * n4;
+	}
+	half* row_x = x + static_cast<size_t>( row ) * hidden_size;
+	for ( size_t i = threadIdx.x; i < n4; i += blockDim.x ) {
+		__half hp[NR][8], h_sum[8];
+		#pragma unroll
+		for ( int r = 0; r < NR; ++r ) *reinterpret_cast<uint4*>( hp[r] ) = r_ptrs[r][i];
+		#pragma unroll
+		for ( int k = 0; k < 8; ++k ) {
+			float sum = __half2float( hp[0][k] );
+			#pragma unroll
+			for ( int r = 1; r < NR; ++r ) sum += __half2float( hp[r][k] );
+			h_sum[k] = __float2half_rn( sum );
+		}
+		reinterpret_cast<uint4*>( row_x )[i] = *reinterpret_cast<uint4*>( h_sum );
+	}
+	ar_retire( flags[rank], seq );
+}
+
+template <int NR>
+__global__ __launch_bounds__( 256 )
+void all_gather_rows_kernel( int rank, const void* __restrict__ p0, const void* __restrict__ p1, const void* __restrict__ p2, const void* __restrict__ p3,
+	uint32_t* __restrict__ f0, uint32_t* __restrict__ f1, uint32_t* __restrict__ f2, uint32_t* __restrict__ f3, uint8_t* __restrict__ buf, size_t row_bytes, int row0, int per ) {
+	const int b = blockIdx.x, row = row0 + b, owner = min( row / per, NR - 1 );
+	const size_t n4 = row_bytes / 16;
+	const void* peer_slots[4] = { p0, p1, p2, p3 };
+	uint32_t* flags[4] = { f0, f1, f2, f3 };
+	const uint32_t seq = ar_next_seq( flags[rank] ), stage = seq & 3;
+	uint4* dst = reinterpret_cast<uint4*>( buf + static_cast<size_t>( row ) * row_bytes );
+	if ( owner == rank ) {
+		uint4* my_slot = reinterpret_cast<uint4*>( static_cast<uint8_t*>( const_cast<void*>( peer_slots[rank] ) ) + ( (size_t) stage * 4 + rank ) * IPC_SLOT_BYTES + b * row_bytes );
+		for ( size_t i = threadIdx.x; i < n4; i += blockDim.x ) my_slot[i] = dst[i];
+		__threadfence_system();
+		__syncthreads();
+		if ( threadIdx.x == 0 ) stg_release_sys_u32( ar_flag( flags[rank], stage, b, rank ), seq );
+	}
+	else {
+		if ( threadIdx.x == 0 ) {
+			const uint32_t* f = ar_flag( flags[owner], stage, b, owner );
+			while ( ldg_acquire_sys_u32( f ) < seq ) __nanosleep( 32 );
+		}
+		__syncthreads();
+		const uint4* src = reinterpret_cast<const uint4*>( static_cast<const uint8_t*>( peer_slots[owner] ) + ( (size_t) stage * 4 + owner ) * IPC_SLOT_BYTES + b * row_bytes );
+		for ( size_t i = threadIdx.x; i < n4; i += blockDim.x ) dst[i] = src[i];
+	}
+	ar_retire( flags[rank], seq );
+}
+
 #if AR_LL
 // all_reduce_ring_kernel for decode rows over LL lines. Grid (rows, AR_LL_GROUPS): block (row, g) exchanges and sums its share of the row's
 // columns; the sums are the ring kernel's (own row first, then the peers in rank order from this one)
@@ -902,6 +978,26 @@ void CollectiveRing::all_reduce_gated_norm(
 		static_cast<uint32_t*>( sync_flags[0] ), static_cast<uint32_t*>( sync_flags[1] ), static_cast<uint32_t*>( sync_flags[2] ), static_cast<uint32_t*>( sync_flags[3] ),
 		y.ptr<const half>(), streams, post, reinterpret_cast<const half*>( norm_w ), normed, hidden_size, hc, eps,
 		reinterpret_cast<const half*>( addend ), addend_gate );
+}
+
+void CollectiveRing::reduce_scatter_rows( pod::TensorView& x, int per, cudaStream_t stream ) {
+	const int rows = x.shape[0], hidden_size = x.shape[1];
+	ENGINE_ASSERT( rows >= 1 && rows <= AR_MAX_ROWS && static_cast<size_t>( rows ) * hidden_size * sizeof( half ) <= IPC_SLOT_BYTES && hidden_size % 8 == 0 && per >= 1,
+		"reduce_scatter_rows: rows out of range for the staging slot" );
+	auto kernel = nranks == 2 ? reduce_scatter_rows_kernel<2> : reduce_scatter_rows_kernel<4>;
+	kernel<<<rows, 256, 0, stream>>>( rank, peer_ptrs[0], peer_ptrs[1], peer_ptrs[2], peer_ptrs[3], static_cast<uint32_t*>( sync_flags[0] ),
+		static_cast<uint32_t*>( sync_flags[1] ), static_cast<uint32_t*>( sync_flags[2] ), static_cast<uint32_t*>( sync_flags[3] ), x.ptr<half>(), hidden_size, per );
+}
+
+void CollectiveRing::all_gather_rows( void* buf, size_t row_bytes, int rows, int per, cudaStream_t stream ) {
+	ENGINE_ASSERT( rows >= 1 && row_bytes % 16 == 0 && row_bytes <= IPC_SLOT_BYTES && per >= 1, "all_gather_rows: shape" );
+	const int span = static_cast<int>( MIN( static_cast<size_t>( AR_MAX_ROWS ), IPC_SLOT_BYTES / row_bytes ) );
+	auto kernel = nranks == 2 ? all_gather_rows_kernel<2> : all_gather_rows_kernel<4>;
+	for ( int r0 = 0; r0 < rows; r0 += span ) {
+		const int n = MIN( span, rows - r0 );
+		kernel<<<n, 256, 0, stream>>>( rank, peer_ptrs[0], peer_ptrs[1], peer_ptrs[2], peer_ptrs[3], static_cast<uint32_t*>( sync_flags[0] ),
+			static_cast<uint32_t*>( sync_flags[1] ), static_cast<uint32_t*>( sync_flags[2] ), static_cast<uint32_t*>( sync_flags[3] ), static_cast<uint8_t*>( buf ), row_bytes, r0, per );
+	}
 }
 
 void CollectiveRing::all_reduce_hc_apply(
