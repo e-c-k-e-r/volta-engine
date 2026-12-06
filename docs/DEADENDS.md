@@ -105,6 +105,9 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
   (register pressure, every phase slower, +25%). What did pay: one int8 launch over the projections that share an input (GDN z and qkv,
   attention k / v / q; decode 8.89 -> 8.24 ms at TP=4). At two rows the tensor-core GEMV stays the faster choice, merged or not.
 
+* **Gemma 4 31B (EXL3) projections of one input in one int8 launch** (q / k / v and gate / up, as Qwen4-35B-A3B's): 1 row 13.86 -> 12.84 ms,
+  2 rows 20.35 -> 18.21, but the outputs move (1-row chunks: NLL 6.515 -> 6.553; 2 rows: KL 0.0028). The GGUF checkpoints merge two projections
+  with the same bits as two launches; the EXL3 ones keep separate launches.
 * **GLM's KDA gate projections in the prefill rows kernels at verify rows** (8 rows share each weight row, bit-identical): 32K context, 2 rows
   +5.8%, 4 rows +6.9%, 8 rows +5.0%, 16 rows +0.6%. A block of 8 rows leaves a fraction of the one-row kernels' blocks, and the weights stay in L2.
 * **DeepSeek-V4.1's shared expert on a side stream at verify rows:** the 1-row step gains 3.3% (16.56 -> 16.02 ms), but from 2 rows on the

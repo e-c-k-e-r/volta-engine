@@ -499,6 +499,16 @@ bool Gemma4Pipeline::load_weights( const char* model_dir, backend::stream_t stre
 
 namespace {
 
+// Two GGUF projections of one input in one launch (one quantization of x, the same bits as two forwards) at decode rows. False: nothing ran
+// (the caller runs them in turn)
+bool proj_multi( const pod::TensorView& x, int n, const pod::LinearWeight* const* w, pod::TensorView* const* out, backend::stream_t stream ) {
+	if ( n == 2 && w[0]->type == pod::QuantType::GGUF && w[1]->type == pod::QuantType::GGUF && w[0]->gguf_type == w[1]->gguf_type && w[0]->gguf_k == w[1]->gguf_k &&
+		w[0]->gguf_tile_heads == 0 && w[1]->gguf_tile_heads == 0 )
+		return engine::modules::LinearGguf::forward2( x, w[0]->w0.data, w[0]->gguf_n, *out[0], w[1]->w0.data, w[1]->gguf_n, *out[1],
+			static_cast<engine::modules::GgmlType>( w[0]->gguf_type ), w[0]->gguf_k, stream );
+	return false;
+}
+
 // The assistant drafter's file: mtp_head_dir (a .gguf file, or a directory holding the Hugging Face checkpoint or mtp-*.gguf files), else
 // the model directory's mtp-*.gguf files. Of several, the one with the model file's type tag (llama.cpp's conversions pair a QAT Q4_0 model
 // with the assistant Google trained beside it, the other types with the plain one), then Q8_0, F16, BF16. Empty: none found (*gguf says
@@ -1109,17 +1119,31 @@ bool Gemma4Pipeline::layer_forward( const Gemma4LayerWeights& lw, int layer, int
 	pod::TensorView o = pod::make_tensor_2d( attn_out_.ptr<backend::half_t>(), pod::DType::FP16, m, q_heads_ * hd );
 	// the projections, then the head norms, each a run of independent ops
 	const bool k_eq_v = lw.is_full && config_.full_k_eq_v;   // full layers with K = V take V from the raw K projection (attention_k_eq_v)
-	backend::concurrent_begin( stream );
-	Linear::forward( norm_hidden_, lw.q_proj, q, stream );
-	if ( !lw.shared_kv ) {
-		backend::concurrent_next( stream );
-		Linear::forward( norm_hidden_, lw.k_proj, k, stream );
-		if ( !k_eq_v ) {
-			backend::concurrent_next( stream );
-			Linear::forward( norm_hidden_, lw.v_proj, v, stream );
+	// decode rows of a GGUF checkpoint: two of the projections in one launch (k and v, or q and k)
+	bool merged = false;
+	if ( m <= 2 && !lw.shared_kv ) {
+		const pod::LinearWeight* ws[3] = { &lw.q_proj, &lw.k_proj, &lw.v_proj };
+		pod::TensorView* os[3] = { &q, &k, &v };
+		const int n = k_eq_v ? 2 : 3;
+		merged = proj_multi( norm_hidden_, n, ws, os, stream );
+		if ( !merged && n == 3 && proj_multi( norm_hidden_, 2, ws + 1, os + 1, stream ) ) {
+			Linear::forward( norm_hidden_, lw.q_proj, q, stream );
+			merged = true;
 		}
 	}
-	backend::concurrent_end( stream );
+	if ( !merged ) {
+		backend::concurrent_begin( stream );
+		Linear::forward( norm_hidden_, lw.q_proj, q, stream );
+		if ( !lw.shared_kv ) {
+			backend::concurrent_next( stream );
+			Linear::forward( norm_hidden_, lw.k_proj, k, stream );
+			if ( !k_eq_v ) {
+				backend::concurrent_next( stream );
+				Linear::forward( norm_hidden_, lw.v_proj, v, stream );
+			}
+		}
+		backend::concurrent_end( stream );
+	}
 	if ( !lw.shared_kv && k_eq_v ) backend::memcpy_async( v.data, k.data, k.size_bytes(), backend::Copy::D2D, stream );
 	// the head norms (v_norm unweighted), the rotary embedding and the cache store; a KV-sharing layer reads its source's cache, so the queries only
 	const float theta = lw.is_full ? config_.full_rope_theta : config_.swa_rope_theta;
@@ -1140,11 +1164,15 @@ bool Gemma4Pipeline::layer_forward( const Gemma4LayerWeights& lw, int layer, int
 	pod::TensorView gate = pod::make_tensor_2d( gate_buf_.ptr<backend::half_t>(), pod::DType::FP16, m, lw.inter );
 	pod::TensorView up = pod::make_tensor_2d( up_buf_.ptr<backend::half_t>(), pod::DType::FP16, m, lw.inter );
 	pod::TensorView act = pod::make_tensor_2d( mlp_inter_.ptr<backend::half_t>(), pod::DType::FP16, m, lw.inter );
-	backend::concurrent_begin( stream );
-	Linear::forward( norm_hidden_, lw.gate_proj, gate, stream );
-	backend::concurrent_next( stream );
-	Linear::forward( norm_hidden_, lw.up_proj, up, stream );
-	backend::concurrent_end( stream );
+	const pod::LinearWeight* gu_w[2] = { &lw.gate_proj, &lw.up_proj };
+	pod::TensorView* gu_o[2] = { &gate, &up };
+	if ( m > 2 || !proj_multi( norm_hidden_, 2, gu_w, gu_o, stream ) ) {
+		backend::concurrent_begin( stream );
+		Linear::forward( norm_hidden_, lw.gate_proj, gate, stream );
+		backend::concurrent_next( stream );
+		Linear::forward( norm_hidden_, lw.up_proj, up, stream );
+		backend::concurrent_end( stream );
+	}
 	SwiGLU::forward( gate, up, act, stream, 0.0f, true );   // gelu_tanh( gate ) * up
 	Linear::forward( act, lw.down_proj, mlp_out_, stream );
 	const bool ple = config_.ple_dim > 0;
