@@ -167,8 +167,6 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
   streams would save memory only. Row-blocking the mix was the lever (`hc_rows`).
 * **Multi-accumulator `kda_recurrent_rows`:** a latency-bound sequential chain; reordering would break bit-identity with the fused, journal,
   replay and decode kernels for about 4% of prefill.
-* **Tensor-core router logits on Flash-Next:** about 3% of prefill at most, and it changes the summation order the decode router shares, so
-  expert ties could differ between prefill and decode.
 * **DeepSeek-V4.1 prefill router logits several rows a block in the decode kernel's summation order** (8 rows a block, with and without the
   weight slice staged in shared memory): 579 and 1106 us a layer at 512 rows against 517 for one row a block (bench_router DS=1); the
   3.9 MB weight stays in L2, so the per-row re-reads were not the cost. The prefill router is one tensor-core GEMM instead (73 us), whose

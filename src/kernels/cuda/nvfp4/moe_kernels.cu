@@ -49,11 +49,14 @@ void nvfp4_moe_dispatch( const int* __restrict__ route_idx, int n_routes, int mi
 DEV_INLINE int acc_row( int i, int lane ) { return nvfp4_acc_row( i, lane ); }
 DEV_INLINE int acc_col( int i, int lane ) { return nvfp4_acc_col( i, lane ); }
 
-// Gate and up of one 32-column tile for the rows routed to one expert; epilogue silu(gate) * up -> h[route][col]
-template <int WARPS, bool GROUPED>
+// Gate and up of one 32-column tile for the rows routed to one expert; epilogue silu(gate) * up -> h[route][col]. RG groups of 8 rows a pass
+// (prefill chunks): each decoded weight fragment multiplies every group's rows, so an expert's tile is read once per 8 RG of its rows instead of
+// once per 8. A row's sums run in the same order whatever RG (bit-identical results)
+template <int WARPS, bool GROUPED, int RG = 1>
 __global__ __launch_bounds__( WARPS * 32 )
 void nvfp4_moe_gate_up( NVFP4ExpertTable t, const half* __restrict__ x, const int* __restrict__ disp, const int* __restrict__ route_idx, uint32_t* __restrict__ heat,
 	int topk, float act_limit, half* __restrict__ h ) {
+	static_assert( GROUPED || RG == 1, "one row: one group" );
 	// Ungrouped (one row): block row y is route y, no dispatch pass
 	const int E = t.num_local;
 	int e, cnt;
@@ -72,9 +75,9 @@ void nvfp4_moe_gate_up( NVFP4ExpertTable t, const half* __restrict__ x, const in
 		list = &route_idx[0];   // unused
 	}
 	#define ROUTE_OF( j ) ( GROUPED ? list[j] : ( int ) blockIdx.y )
-	extern __shared__ __align__( 16 ) unsigned char smem[];   // the chunk's input rows [8][K] halves, then (after the loop) the per-warp partial sums
+	extern __shared__ __align__( 16 ) unsigned char smem[];   // the chunk's input rows [8 RG][K] halves, then (after the loop) the per-warp partial sums
 	half* sx = reinterpret_cast<half*>( smem );
-	float* cs = reinterpret_cast<float*>( smem );   // [warp][gate / up][rows * 32] (one row when ungrouped)
+	float* cs = reinterpret_cast<float*>( smem );   // [warp][gate / up][group][rows * 32] (one row when ungrouped)
 	constexpr int CS = GROUPED ? 8 * 32 : 32;
 	const int K = t.hidden, I = t.inter;
 	const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -89,7 +92,7 @@ void nvfp4_moe_gate_up( NVFP4ExpertTable t, const half* __restrict__ x, const in
 	const half2 gmg = __float2half2_rn( t.gate_g[e] * 16384.f );
 	const half2 gmu = __float2half2_rn( t.up_g[e] * 16384.f );
 
-	const int CH = nvfp4_moe_chunk_rows( K );
+	const int CH = nvfp4_moe_chunk_rows( K ) * RG;
 	for ( int c0 = 0; c0 < cnt; c0 += CH ) {
 		const int m = min( CH, cnt - c0 );
 		for ( int i = threadIdx.x; i < m * ( K / 8 ); i += WARPS * 32 ) {
@@ -97,20 +100,28 @@ void nvfp4_moe_gate_up( NVFP4ExpertTable t, const half* __restrict__ x, const in
 			*reinterpret_cast<uint4*>( sx + ( size_t ) j * K + c * 8 ) = __ldg( reinterpret_cast<const uint4*>( x + ( size_t ) ( ROUTE_OF( c0 + j ) / topk ) * K ) + c );
 		}
 		__syncthreads();
-		const half* xr = r < m ? sx + ( size_t ) r * K : nullptr;
-		float cg[8], cu[8];
+		const half* xr[RG];
 		#pragma unroll
-		for ( int i = 0; i < 8; i++ ) { cg[i] = 0.f; cu[i] = 0.f; }
+		for ( int q = 0; q < RG; q++ ) xr[q] = 8 * q + r < m ? sx + ( size_t ) ( 8 * q + r ) * K : nullptr;
+		float cg[RG][8], cu[RG][8];
+		#pragma unroll
+		for ( int q = 0; q < RG; q++ ) {
+			#pragma unroll
+			for ( int i = 0; i < 8; i++ ) { cg[q][i] = 0.f; cu[q][i] = 0.f; }
+		}
 
 #if NVFP4_MMA_SM80
 		#pragma unroll 5
 		for ( int g = g0; g < g0 + Gq; g++ ) {
-			unsigned aw[2][4], bx[2];
-			nvfp4_xfrag( xr != nullptr ? xr + g * 16 : nullptr, bx );
+			unsigned aw[2][4], bx[RG][2];
+			#pragma unroll
+			for ( int q = 0; q < RG; q++ ) nvfp4_xfrag( xr[q] != nullptr ? xr[q] + g * 16 : nullptr, bx[q] );
 			nvfp4_wfrag<true>( gc + ( size_t ) g * 32, gs + ( size_t ) g * 32, gmg, aw );
-			nvfp4_step( cg, aw, bx );
+			#pragma unroll
+			for ( int q = 0; q < RG; q++ ) nvfp4_step( cg[q], aw, bx[q] );
 			nvfp4_wfrag<true>( uc + ( size_t ) g * 32, us + ( size_t ) g * 32, gmu, aw );
-			nvfp4_step( cu, aw, bx );
+			#pragma unroll
+			for ( int q = 0; q < RG; q++ ) nvfp4_step( cu[q], aw, bx[q] );
 		}
 #else
 		#pragma unroll 5
@@ -119,76 +130,96 @@ void nvfp4_moe_gate_up( NVFP4ExpertTable t, const half* __restrict__ x, const in
 			const uint2 qu = __ldcs( uc + ( size_t ) g * 32 );
 			const half2 scg = __hmul2( fp8e4m3_to_half2( __ldcs( gs + ( size_t ) g * 32 ) ), gmg );
 			const half2 scu = __hmul2( fp8e4m3_to_half2( __ldcs( us + ( size_t ) g * 32 ) ), gmu );
-			uint4 a01 = make_uint4( 0, 0, 0, 0 ), a23 = make_uint4( 0, 0, 0, 0 );
-			if ( xr != nullptr ) {
-				a01 = *reinterpret_cast<const uint4*>( xr + g * 16 );
-				a23 = *reinterpret_cast<const uint4*>( xr + g * 16 + 8 );
+			uint4 a01[RG], a23[RG];
+			#pragma unroll
+			for ( int q = 0; q < RG; q++ ) {
+				a01[q] = make_uint4( 0, 0, 0, 0 );
+				a23[q] = make_uint4( 0, 0, 0, 0 );
+				if ( xr[q] != nullptr ) {
+					a01[q] = *reinterpret_cast<const uint4*>( xr[q] + g * 16 );
+					a23[q] = *reinterpret_cast<const uint4*>( xr[q] + g * 16 + 8 );
+				}
 			}
-			const unsigned* A0 = reinterpret_cast<const unsigned*>( &a01 );
-			const unsigned* A1 = reinterpret_cast<const unsigned*>( &a23 );
 			half2 b[8];
 			dequant8_tm( qg.x, scg, b + 0 );
 			dequant8_tm( qg.y, scg, b + 4 );
 			const unsigned* B = reinterpret_cast<const unsigned*>( b );
-			MMA_8N8K4( cg, A0[0], A0[1], B[0], B[1] );
-			MMA_8N8K4( cg, A0[2], A0[3], B[2], B[3] );
-			MMA_8N8K4( cg, A1[0], A1[1], B[4], B[5] );
-			MMA_8N8K4( cg, A1[2], A1[3], B[6], B[7] );
+			#pragma unroll
+			for ( int q = 0; q < RG; q++ ) {
+				if ( q > 0 && 8 * q >= m ) break;   // a group without rows (uniform over the block)
+				const unsigned* A0 = reinterpret_cast<const unsigned*>( &a01[q] );
+				const unsigned* A1 = reinterpret_cast<const unsigned*>( &a23[q] );
+				MMA_8N8K4( cg[q], A0[0], A0[1], B[0], B[1] );
+				MMA_8N8K4( cg[q], A0[2], A0[3], B[2], B[3] );
+				MMA_8N8K4( cg[q], A1[0], A1[1], B[4], B[5] );
+				MMA_8N8K4( cg[q], A1[2], A1[3], B[6], B[7] );
+			}
 			dequant8_tm( qu.x, scu, b + 0 );
 			dequant8_tm( qu.y, scu, b + 4 );
-			MMA_8N8K4( cu, A0[0], A0[1], B[0], B[1] );
-			MMA_8N8K4( cu, A0[2], A0[3], B[2], B[3] );
-			MMA_8N8K4( cu, A1[0], A1[1], B[4], B[5] );
-			MMA_8N8K4( cu, A1[2], A1[3], B[6], B[7] );
+			#pragma unroll
+			for ( int q = 0; q < RG; q++ ) {
+				if ( q > 0 && 8 * q >= m ) break;
+				const unsigned* A0 = reinterpret_cast<const unsigned*>( &a01[q] );
+				const unsigned* A1 = reinterpret_cast<const unsigned*>( &a23[q] );
+				MMA_8N8K4( cu[q], A0[0], A0[1], B[0], B[1] );
+				MMA_8N8K4( cu[q], A0[2], A0[3], B[2], B[3] );
+				MMA_8N8K4( cu[q], A1[0], A1[1], B[4], B[5] );
+				MMA_8N8K4( cu[q], A1[2], A1[3], B[6], B[7] );
+			}
 		}
 #endif
 
 		__syncthreads();   // every warp is done reading the input rows
 		if ( GROUPED ) {
 			#pragma unroll
-			for ( int i = 0; i < 8; i++ ) {
-				cs[( warp * 2 + 0 ) * CS + acc_row( i, lane ) * 32 + acc_col( i, lane )] = cg[i];
-				cs[( warp * 2 + 1 ) * CS + acc_row( i, lane ) * 32 + acc_col( i, lane )] = cu[i];
+			for ( int q = 0; q < RG; q++ ) {
+				#pragma unroll
+				for ( int i = 0; i < 8; i++ ) {
+					cs[( ( warp * 2 + 0 ) * RG + q ) * CS + acc_row( i, lane ) * 32 + acc_col( i, lane )] = cg[q][i];
+					cs[( ( warp * 2 + 1 ) * RG + q ) * CS + acc_row( i, lane ) * 32 + acc_col( i, lane )] = cu[q][i];
+				}
 			}
 		}
 #if NVFP4_MMA_SM80
 		else if ( ( lane & 3 ) == 0 ) {   // row 0 only
 			#pragma unroll
 			for ( int i = 0; i < 8; i += 2 ) {   // registers 0, 2, 4, 6
-				cs[( warp * 2 + 0 ) * CS + acc_col( i, lane )] = cg[i];
-				cs[( warp * 2 + 1 ) * CS + acc_col( i, lane )] = cu[i];
+				cs[( warp * 2 + 0 ) * CS + acc_col( i, lane )] = cg[0][i];
+				cs[( warp * 2 + 1 ) * CS + acc_col( i, lane )] = cu[0][i];
 			}
 		}
 #else
 		else if ( ( lane & 17 ) == 0 ) {   // row 0 only
 			#pragma unroll
 			for ( int i = 0; i < 8; i += ( i & 1 ) ? 3 : 1 ) {   // registers 0, 1, 4, 5
-				cs[( warp * 2 + 0 ) * CS + acc_col( i, lane )] = cg[i];
-				cs[( warp * 2 + 1 ) * CS + acc_col( i, lane )] = cu[i];
+				cs[( warp * 2 + 0 ) * CS + acc_col( i, lane )] = cg[0][i];
+				cs[( warp * 2 + 1 ) * CS + acc_col( i, lane )] = cu[0][i];
 			}
 		}
 #endif
 		__syncthreads();
-		if ( threadIdx.x < 256 && ( threadIdx.x >> 5 ) < m ) {
+		for ( int o = threadIdx.x; o < m * 32; o += WARPS * 32 ) {
+			const int j = o >> 5, q = j >> 3, c = ( j & 7 ) * 32 + ( o & 31 );
 			float g = 0.f, u = 0.f;
 			#pragma unroll
-			for ( int w = 0; w < WARPS; w++ ) { g += cs[( w * 2 + 0 ) * CS + threadIdx.x]; u += cs[( w * 2 + 1 ) * CS + threadIdx.x]; }
+			for ( int w = 0; w < WARPS; w++ ) { g += cs[( ( w * 2 + 0 ) * RG + q ) * CS + c]; u += cs[( ( w * 2 + 1 ) * RG + q ) * CS + c]; }
 			const float gh = __half2float( __float2half( g ) ), uh = __half2float( __float2half( u ) );
 			// act_limit > 0 (GLM): up clamped both ways, the activated gate from above (as exl3_moe_coop's act_gate)
-		float act = engine::math::silu( gh ), up = uh;
-		if ( act_limit > 0.0f ) { up = fminf( fmaxf( up, -act_limit ), act_limit ); act = fminf( act, act_limit ); }
-		h[( size_t ) ROUTE_OF( c0 + ( threadIdx.x >> 5 ) ) * I + tile * 32 + ( threadIdx.x & 31 )] = __float2half( act * up );
+			float act = engine::math::silu( gh ), up = uh;
+			if ( act_limit > 0.0f ) { up = fminf( fmaxf( up, -act_limit ), act_limit ); act = fminf( act, act_limit ); }
+			h[( size_t ) ROUTE_OF( c0 + j ) * I + tile * 32 + ( o & 31 )] = __float2half( act * up );
 		}
 		__syncthreads();
 	}
 }
 
 // Down projection of one expert's rows for one 32-column tile into partial[route][col]; the last block to finish a tile sums every row's routes
-// in order, weighted
-template <int WARPS, bool GROUPED>
+// in order, weighted. RG groups of 8 rows a pass, as the gate / up kernel
+template <int WARPS, bool GROUPED, int RG = 1>
 __global__ __launch_bounds__( WARPS * 32 )
 void nvfp4_moe_down( NVFP4ExpertTable t, const half* __restrict__ h, const int* __restrict__ disp, const int* __restrict__ route_idx,
 	const half* __restrict__ route_w, int rows, int topk, float* __restrict__ partial, int* __restrict__ counters, half* __restrict__ out ) {
+	static_assert( GROUPED || RG == 1, "one row: one group" );
 	// Grouped: block row y is the y-th active expert; with no local route block 0 of each tile still writes the zero output.
 	// Ungrouped (one row): block row y is route y, every route's block takes part in the tile's completion count
 	const int E = t.num_local;
@@ -209,9 +240,9 @@ void nvfp4_moe_down( NVFP4ExpertTable t, const half* __restrict__ h, const int* 
 	}
 	const int H = t.hidden, K = t.inter;
 	const int tile = blockIdx.x;
-	extern __shared__ __align__( 16 ) unsigned char smem[];   // the chunk's input rows [8][K] halves, then the per-warp partial sums
+	extern __shared__ __align__( 16 ) unsigned char smem[];   // the chunk's input rows [8 RG][K] halves, then the per-warp partial sums
 	half* sx = reinterpret_cast<half*>( smem );
-	float* cs = reinterpret_cast<float*>( smem );
+	float* cs = reinterpret_cast<float*>( smem );   // [warp][group][rows * 32]
 	constexpr int CS = GROUPED ? 8 * 32 : 32;
 	__shared__ int last;
 	const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -222,7 +253,7 @@ void nvfp4_moe_down( NVFP4ExpertTable t, const half* __restrict__ h, const int* 
 	const uint8_t* ds = t.down_s[e] + off;
 	const half2 gm = __float2half2_rn( t.down_g[e] * 16384.f );
 
-	const int CH = nvfp4_moe_chunk_rows( K );
+	const int CH = nvfp4_moe_chunk_rows( K ) * RG;
 	for ( int c0 = 0; c0 < cnt; c0 += CH ) {
 		const int m = min( CH, cnt - c0 );
 		for ( int i = threadIdx.x; i < m * ( K / 8 ); i += WARPS * 32 ) {
@@ -230,62 +261,77 @@ void nvfp4_moe_down( NVFP4ExpertTable t, const half* __restrict__ h, const int* 
 			*reinterpret_cast<uint4*>( sx + ( size_t ) j * K + c * 8 ) = *( reinterpret_cast<const uint4*>( h + ( size_t ) ROUTE_OF( c0 + j ) * K ) + c );
 		}
 		__syncthreads();
-		const half* hr = r < m ? sx + ( size_t ) r * K : nullptr;
-		float c[8];
+		const half* hr[RG];
 		#pragma unroll
-		for ( int i = 0; i < 8; i++ ) c[i] = 0.f;
+		for ( int q = 0; q < RG; q++ ) hr[q] = 8 * q + r < m ? sx + ( size_t ) ( 8 * q + r ) * K : nullptr;
+		float c[RG][8];
+		#pragma unroll
+		for ( int q = 0; q < RG; q++ ) {
+			#pragma unroll
+			for ( int i = 0; i < 8; i++ ) c[q][i] = 0.f;
+		}
 #if NVFP4_MMA_SM80
 		#pragma unroll
 		for ( int g = g0; g < g0 + Gq; g++ ) {
-			unsigned aw[2][4], bx[2];
-			nvfp4_xfrag( hr != nullptr ? hr + g * 16 : nullptr, bx );
+			unsigned aw[2][4], bx[RG][2];
+			#pragma unroll
+			for ( int q = 0; q < RG; q++ ) nvfp4_xfrag( hr[q] != nullptr ? hr[q] + g * 16 : nullptr, bx[q] );
 			nvfp4_wfrag<true>( dc + ( size_t ) g * 32, ds + ( size_t ) g * 32, gm, aw );
-			nvfp4_step( c, aw, bx );
+			#pragma unroll
+			for ( int q = 0; q < RG; q++ ) nvfp4_step( c[q], aw, bx[q] );
 		}
 #else
 		#pragma unroll
 		for ( int g = g0; g < g0 + Gq; g++ ) {
-			const uint2 q = __ldcs( dc + ( size_t ) g * 32 );
+			const uint2 qd = __ldcs( dc + ( size_t ) g * 32 );
 			const half2 sc = __hmul2( fp8e4m3_to_half2( __ldcs( ds + ( size_t ) g * 32 ) ), gm );
-			uint4 a01 = make_uint4( 0, 0, 0, 0 ), a23 = make_uint4( 0, 0, 0, 0 );
-			if ( hr != nullptr ) {
-				a01 = *reinterpret_cast<const uint4*>( hr + g * 16 );
-				a23 = *reinterpret_cast<const uint4*>( hr + g * 16 + 8 );
-			}
-			const unsigned* A0 = reinterpret_cast<const unsigned*>( &a01 );
-			const unsigned* A1 = reinterpret_cast<const unsigned*>( &a23 );
 			half2 b[8];
-			dequant8_tm( q.x, sc, b + 0 );
-			dequant8_tm( q.y, sc, b + 4 );
+			dequant8_tm( qd.x, sc, b + 0 );
+			dequant8_tm( qd.y, sc, b + 4 );
 			const unsigned* B = reinterpret_cast<const unsigned*>( b );
-			MMA_8N8K4( c, A0[0], A0[1], B[0], B[1] );
-			MMA_8N8K4( c, A0[2], A0[3], B[2], B[3] );
-			MMA_8N8K4( c, A1[0], A1[1], B[4], B[5] );
-			MMA_8N8K4( c, A1[2], A1[3], B[6], B[7] );
+			#pragma unroll
+			for ( int q = 0; q < RG; q++ ) {
+				if ( q > 0 && 8 * q >= m ) break;   // a group without rows (uniform over the block)
+				uint4 a01 = make_uint4( 0, 0, 0, 0 ), a23 = make_uint4( 0, 0, 0, 0 );
+				if ( hr[q] != nullptr ) {
+					a01 = *reinterpret_cast<const uint4*>( hr[q] + g * 16 );
+					a23 = *reinterpret_cast<const uint4*>( hr[q] + g * 16 + 8 );
+				}
+				const unsigned* A0 = reinterpret_cast<const unsigned*>( &a01 );
+				const unsigned* A1 = reinterpret_cast<const unsigned*>( &a23 );
+				MMA_8N8K4( c[q], A0[0], A0[1], B[0], B[1] );
+				MMA_8N8K4( c[q], A0[2], A0[3], B[2], B[3] );
+				MMA_8N8K4( c[q], A1[0], A1[1], B[4], B[5] );
+				MMA_8N8K4( c[q], A1[2], A1[3], B[6], B[7] );
+			}
 		}
 #endif
 		__syncthreads();
 		if ( GROUPED ) {
 			#pragma unroll
-			for ( int i = 0; i < 8; i++ ) cs[warp * CS + acc_row( i, lane ) * 32 + acc_col( i, lane )] = c[i];
+			for ( int q = 0; q < RG; q++ ) {
+				#pragma unroll
+				for ( int i = 0; i < 8; i++ ) cs[( warp * RG + q ) * CS + acc_row( i, lane ) * 32 + acc_col( i, lane )] = c[q][i];
+			}
 		}
 #if NVFP4_MMA_SM80
 		else if ( ( lane & 3 ) == 0 ) {   // row 0 only: registers 0, 2, 4, 6
 			#pragma unroll
-			for ( int i = 0; i < 8; i += 2 ) cs[warp * CS + acc_col( i, lane )] = c[i];
+			for ( int i = 0; i < 8; i += 2 ) cs[warp * CS + acc_col( i, lane )] = c[0][i];
 		}
 #else
 		else if ( ( lane & 17 ) == 0 ) {   // row 0 only
 			#pragma unroll
-			for ( int i = 0; i < 8; i += ( i & 1 ) ? 3 : 1 ) cs[warp * CS + acc_col( i, lane )] = c[i];
+			for ( int i = 0; i < 8; i += ( i & 1 ) ? 3 : 1 ) cs[warp * CS + acc_col( i, lane )] = c[0][i];
 		}
 #endif
 		__syncthreads();
-		if ( threadIdx.x < 256 && ( threadIdx.x >> 5 ) < m ) {
+		for ( int o = threadIdx.x; o < m * 32; o += WARPS * 32 ) {
+			const int j = o >> 5, q = j >> 3, cc = ( j & 7 ) * 32 + ( o & 31 );
 			float v = 0.f;
 			#pragma unroll
-			for ( int w = 0; w < WARPS; w++ ) v += cs[w * CS + threadIdx.x];
-			partial[( size_t ) ROUTE_OF( c0 + ( threadIdx.x >> 5 ) ) * H + tile * 32 + ( threadIdx.x & 31 )] = __half2float( __float2half( v ) );
+			for ( int w = 0; w < WARPS; w++ ) v += cs[( w * RG + q ) * CS + cc];
+			partial[( size_t ) ROUTE_OF( c0 + j ) * H + tile * 32 + ( o & 31 )] = __half2float( __float2half( v ) );
 		}
 		__syncthreads();
 	}
@@ -322,6 +368,10 @@ void NVFP4MoE::forward_rows( const NVFP4ExpertTable& t, const half* x, const int
 	if ( !opted[device] ) {
 		CUDA_CHECK( cudaFuncSetAttribute( nvfp4_moe_gate_up<16, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304 ) );
 		CUDA_CHECK( cudaFuncSetAttribute( nvfp4_moe_gate_up<16, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304 ) );
+#if !defined(USE_ROCM)
+		CUDA_CHECK( cudaFuncSetAttribute( nvfp4_moe_gate_up<16, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304 ) );
+		CUDA_CHECK( cudaFuncSetAttribute( nvfp4_moe_down<8, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536 ) );
+#endif
 #if defined(USE_ROCM)
 		// RDNA grants a workgroup 64 KB in all, static included (the down kernel keeps a flag): the Flash-Next shapes stage well under that
 		CUDA_CHECK( cudaFuncSetAttribute( nvfp4_moe_down<8, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536 - 64 ) );
@@ -337,8 +387,24 @@ void NVFP4MoE::forward_rows( const NVFP4ExpertTable& t, const half* x, const int
 	}
 	const int active_max = MIN( t.num_local, rows * topk );
 	nvfp4_moe_dispatch<<<1, 1024, 0, stream>>>( route_idx, rows * topk, t.min_expert, t.num_local, heat, disp );
-	nvfp4_moe_gate_up<16, true><<<dim3( t.inter / 32, active_max ), 512, MAX( MIN( rows, nvfp4_moe_chunk_rows( t.hidden ) ) * t.hidden * 2, 16 * 2 * 8 * 32 * 4 ), stream>>>( t, x, disp, route_idx, nullptr, topk, act_limit, h );
-	nvfp4_moe_down<8, true><<<dim3( t.hidden / 32, active_max ), 256, MAX( MIN( rows, nvfp4_moe_chunk_rows( t.inter ) ) * t.inter * 2, 8 * 8 * 32 * 4 ), stream>>>( t, h, disp, route_idx, route_w, rows, topk, partial, counters, out );
+	// Prefill chunks: gate / up 16 rows a pass from 256 rows (~10 routes an expert at Flash-Next's 512-row chunks), down from 512 (bench_nvfp4_moe:
+	// 512 rows 1349 -> 1024 us a layer; fewer rows, or 32 rows a pass for down, measured level or slower). The 16 staged rows of gate / up need
+	// hidden <= 3072 within the 96 KB of shared memory, down's inter <= 2048 within 64 KB beside its flag
+	const dim3 gu_grid( t.inter / 32, active_max ), dn_grid( t.hidden / 32, active_max );
+	const int gu_rows = nvfp4_moe_chunk_rows( t.hidden ), dn_rows = nvfp4_moe_chunk_rows( t.inter );
+#if defined(USE_ROCM)
+	const bool gu_two = false, dn_two = false;
+#else
+	const bool gu_two = rows >= 256 && gu_rows == 8 && 16 * t.hidden * 2 <= 98304, dn_two = rows >= 512 && dn_rows == 8 && 16 * t.inter * 2 <= 65536;
+#endif
+	if ( gu_two )
+		nvfp4_moe_gate_up<16, true, 2><<<gu_grid, 512, MAX( MIN( rows, 16 ) * t.hidden * 2, 16 * 2 * 2 * 8 * 32 * 4 ), stream>>>( t, x, disp, route_idx, nullptr, topk, act_limit, h );
+	else
+		nvfp4_moe_gate_up<16, true><<<gu_grid, 512, MAX( MIN( rows, gu_rows ) * t.hidden * 2, 16 * 2 * 8 * 32 * 4 ), stream>>>( t, x, disp, route_idx, nullptr, topk, act_limit, h );
+	if ( dn_two )
+		nvfp4_moe_down<8, true, 2><<<dn_grid, 256, MAX( MIN( rows, 16 ) * t.inter * 2, 8 * 2 * 8 * 32 * 4 ), stream>>>( t, h, disp, route_idx, route_w, rows, topk, partial, counters, out );
+	else
+		nvfp4_moe_down<8, true><<<dn_grid, 256, MAX( MIN( rows, dn_rows ) * t.inter * 2, 8 * 8 * 32 * 4 ), stream>>>( t, h, disp, route_idx, route_w, rows, topk, partial, counters, out );
 }
 
 } // namespace engine::modules
