@@ -145,6 +145,12 @@ chunk's rows are owned a quarter per rank (`gr_rows`): a rank mixes, gates and a
 by row instead of all-reduced and the mixed rows all-gathered, and the streams are gathered whole before the PLE layer and the head. Forwards with
 drafter taps, steering or a looped core mix every row on every rank.
 
+With NVFP4 routed experts, all resident, a prompt prefills four 512-row chunks at a time layer by layer (`prefill_window`): every chunk runs a
+layer's attention or GDN site and its router, the routed experts run once over the window's rows on the tiled kernels (`moe_tiled_routes`: the
+routes sorted by expert into tiles of 64, an expert's weights decoded once per 32 of its rows), and every chunk then finishes the layer. A
+route's sums do not depend on its tile, so the logits equal those of chunk-by-chunk prefill; the MTP head's prompt pass reads each chunk's
+streams afterwards. Not with a DFlash2 drafter (it reads every chunk's taps), images, a looped core, steering or `expert_cache` below 1.
+
 * Parallelism: `tp` 1, 2 or 4. GDN, attention and the dense projections are split over the ranks, the routed experts are placed whole (512 / `tp` per
   rank), the shared expert runs on rank 0 beside the routed ones, and the vocabulary is sharded for the head. The EXL3 conversion keeps 61 GB of
   weights on the GPUs (15.3 GiB per GPU at `tp` 4); `expert_cache` below 1 keeps the cold experts in pinned host memory (`cpu_experts` hands part of them
@@ -173,6 +179,8 @@ drafter taps, steering or a looped core mix every row on every rank.
   from the outputs of layers 5, 15, 25, 35 and 45 (each the mean of the four streams), kept in a per-slot ring of the last 2048 positions that
   prefix-cache snapshots carry; it is tensor-parallel like the target. Greedy output equals plain decoding with either.
 * Context: decode attends the QSA selection through a sparse kernel, so it stays nearly flat in context; the 256K window with 2 slots fits.
+  Prefill chunks past the budget run the sparse attention on consecutive rows together (`qsa_group`): a block takes the union of their
+  selected keys once and masks each key to the rows that chose it.
 * Prefix snapshots hold the GDN state, conv history, the n-gram conv ring and token context, KV rows and pooled index keys.
 * Tokenizer: the split regex differs from Qwen3.8-27B's (marks are not letters), handled in `tokenizer.cpp`.
 * Known limit: when the model writes about its own chat template inside a thinking block it can emit the real `<|im_end|>` token, which ends the

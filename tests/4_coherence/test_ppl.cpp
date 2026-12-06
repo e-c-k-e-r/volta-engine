@@ -919,9 +919,9 @@ int main( int argc, char** argv ) {
 	ENGINE_ASSERT( mc.init( cfg ), "ModelCluster init failed" );
 	const int V = mc.metadata().vocab_size;
 	mc.reset_slot( 0 );
-	// GLM with a prefill window and glm_logit_rows for it: several chunks per forward, layer by layer (the routed experts of a layer read once
+	// GLM (or a model with a prefill window) and glm_logit_rows for it: several chunks per forward, layer by layer (the routed experts of a layer read once
 	// per window: streamed experts are read from disk once per window instead of once per chunk), every row's logits kept
-	const int win = layered && chunk > pod::MAX_BATCH ? std::max( 1, std::min( { mc.window_chunks(), engine::runtime::options().glm_logit_rows / chunk, 16 } ) ) : 1;
+	const int win = ( layered || mc.window_chunks() > 1 ) && chunk > pod::MAX_BATCH ? std::max( 1, std::min( { mc.window_chunks(), engine::runtime::options().glm_logit_rows / chunk, 16 } ) ) : 1;
 	const int span = win * chunk;   // rows of one forward at most
 	if ( win > 1 ) std::printf( "[test_ppl] %d chunks of %d rows per forward (prefill window)\n", win, chunk );
 	std::vector<backend::half_t> logits( static_cast<size_t>( span ) * V );

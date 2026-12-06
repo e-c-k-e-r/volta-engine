@@ -616,7 +616,10 @@ int ModelCluster::prefill( const int* tokens, int count, int slot, int chunk, Ca
 			} );
 			int p = pos;
 			for ( int c = 0; c < n; ++c ) {
-				if ( runner_ ) runner_->on_prefill_chunk( slot, tokens + p, win[c].count, pos0 + p );
+				if ( runner_ ) {
+					for ( int d = 0; d < tp_; ++d ) models_[d]->window_select( c );
+					runner_->on_prefill_chunk( slot, tokens + p, win[c].count, pos0 + p );
+				}
 				p += win[c].count;
 			}
 			last_rows = win[n - 1].count;

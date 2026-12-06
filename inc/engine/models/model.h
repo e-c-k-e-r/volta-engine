@@ -171,6 +171,10 @@ public:
 		}
 	}
 
+	// After forward_window: makes chunk c of the window the "last forward" whose final rows a speculator's prompt pass reads (the MTP head's
+	// on_prefill_chunk), as if the chunks had run one after the other; the cluster calls it before each chunk's on_prefill_chunk
+	virtual void window_select( int c ) { (void) c; }
+
 	// The prompt tokens of the window that will follow the next forward_window call (a model with host-side lookups starts fetching them early; the
 	// pointer must stay valid until that call returns)
 	virtual void set_prefetch_hint( const int* tokens, int count, int slot, int pos0 ) { (void) tokens; (void) count; (void) slot; (void) pos0; }

@@ -121,6 +121,10 @@ public:
 
 	void embed_tokens( const int* token_ids, int count, backend::stream_t stream = nullptr ) override;
 	void forward( const pod::BatchRows& rows, backend::stream_t stream = nullptr ) override;
+	// Prefill window (prefill_window): consecutive chunks of one slot layer by layer, the routed experts of a layer once over all their rows
+	int window_chunks() const override { return window_; }
+	void forward_window( const int* tokens, const pod::BatchRows* chunks, int n, backend::stream_t stream = nullptr ) override;
+	void window_select( int c ) override;
 	void sample_tokens( int* out_preds, int count, backend::stream_t stream = nullptr ) override;
 	bool sample_local( int* out_tokens, float* out_vals, int count, backend::stream_t stream = nullptr ) override;
 	bool topk_local( float* out_vals, int* out_ids, int count, backend::stream_t stream = nullptr ) override;
@@ -236,6 +240,25 @@ private:
 	void gdn_forward( const Qwen4ExpLayerWeights& lw, int linear_idx, int m, backend::stream_t stream );
 	// MoE sublayer: mixed_ in, this rank's partial result (routed experts of the rank, plus the shared expert on rank 0) in y_
 	void moe_forward( const Qwen4ExpLayerWeights& lw, int m, backend::stream_t stream, bool defer_shared = false );
+	// Its parts: the router (topk_idx_ / topk_w_ from mixed_) and rank 0's shared expert (sh_out_, or with defer_shared only its gate in sh_gate_)
+	void moe_route( const Qwen4ExpLayerWeights& lw, int m, backend::stream_t stream );
+	void shared_expert( const Qwen4ExpLayerWeights& lw, int m, backend::stream_t stream, bool defer_shared );
+	// The head's mixer and vocabulary shard over the finished streams (lm_mode_)
+	void head_forward( int m, backend::stream_t stream, int out_row0 = 0 );
+	int logit_rows_ = 0;   // rows of logits_ (glm_logit_rows for a scoring tool's prefill windows)
+	// Row ownership of a prefill forward of m rows (row_own_, own_per_, own0_, own1_)
+	void own_rows( int m );
+	// Prefill window buffers: chunk c's streams (chunk 0 in streams_base_), the window's mixed rows and expert outputs, the gates and routes of its chunks
+	int window_ = 1;
+	float* streams_base_ = nullptr;
+	float* win_streams_ = nullptr;         // [window - 1][R, hc, hidden]
+	backend::half_t* win_mixed_ = nullptr;  // [window * R, hidden]
+	backend::half_t* win_y_ = nullptr;      // [window * R, hidden]
+	float* win_post_ = nullptr;             // [window][R, hc]
+	int* win_topk_idx_ = nullptr;           // [window * R, top_k]
+	backend::half_t* win_topk_w_ = nullptr;
+	int win_rows_[16] = {};                 // the last window's chunk sizes (window_select)
+	int win_n_ = 0;
 	// Debug trace (trace_layers): the first position of the forward, rows of streams or of an fp16 matrix
 	size_t copy_kv_rows( int slot_id, int from, int tokens, char* host, bool to_host, backend::stream_t stream );   // returns the bytes moved
 	void copy_pool_rows( int slot_id, int from, int tokens, char* host, bool to_host, backend::stream_t stream );

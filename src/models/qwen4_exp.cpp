@@ -367,8 +367,10 @@ bool Qwen4ExpPipeline::init( int device_id, pod::MemoryArena& arena, engine::com
 	}
 	// Logits (vocabulary-parallel head) and the sampling scratch
 	{
-		int logit_shape[2] = { R, lm_shard_cols_ };
+		// glm_logit_rows: a scoring tool keeps every row's logits of a prefill window
+		int logit_shape[2] = { MAX( R, runtime::options().glm_logit_rows ), lm_shard_cols_ };
 		logits_ = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, logit_shape, 2 );
+		logit_rows_ = logit_shape[0];
 		d_argmax_idx_ = static_cast<int*>( engine::core::arena_alloc( arena, R * sizeof( int ) ) );
 		d_argmax_val_ = static_cast<float*>( engine::core::arena_alloc( arena, R * sizeof( float ) ) );
 		h_argmax_idx_ = static_cast<int*>( engine::core::host_alloc_pinned( R * sizeof( int ) ) );
@@ -417,6 +419,36 @@ bool Qwen4ExpPipeline::init( int device_id, pod::MemoryArena& arena, engine::com
 	topk_idx_ = static_cast<int*>( engine::core::arena_alloc( arena, static_cast<size_t>( R ) * config_.top_k * sizeof( int ) ) );
 	topk_w_ = static_cast<backend::half_t*>( engine::core::arena_alloc( arena, static_cast<size_t>( R ) * config_.top_k * sizeof( backend::half_t ) ) );
 	moe_scratch_ = engine::modules::MoE::alloc_scratch( arena, config_.num_experts / tp_, config_.top_k, H, config_.moe_intermediate, R, nv_model_ || !runtime::options().nvfp4_experts.empty() || !runtime::options().mtp_head_dir.empty() );
+	streams_base_ = streams_.ptr<float>();
+	// Prefill window: with NVFP4 routed experts all resident, consecutive chunks of a prompt run layer by layer and a layer's experts once over all
+	// their rows (the tiled kernels; 4 chunks give Qwen4-35B-A3B 64 routes an expert). Not with readers of every chunk's rows between layers (a
+	// looped core, steering, Hessians, traces, the route / QSA dumps and replays, training-input dumps)
+	{
+		const auto& o = runtime::options();
+		const int pw = o.prefill_window < 0 ? 4 : o.prefill_window;
+		const bool nv_experts = nv_model_ || !o.nvfp4_experts.empty();
+		const bool readers = loop_.on || steer_.on() || !o.hessian_dir.empty() || !o.trace_layers.empty() || !o.route_dump.empty() || !o.router_dump.empty() ||
+			!o.qsa_dump.empty() || !o.route_replay.empty() || !o.qsa_replay.empty() || !o.train_inputs.empty();
+#if defined(ENGINE_BACKEND_CUDA) && ENGINE_BACKEND_CUDA == 1
+		const bool cuda = true;
+#else
+		const bool cuda = false;
+#endif
+		window_ = ( cuda && pw > 1 && nv_experts && !readers && o.moe_tiled_routes > 0 && o.expert_cache >= 1.0 && o.cpu_experts <= 0.0 && H % 128 == 0 &&
+			config_.moe_intermediate % 128 == 0 ) ? MIN( pw, 16 ) : 1;
+		if ( window_ > 1 ) {
+			const size_t W = static_cast<size_t>( window_ ), hc = static_cast<size_t>( config_.hc_mult ), K = static_cast<size_t>( config_.top_k );
+			win_streams_ = static_cast<float*>( engine::core::arena_alloc( arena, ( W - 1 ) * R * hc * H * sizeof( float ) ) );
+			win_mixed_ = static_cast<backend::half_t*>( engine::core::arena_alloc( arena, W * R * H * sizeof( backend::half_t ) ) );
+			win_y_ = static_cast<backend::half_t*>( engine::core::arena_alloc( arena, W * R * H * sizeof( backend::half_t ) ) );
+			win_post_ = static_cast<float*>( engine::core::arena_alloc( arena, W * R * hc * sizeof( float ) ) );
+			win_topk_idx_ = static_cast<int*>( engine::core::arena_alloc( arena, W * R * K * sizeof( int ) ) );
+			win_topk_w_ = static_cast<backend::half_t*>( engine::core::arena_alloc( arena, W * R * K * sizeof( backend::half_t ) ) );
+#if defined(ENGINE_BACKEND_CUDA) && ENGINE_BACKEND_CUDA == 1
+			engine::modules::MoE::alloc_tiled( arena, moe_scratch_, window_ * R, config_.top_k, config_.num_experts / tp_, H, config_.moe_intermediate );
+#endif
+		}
+	}
 	int sh_shape[2] = { R, config_.shared_intermediate };
 	sh_gate_buf_ = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, sh_shape, 2 );
 	sh_up_buf_ = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, sh_shape, 2 );
@@ -993,6 +1025,7 @@ void Qwen4ExpPipeline::forward( const pod::BatchRows& rows, backend::stream_t st
 	ENGINE_ASSERT( rows.count >= 1 && rows.count <= pod::MAX_ROWS, "Qwen4ExpPipeline::forward: row count out of range" );
 	backend::set_device( rank_ );
 	const int m = rows.count;
+	streams_.data = streams_base_;   // a prefill window may have left a later chunk's streams selected
 	static const bool ple_timing = runtime::options().ple_log;
 	if ( ple_timing && rank_ == 0 ) ple_times().forward_start( m );
 	key_hint_ = rows.pos[m - 1] + 1;
@@ -1645,6 +1678,44 @@ void Qwen4ExpPipeline::ple_forward( int m, backend::stream_t stream ) {
 	engine::modules::PLE::ring_update( ple_normed_, ple_ring_, d_rows_, m, hc * H, stream );
 }
 
+void Qwen4ExpPipeline::shared_expert( const Qwen4ExpLayerWeights& lw, int m, backend::stream_t sh_stream, bool defer_shared ) {
+	const int H = config_.hidden_size;
+	// one launch for gate and up (on the side stream beside the routed experts when it overlaps: the fused MoE kernels use no trellis workspace)
+	bool fused_sh = false;
+	if ( !lora_ ) {
+		const pod::LinearWeight* ws[2] = { &lw.shared_gate, &lw.shared_up };
+		pod::TensorView* outs[2] = { &sh_gate_buf_, &sh_up_buf_ };
+		fused_sh = trellis_multi( mixed_, 2, ws, outs, sh_stream );
+	}
+	if ( !fused_sh ) {
+		engine::modules::Linear::forward( mixed_, lw.shared_gate, sh_gate_buf_, sh_stream );
+		engine::modules::Linear::forward( mixed_, lw.shared_up, sh_up_buf_, sh_stream );
+	}
+	if ( lora_ ) {
+		lora_site( lora_->sh_gate, mixed_.data, sh_gate_buf_.data, m, sh_stream, true );
+		lora_site( lora_->sh_up, mixed_.data, sh_up_buf_.data, m, sh_stream, true );
+	}
+	engine::modules::SwiGLU::forward( sh_gate_buf_, sh_up_buf_, sh_inter_buf_, sh_stream );
+	hessian( hess_layer_, 3, sh_inter_buf_.data, config_.shared_intermediate, m, sh_stream );
+	engine::modules::Linear::forward( sh_inter_buf_, lw.shared_down, sh_out_, sh_stream );
+	if ( lora_ ) lora_site( lora_->sh_down, sh_inter_buf_.data, sh_out_.data, m, sh_stream, true );
+	// the fused all-reduce adds gate * shared output when it reduces y_, so only the gate is computed here (beside the experts)
+#if ENGINE_BACKEND_CUDA
+	if ( defer_shared ) engine::modules::GatedResidual::shared_gate( mixed_.ptr<const backend::half_t>(), lw.shared_expert_gate.ptr<const backend::half_t>(), sh_gate_.ptr<float>(), m, H, sh_stream );
+#else
+	( void ) defer_shared;
+	( void ) H;
+#endif
+}
+
+void Qwen4ExpPipeline::moe_route( const Qwen4ExpLayerWeights& lw, int m, backend::stream_t stream ) {
+	engine::modules::MoERouter::route_softmax_topk( mixed_, lora_ && lora_->router.data ? lora_->router : lw.router, topk_idx_, topk_w_, config_.hidden_size, config_.num_experts, config_.top_k, stream, m );
+	if ( &lw == &layers_[0] ) trace_route( 700, m, stream );
+	dump_router( m, stream );
+	dump_router_logits( lw, m, stream );
+	replay_routes( m, stream );
+}
+
 void Qwen4ExpPipeline::moe_forward( const Qwen4ExpLayerWeights& lw, int m, backend::stream_t stream, bool defer_shared ) {
 	const int H = config_.hidden_size;
 	// Decode rows on CUDA: the shared expert (rank 0) runs on a side stream beside the router and the fused MoE kernels; neither side touches the
@@ -1652,36 +1723,8 @@ void Qwen4ExpPipeline::moe_forward( const Qwen4ExpLayerWeights& lw, int m, backe
 	const bool overlap = rank_ == 0 && side_stream_ != nullptr && engine::modules::MoE::fused_decode( lw.experts, moe_scratch_, m );
 	backend::stream_t sh_stream = overlap ? side_stream_ : stream;
 	if ( overlap ) backend::stream_fork( stream, sh_stream );
-	if ( rank_ == 0 ) {
-		// one launch for gate and up (on the side stream beside the routed experts when it overlaps: the fused MoE kernels use no trellis workspace)
-		bool fused_sh = false;
-		if ( !lora_ ) {
-			const pod::LinearWeight* ws[2] = { &lw.shared_gate, &lw.shared_up };
-			pod::TensorView* outs[2] = { &sh_gate_buf_, &sh_up_buf_ };
-			fused_sh = trellis_multi( mixed_, 2, ws, outs, sh_stream );
-		}
-		if ( !fused_sh ) {
-			engine::modules::Linear::forward( mixed_, lw.shared_gate, sh_gate_buf_, sh_stream );
-			engine::modules::Linear::forward( mixed_, lw.shared_up, sh_up_buf_, sh_stream );
-		}
-		if ( lora_ ) {
-			lora_site( lora_->sh_gate, mixed_.data, sh_gate_buf_.data, m, sh_stream, true );
-			lora_site( lora_->sh_up, mixed_.data, sh_up_buf_.data, m, sh_stream, true );
-		}
-		engine::modules::SwiGLU::forward( sh_gate_buf_, sh_up_buf_, sh_inter_buf_, sh_stream );
-		hessian( hess_layer_, 3, sh_inter_buf_.data, config_.shared_intermediate, m, sh_stream );
-		engine::modules::Linear::forward( sh_inter_buf_, lw.shared_down, sh_out_, sh_stream );
-		if ( lora_ ) lora_site( lora_->sh_down, sh_inter_buf_.data, sh_out_.data, m, sh_stream, true );
-		// the fused all-reduce adds gate * shared output when it reduces y_, so only the gate is computed here (beside the experts)
-#if ENGINE_BACKEND_CUDA
-		if ( defer_shared ) engine::modules::GatedResidual::shared_gate( mixed_.ptr<const backend::half_t>(), lw.shared_expert_gate.ptr<const backend::half_t>(), sh_gate_.ptr<float>(), m, H, sh_stream );
-#endif
-	}
-	engine::modules::MoERouter::route_softmax_topk( mixed_, lora_ && lora_->router.data ? lora_->router : lw.router, topk_idx_, topk_w_, H, config_.num_experts, config_.top_k, stream, m );
-	if ( &lw == &layers_[0] ) trace_route( 700, m, stream );
-	dump_router( m, stream );
-	dump_router_logits( lw, m, stream );
-	replay_routes( m, stream );
+	if ( rank_ == 0 ) shared_expert( lw, m, sh_stream, defer_shared );
+	moe_route( lw, m, stream );
 	const int per_rank = config_.num_experts / tp_;
 	// Plain SiLU gating (no swiglu limit): act_limit 0
 	// A prefill chunk reads the layer's cold experts from device scratch, copied a layer ahead (the tier's explicit copy; reading them from host memory per
@@ -2030,12 +2073,7 @@ void Qwen4ExpPipeline::mlp_site( const Qwen4ExpLayerWeights& lw, int L, int m, b
 	if ( !normed_ready_ ) defer_apply();
 }
 
-void Qwen4ExpPipeline::forward_body( int m, backend::stream_t stream ) {
-	const int H = config_.hidden_size, hc = config_.hc_mult;
-	apply_pending_ = false;
-	// Prefill chunks without readers of every row's streams mid-forward (drafter taps, steering, a looped core, layer traces / Hessians): row ownership.
-	// Each rank mixes its own rows of every gated residual; the sublayer outputs are reduce-scattered by row (instead of all-reduced) and the mixed rows
-	// all-gathered (the same bytes over the links), the streams gathered whole before the PLE layer and after the last layer
+void Qwen4ExpPipeline::own_rows( int m ) {
 #if ENGINE_BACKEND_CUDA
 	static const bool rows_on = runtime::options().gr_rows && runtime::options().hessian_dir.empty() && runtime::options().trace_layers.empty();
 #else
@@ -2047,6 +2085,15 @@ void Qwen4ExpPipeline::forward_body( int m, backend::stream_t stream ) {
 		own0_ = MIN( m, rank_ * own_per_ );
 		own1_ = rank_ == tp_ - 1 ? m : MIN( m, own0_ + own_per_ );
 	}
+}
+
+void Qwen4ExpPipeline::forward_body( int m, backend::stream_t stream ) {
+	const int H = config_.hidden_size, hc = config_.hc_mult;
+	apply_pending_ = false;
+	// Prefill chunks without readers of every row's streams mid-forward (drafter taps, steering, a looped core, layer traces / Hessians): row ownership.
+	// Each rank mixes its own rows of every gated residual; the sublayer outputs are reduce-scattered by row (instead of all-reduced) and the mixed rows
+	// all-gathered (the same bytes over the links), the streams gathered whole before the PLE layer and after the last layer
+	own_rows( m );
 	dump_train_input( 0, embed_rows_.data, m, H, nullptr, 0, stream );
 	engine::modules::GatedResidual::init_streams( embed_rows_.ptr<const backend::half_t>(), streams_.ptr<float>(), m, H, hc, stream );
 	trace_rows( 1000, streams_.data, true, m, stream );
@@ -2088,7 +2135,12 @@ void Qwen4ExpPipeline::forward_body( int m, backend::stream_t stream ) {
 		row_own_ = false;
 	}
 
-	// Final mixer (the gated residual without the post gate) collapses the streams into the head's input; every rank projects its vocabulary shard
+	head_forward( m, stream );
+}
+
+// Final mixer (the gated residual without the post gate) collapses the streams into the head's input; every rank projects its vocabulary shard
+void Qwen4ExpPipeline::head_forward( int m, backend::stream_t stream, int out_row0 ) {
+	const int H = config_.hidden_size, hc = config_.hc_mult;
 	if ( lm_mode_ == pod::BatchRows::LOGITS_NONE ) return;
 	const int first = ( lm_mode_ == pod::BatchRows::LOGITS_LAST ) ? m - 1 : 0;
 	const int n = ( lm_mode_ == pod::BatchRows::LOGITS_LAST ) ? 1 : m;
@@ -2096,10 +2148,139 @@ void Qwen4ExpPipeline::forward_body( int m, backend::stream_t stream ) {
 		streams_.ptr<const float>() + static_cast<size_t>( first ) * hc * H, final_mixer_.norm.ptr<const backend::half_t>(), final_mixer_.down.ptr<const backend::half_t>(),
 		final_mixer_.up.ptr<const backend::half_t>(), nullptr, mixed_.ptr<backend::half_t>(), post_, gr_scratch_, n, H, hc, config_.hc_rank, config_.rms_norm_eps, stream );
 	pod::TensorView hin = pod::make_tensor_2d( mixed_.ptr<backend::half_t>(), pod::DType::FP16, n, H );
-	pod::TensorView lout = pod::make_tensor_2d( logits_.ptr<backend::half_t>(), pod::DType::FP16, n, lm_shard_cols_ );
+	pod::TensorView lout = pod::make_tensor_2d( logits_.ptr<backend::half_t>() + static_cast<size_t>( out_row0 ) * lm_shard_cols_, pod::DType::FP16, n, lm_shard_cols_ );
 	hessian( 0, 4, hin.data, H, n, stream );
 	engine::modules::Linear::forward( hin, lm_head_, lout, stream );
 	steer_.penalize( lout.ptr<backend::half_t>(), lm_shard_cols_, d_rows_, first, n, rank_ * lm_shard_real_cols_, lm_shard_real_cols_, stream );
+}
+
+// A prefill window: consecutive chunks of one slot, layer by layer. Every chunk runs a layer's sites up to its MoE router; the routed experts then
+// run once over all the window's rows (the tiled kernels decode an expert's weights once per 32 of its rows instead of once per 8 or 16 of a
+// chunk's), and every chunk finishes the layer (rank 0's shared expert, the reduce, the deferred gated add). Each chunk keeps its own streams,
+// gates and pending add; its mixed rows, expert outputs and routes are slices of window buffers. Only the last chunk's head runs; window_select
+// hands a speculator's prompt pass each chunk's final streams afterwards.
+void Qwen4ExpPipeline::forward_window( const int* tokens, const pod::BatchRows* chunks, int n, backend::stream_t stream ) {
+	ENGINE_ASSERT( weights_loaded_ && window_ > 1 && n >= 1 && n <= window_, "Qwen4ExpPipeline::forward_window: no window configured" );
+	backend::set_device( rank_ );
+	const int H = config_.hidden_size, hc = config_.hc_mult, K = config_.top_k, R = pod::MAX_ROWS;
+	int off[17] = {};
+	for ( int c = 0; c < n; ++c ) {
+		ENGINE_ASSERT( chunks[c].count > pod::MAX_BATCH && chunks[c].count <= R, "Qwen4ExpPipeline::forward_window: chunk size out of range" );
+		off[c + 1] = off[c] + chunks[c].count;
+		win_rows_[c] = chunks[c].count;
+	}
+	win_n_ = n;
+	const int total = off[n];
+	void* const mixed0 = mixed_.data;
+	void* const y0 = y_.data;
+	float* const post0 = post_;
+	int* const ti0 = topk_idx_;
+	backend::half_t* const tw0 = topk_w_;
+	bool pend[16] = {};
+	int cur = -1;
+	auto bind = [&]( int c ) {
+		if ( cur >= 0 ) pend[cur] = apply_pending_;
+		cur = c;
+		const int m = chunks[c].count;
+		streams_.data = c == 0 ? streams_base_ : win_streams_ + static_cast<size_t>( c - 1 ) * R * hc * H;
+		mixed_.data = win_mixed_ + static_cast<size_t>( off[c] ) * H;
+		y_.data = win_y_ + static_cast<size_t>( off[c] ) * H;
+		post_ = win_post_ + static_cast<size_t>( c ) * R * hc;
+		topk_idx_ = win_topk_idx_ + static_cast<size_t>( off[c] ) * K;
+		topk_w_ = win_topk_w_ + static_cast<size_t>( off[c] ) * K;
+		set_rows( m );
+		apply_pending_ = pend[c];
+		normed_ready_ = false;
+		key_hint_ = chunks[c].pos[m - 1] + 1;
+		backend::memcpy_async( d_rows_, &chunks[c], chunks[c].upload_bytes(), backend::Copy::H2D, stream );
+		own_rows( m );
+		return m;
+	};
+	lm_mode_ = chunks[n - 1].logits_mode;
+	last_rows_ = ( lm_mode_ == pod::BatchRows::LOGITS_NONE ) ? 0 : ( lm_mode_ == pod::BatchRows::LOGITS_LAST ? 1 : chunks[n - 1].count );
+	attn_tc_ = true;
+	qsa_wide_ = false;
+	ple_rows_ = nullptr;
+	lora_ = nullptr;
+	for ( int c = 0; c < n; ++c ) {
+		const int m = bind( c );
+		embed_tokens( tokens + off[c], m, stream );
+		engine::modules::GatedResidual::init_streams( embed_rows_.ptr<const backend::half_t>(), streams_.ptr<float>(), m, H, hc, stream );
+		apply_pending_ = false;
+	}
+	int linear_idx = 0, attn_idx = 0;
+	const int per_rank = config_.num_experts / tp_;
+	for ( int L = 0; L < config_.num_layers; ++L ) {
+		auto& lw = layers_[L];
+		if ( L == config_.ple_layer ) {
+			for ( int c = 0; c < n; ++c ) {
+				const int m = bind( c );
+				host_tokens_.assign( tokens + off[c], tokens + off[c] + m );
+				ple_prepare( chunks[c], m, stream );
+				if ( row_own_ ) {   // the PLE layer reads and updates every row's streams
+					flush_apply( m, stream );
+					ring_->all_gather_rows( streams_.data, static_cast<size_t>( hc ) * H * sizeof( float ), m, own_per_, stream );
+				}
+				ple_forward( m, stream );
+			}
+		}
+		const int idx = lw.is_full_attention ? attn_idx++ : linear_idx++;
+		for ( int c = 0; c < n; ++c ) {
+			const int m = bind( c );
+			attn_site( lw, idx, L, m, stream, nullptr );
+			gr_mix( lw.mlp_hc, true, m, stream );
+			moe_route( lw, m, stream );
+		}
+		// the routed experts over the whole window
+		pod::TensorView xw = pod::make_tensor_2d( win_mixed_, pod::DType::FP16, total, H );
+		pod::TensorView yw = pod::make_tensor_2d( win_y_, pod::DType::FP16, total, H );
+		engine::modules::MoE::forward( xw, lw.experts, win_topk_idx_, win_topk_w_, yw, rank_ * per_rank, ( rank_ + 1 ) * per_rank, moe_scratch_, 0.0f, stream );
+		for ( int c = 0; c < n; ++c ) {
+			const int m = bind( c );
+			if ( rank_ == 0 ) {
+				shared_expert( lw, m, stream, false );
+				engine::modules::GatedResidual::add_sigmoid_gated( y_.ptr<backend::half_t>(), sh_out_.ptr<const backend::half_t>(), mixed_.ptr<const backend::half_t>(),
+					lw.shared_expert_gate.ptr<const backend::half_t>(), m, H, stream );
+			}
+			site_reduce( m, nullptr, stream );
+			defer_apply();
+		}
+	}
+	for ( int c = 0; c < n; ++c ) {
+		const int m = bind( c );
+		flush_apply( m, stream );
+		if ( row_own_ ) ring_->all_gather_rows( streams_.data, static_cast<size_t>( hc ) * H * sizeof( float ), m, own_per_, stream );
+	}
+	// The head over the last chunk (its streams and rows stay bound), the other views back on their own buffers; a scoring pass (every chunk
+	// LOGITS_ALL, glm_logit_rows covering the window) keeps every chunk's logits, chunk c's from row off[c]
+	mixed_.data = mixed0;
+	y_.data = y0;
+	post_ = post0;
+	topk_idx_ = ti0;
+	topk_w_ = tw0;
+	apply_pending_ = false;
+	row_own_ = false;
+	bool all = true;
+	for ( int c = 0; c < n; ++c ) all = all && chunks[c].logits_mode == pod::BatchRows::LOGITS_ALL;
+	if ( all && n > 1 ) {
+		ENGINE_ASSERT( total <= logit_rows_, "Qwen4ExpPipeline::forward_window: the logits of every row need glm_logit_rows covering the window" );
+		for ( int c = 0; c < n; ++c ) {
+			streams_.data = c == 0 ? streams_base_ : win_streams_ + static_cast<size_t>( c - 1 ) * R * hc * H;
+			set_rows( chunks[c].count );
+			head_forward( chunks[c].count, stream, off[c] );
+		}
+		last_rows_ = total;
+		logits_.shape[0] = total;
+		return;
+	}
+	set_rows( chunks[n - 1].count );
+	head_forward( chunks[n - 1].count, stream );
+}
+
+void Qwen4ExpPipeline::window_select( int c ) {
+	if ( c < 0 || c >= win_n_ ) return;
+	streams_.data = c == 0 ? streams_base_ : win_streams_ + static_cast<size_t>( c - 1 ) * pod::MAX_ROWS * config_.hc_mult * config_.hidden_size;
+	set_rows( win_rows_[c] );
 }
 
 // DFlash2 taps: the completed output of the layer (the gated add of its MLP site applied), mean of the streams, into the slot's ring
