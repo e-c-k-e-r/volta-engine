@@ -181,7 +181,7 @@ int main() {
 	pod::SlotRef sr; sr.rows = d_rows; sr.row = 0; sr.stride = slot_stride;
 	pod::TensorView qt = pod::make_tensor_2d( d_qlat, pod::DType::FP16, R, 16 * LORA );
 	pod::TensorView ot = pod::make_tensor_2d( d_olat, pod::DType::FP16, R, 16 * LORA );
-	for ( int nrows : { 8, R } ) {
+	for ( int nrows : { 7, 8, R } ) {
 		pod::TensorView qt2 = pod::make_tensor_2d( d_qlat, pod::DType::FP16, nrows, 16 * LORA );
 		pod::TensorView ot2 = pod::make_tensor_2d( d_olat, pod::DType::FP16, nrows, 16 * LORA );
 		MLALatent::attend( d_cache, qt2, ot2, layer, max_seq, nrows, 16, sr, d_ws, 0, 0, d_idx, d_nk );

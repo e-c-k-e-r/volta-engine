@@ -1,4 +1,6 @@
 #include "engine/modules/mla.h"
+#include "engine/core/scratch.h"
+#include "engine/runtime/options.h"
 #include "kv_quant.cuh"
 #include "../../../kernels/cuda/mma_sm80.cuh"
 #include <cuda_fp16.h>
@@ -335,7 +337,9 @@ void latent_attn_kernel(
 #define LT_OFF_A ( LT_OFF_P + LT_BQ * LT_VS * 2 )
 #define LT_SMEM ( LT_OFF_A + LT_BQ * 12 )
 
-template <KVQ Q>
+// LIST (the row pairs of a sparse selection, pair_union_kernel): the block's two rows walk their union list instead of every position up to
+// theirs, a key counting for a row when its mask bit for the row is set (bit 2: the key is in the second row's slot)
+template <KVQ Q, bool LIST>
 __global__ __launch_bounds__( 256 )
 void latent_prefill_tc_kernel(
 	const half* __restrict__ q_lat,
@@ -350,7 +354,11 @@ void latent_prefill_tc_kernel(
 	const pod::BatchRows* __restrict__ rows,
 	int count,
 	float scale,
-	int nsplit
+	int nsplit,
+	const int* __restrict__ u_pos = nullptr,
+	const uint8_t* __restrict__ u_mask = nullptr,
+	const int* __restrict__ u_n = nullptr,
+	int u_stride = 0
 ) {
 	constexpr int HEADS = 16;
 	extern __shared__ __align__( 16 ) unsigned char lt_smem[];
@@ -377,6 +385,11 @@ void latent_prefill_tc_kernel(
 	for ( int r = q_base / HEADS; r <= last_row; ++r ) max_pos = max( max_pos, rows->pos[r] );
 	max_pos = min( max_pos, max_seq - 1 );
 	const LatentAddr kaddr = latent_addr( pg, rows->slot[q_base / HEADS], slot_stride, layer, max_seq );
+	const LatentAddr kaddr2 = latent_addr( pg, rows->slot[last_row], slot_stride, layer, max_seq );
+	const int* up = LIST ? u_pos + static_cast<size_t>( blockIdx.x ) * u_stride : nullptr;
+	const uint8_t* um = LIST ? u_mask + static_cast<size_t>( blockIdx.x ) * u_stride : nullptr;
+	const int n_list = LIST ? u_n[blockIdx.x] : 0;
+	(void) kaddr2;
 
 	// Softmax role: 8 lanes per query row, 4 keys each
 	const int srow = tid >> 3;
@@ -430,19 +443,28 @@ void latent_prefill_tc_kernel(
 	uint4 pk[4][2];
 	auto fetch = [&]( int kb ) {
 		LatentSrc ks[2];
+		bool kv[2];
 		#pragma unroll
-		for ( int kk = 0; kk < 2; ++kk ) ks[kk] = kaddr.src( min( kb + 2 * st_p + kk, max_pos ), cache, cscale );
+		for ( int kk = 0; kk < 2; ++kk ) {
+			const int j = kb + 2 * st_p + kk;
+			if constexpr ( LIST ) {
+				kv[kk] = j < n_list;
+				const int jj = kv[kk] ? j : 0;
+				ks[kk] = ( kv[kk] && ( um[jj] & 4 ) ? kaddr2 : kaddr ).src( kv[kk] ? up[jj] : 0, cache, cscale );
+			}
+			else {
+				kv[kk] = j <= max_pos;
+				ks[kk] = kaddr.src( min( j, max_pos ), cache, cscale );
+			}
+		}
 		#pragma unroll
 		for ( int j = 0; j < 4; ++j ) {
 			const int c = 2 * warp + st_cl + 16 * j;
 			#pragma unroll
-			for ( int kk = 0; kk < 2; ++kk ) {
-				const int key = 2 * st_p + kk;
-				pk[j][kk] = ( kb + key <= max_pos ) ? latent_ld8<Q>( ks[kk].data, ks[kk].scales, ks[kk].off + c * 8 ) : make_uint4( 0, 0, 0, 0 );
-			}
+			for ( int kk = 0; kk < 2; ++kk ) pk[j][kk] = kv[kk] ? latent_ld8<Q>( ks[kk].data, ks[kk].scales, ks[kk].off + c * 8 ) : make_uint4( 0, 0, 0, 0 );
 		}
 	};
-	const int ntiles = ( max_pos + LT_BK ) / LT_BK;
+	const int ntiles = LIST ? ( n_list + LT_BK - 1 ) / LT_BK : ( max_pos + LT_BK ) / LT_BK;
 	const int kb0 = ( blockIdx.y * ntiles / nsplit ) * LT_BK;
 	const int kb1 = ( ( blockIdx.y + 1 ) * ntiles / nsplit ) * LT_BK;
 	if ( kb0 < kb1 ) fetch( kb0 );
@@ -515,7 +537,7 @@ void latent_prefill_tc_kernel(
 			#pragma unroll
 			for ( int j = 0; j < 4; ++j ) {
 				const int key = sub * 4 + j;
-				const bool ok = svalid && kb + key <= spos;
+				const bool ok = LIST ? svalid && kb + key < n_list && ( ( um[kb + key] >> ( srow >> 4 ) ) & 1 ) : svalid && kb + key <= spos;
 				sv[j] = ok ? ( sS[srow * LT_SS + key] + sS[LT_BQ * LT_SS + srow * LT_SS + key] ) * scale : -1e30f;
 				mx = fmaxf( mx, sv[j] );
 			}
@@ -668,6 +690,99 @@ void latent_prefill_tc_kernel(
 	}
 }
 
+
+// Neighbouring rows of a verify block or a prefill chunk select mostly the same keys: rows 2p and 2p + 1 attend together (the LIST mode of
+// latent_prefill_tc_kernel, 32 queries a key tile) over the union of their lists, each key tagged with the rows that selected it (bit 0: row
+// 2p, bit 1: row 2p + 1). Rows of one slot: a bitmap of the pools each selected (a row under the selection threshold: every pool up to its
+// own), the union's pools in pool order expanded to their tokens, a token counting for a row when its pool is the row's and it is not past
+// the row's position. Rows of two slots: the first row's list, then the second's (bit 2: the second row's slot); a lone last row its list
+constexpr int PU_THREADS = 1024;
+constexpr int PU_POOL = 4;   // DSA::POOL
+__global__ __launch_bounds__( PU_THREADS )
+void pair_union_kernel( const int* __restrict__ sel_idx, const int* __restrict__ sel_n, const pod::BatchRows* __restrict__ rows, int count,
+	int* __restrict__ u_pos, uint8_t* __restrict__ u_mask, int* __restrict__ u_n, int u_stride ) {
+	extern __shared__ unsigned pu_bm[];   // two bitmaps of `words` words
+	__shared__ int s_warp[PU_THREADS / 32];
+	const int p = blockIdx.x, ra = 2 * p, rb = ra + 1, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+	const bool has_b = rb < count;
+	int* up = u_pos + static_cast<size_t>( p ) * u_stride;
+	uint8_t* um = u_mask + static_cast<size_t>( p ) * u_stride;
+	const int pa = rows->pos[ra], pb = has_b ? rows->pos[rb] : -1;
+	const int na = sel_n[ra], nb = has_b ? sel_n[rb] : 0;
+	if ( !has_b || rows->slot[ra] != rows->slot[rb] ) {
+		const int ca = na >= 0 ? na : pa + 1, cb = has_b ? ( nb >= 0 ? nb : pb + 1 ) : 0;
+		for ( int i = tid; i < ca; i += PU_THREADS ) {
+			up[i] = na >= 0 ? sel_idx[static_cast<size_t>( ra ) * DSA_KPAD + i] : i;
+			um[i] = 1;
+		}
+		for ( int i = tid; i < cb; i += PU_THREADS ) {
+			up[ca + i] = nb >= 0 ? sel_idx[static_cast<size_t>( rb ) * DSA_KPAD + i] : i;
+			um[ca + i] = 2 | 4;
+		}
+		if ( tid == 0 ) u_n[p] = ca + cb;
+		return;
+	}
+	const int W = ( max( pa, pb ) / PU_POOL + 1 + 31 ) / 32;
+	unsigned* bma = pu_bm;
+	unsigned* bmb = pu_bm + W;
+	for ( int w = tid; w < W; w += PU_THREADS ) bma[w] = bmb[w] = 0u;
+	__syncthreads();
+	auto mark = [&]( unsigned* bm, int r, int n, int pos ) {
+		if ( n >= 0 ) {
+			for ( int i = tid; i < n; i += PU_THREADS ) {
+				const int pl = sel_idx[static_cast<size_t>( r ) * DSA_KPAD + i] / PU_POOL;
+				atomicOr( bm + ( pl >> 5 ), 1u << ( pl & 31 ) );
+			}
+		}
+		else {
+			for ( int pl = tid; pl <= pos / PU_POOL; pl += PU_THREADS ) atomicOr( bm + ( pl >> 5 ), 1u << ( pl & 31 ) );
+		}
+	};
+	mark( bma, ra, na, pa );
+	mark( bmb, rb, nb, pb );
+	__syncthreads();
+	// thread tid owns the words [w0, w1): its count of the union's pools there, then a block exclusive scan of the counts
+	const int per = ( W + PU_THREADS - 1 ) / PU_THREADS;
+	const int w0 = min( W, tid * per ), w1 = min( W, w0 + per );
+	int cnt = 0;
+	for ( int w = w0; w < w1; ++w ) cnt += __popc( bma[w] | bmb[w] );
+	int v = cnt;
+	#pragma unroll
+	for ( int o = 1; o < 32; o <<= 1 ) {
+		const int n = __shfl_up_sync( 0xffffffffu, v, o );
+		if ( lane >= o ) v += n;
+	}
+	if ( lane == 31 ) s_warp[warp] = v;
+	__syncthreads();
+	if ( warp == 0 ) {
+		int x = s_warp[lane];
+		#pragma unroll
+		for ( int o = 1; o < 32; o <<= 1 ) {
+			const int n = __shfl_up_sync( 0xffffffffu, x, o );
+			if ( lane >= o ) x += n;
+		}
+		s_warp[lane] = x;
+	}
+	__syncthreads();
+	int idx = v - cnt + ( warp > 0 ? s_warp[warp - 1] : 0 );
+	for ( int w = w0; w < w1; ++w ) {
+		unsigned u = bma[w] | bmb[w];
+		while ( u != 0u ) {
+			const int bit = __ffs( u ) - 1;
+			u &= u - 1u;
+			const int pl = w * 32 + bit;
+			const bool ia = ( bma[w] >> bit ) & 1u, ib = ( bmb[w] >> bit ) & 1u;
+			#pragma unroll
+			for ( int k = 0; k < PU_POOL; ++k ) {
+				const int tok = pl * PU_POOL + k;
+				up[idx * PU_POOL + k] = tok;
+				um[idx * PU_POOL + k] = static_cast<uint8_t>( ( ia && tok <= pa ? 1 : 0 ) | ( ib && tok <= pb ? 2 : 0 ) );
+			}
+			++idx;
+		}
+	}
+	if ( tid == 0 ) u_n[p] = s_warp[PU_THREADS / 32 - 1] * PU_POOL;
+}
 
 // Sparse (DSA) variant of the tensor-core latent attention: one block per row, its 16 heads as the 16 queries, and the row's own list
 // of key positions (nsel >= 0) or every position up to its own (nsel < 0) walked in tiles of 32 gathered keys. Tile handling, the
@@ -1125,7 +1240,15 @@ void attend_q( const pod::KVRef& kv, const pod::TensorView& q_lat, pod::TensorVi
 	const bool prefill_per_row = false;
 #endif
 	const bool sparse_path = decode_rows || ( rows > pod::MAX_BATCH && ( sel_idx != nullptr || prefill_per_row ) );
-	if ( heads > 16 && !sparse_path ) {
+	// Rows with a selection, two at a time over the union of their lists (mla_pairs): a key tile serves both rows' 16 heads. From 4 rows: at 2
+	// the pair's single block row leaves the per-row kernel's parallelism unmatched
+	static const bool pairs_on = runtime::options().mla_pairs;
+#if defined(USE_ROCM)
+	const bool pairs = false;   // the two-row tile does not fit an RDNA workgroup
+#else
+	const bool pairs = pairs_on && sel_idx != nullptr && sel_n != nullptr && rows >= 4 && rows <= pod::MAX_ROWS && slot.row == 0;
+#endif
+	if ( heads > 16 && ( !sparse_path || pairs ) ) {
 		// The other kernels take 16 heads: one group of 16 at a time (q_lat / o_lat are stored by group, the workspace is reused)
 		for ( int g = 0; g < heads / 16; ++g ) {
 			pod::TensorView qg = q_lat, og = o_lat;
@@ -1133,6 +1256,35 @@ void attend_q( const pod::KVRef& kv, const pod::TensorView& q_lat, pod::TensorVi
 			qg.data = static_cast<char*>( q_lat.data ) + off;
 			og.data = static_cast<char*>( o_lat.data ) + off;
 			attend_q<Q>( kv, qg, og, layer, max_seq, rows, 16, slot, workspace, key_hint, stream, sel_idx, sel_n, ws_seq );
+		}
+		return;
+	}
+	if ( pairs ) {
+		const int npairs = ( rows + 1 ) / 2, ustride = 2 * DSA_KPAD, maxp = pod::MAX_ROWS / 2;
+		auto* u_pos = static_cast<int*>( engine::core::scratch( "mla.pair_union", static_cast<size_t>( maxp ) * ustride * 5 + static_cast<size_t>( maxp ) * 4 ) );
+		int* u_n = u_pos + static_cast<size_t>( maxp ) * ustride;
+		auto* u_mask = reinterpret_cast<uint8_t*>( u_n + maxp );
+		const int words = ( max_seq / PU_POOL + 1 + 31 ) / 32;
+		const size_t bm_bytes = static_cast<size_t>( 2 ) * words * sizeof( unsigned );
+		static size_t pu_attr[ENGINE_NUM_GPUS] = {};
+		if ( bm_bytes > 48 * 1024 && pu_attr[device] < bm_bytes ) {
+			CUDA_CHECK( cudaFuncSetAttribute( pair_union_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>( bm_bytes ) ) );
+			pu_attr[device] = bm_bytes;
+		}
+		pair_union_kernel<<<npairs, PU_THREADS, bm_bytes, stream>>>( sel_idx, sel_n, slot.rows, rows, u_pos, u_mask, u_n, ustride );
+		static bool pl_attr[ENGINE_NUM_GPUS] = {};
+		if ( !pl_attr[device] ) {
+			CUDA_CHECK( cudaFuncSetAttribute( latent_prefill_tc_kernel<Q, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, LT_SMEM ) );
+			pl_attr[device] = true;
+		}
+		// about 160 blocks: more splits leave a block a few key tiles for its 32-query partial (320 level, 96 slower at 8-16 rows)
+		int nsplit = npairs < 80 ? std::min( ( 160 + npairs - 1 ) / npairs, decode_rows ? 32 : 8 ) : 1;
+		while ( nsplit > 1 && static_cast<size_t>( rows ) * heads * nsplit > MLALatent::workspace_slots( wseq, heads ) ) --nsplit;
+		latent_prefill_tc_kernel<Q, true><<<dim3( npairs, nsplit ), dim3( 256 ), LT_SMEM, stream>>>(
+			q_lat.ptr<const half>(), cache, cscale, o_lat.ptr<half>(), workspace, slot.stride, kv.pages, layer, max_seq, slot.rows, rows, scale, nsplit,
+			u_pos, u_mask, u_n, ustride );
+		if ( nsplit > 1 ) {
+			latent_reduce_kernel<<<dim3( heads, rows ), dim3( 512 ), 0, stream>>>( workspace, o_lat.ptr<half>(), heads, nsplit );
 		}
 		return;
 	}
@@ -1157,7 +1309,7 @@ void attend_q( const pod::KVRef& kv, const pod::TensorView& q_lat, pod::TensorVi
 		ENGINE_ASSERT( slot.row == 0, "MLALatent::attend: prefill chunks start at row 0" );
 		static bool tc_attr[ENGINE_NUM_GPUS] = {};
 		if ( !tc_attr[device] ) {
-			CUDA_CHECK( cudaFuncSetAttribute( latent_prefill_tc_kernel<Q>, cudaFuncAttributeMaxDynamicSharedMemorySize, LT_SMEM ) );
+			CUDA_CHECK( cudaFuncSetAttribute( latent_prefill_tc_kernel<Q, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, LT_SMEM ) );
 			tc_attr[device] = true;
 		}
 		// Spread the key tiles over extra blocks when the query tiles alone leave the GPU under two waves
@@ -1166,7 +1318,7 @@ void attend_q( const pod::KVRef& kv, const pod::TensorView& q_lat, pod::TensorVi
 		if ( base_blocks < 160 ) nsplit = std::min( ( 320 + base_blocks - 1 ) / base_blocks, 8 );
 		if ( key_hint > 0 ) nsplit = std::max( 1, std::min( nsplit, key_hint / ( 4 * LT_BK ) ) );
 		while ( nsplit > 1 && static_cast<size_t>( rows ) * heads * nsplit > MLALatent::workspace_slots( wseq, heads ) ) --nsplit;
-		latent_prefill_tc_kernel<Q><<<dim3( base_blocks, nsplit ), dim3( 256 ), LT_SMEM, stream>>>(
+		latent_prefill_tc_kernel<Q, false><<<dim3( base_blocks, nsplit ), dim3( 256 ), LT_SMEM, stream>>>(
 			q_lat.ptr<const half>(), cache, cscale, o_lat.ptr<half>(), workspace, slot.stride, kv.pages, layer, max_seq, slot.rows, rows, scale, nsplit );
 		if ( nsplit > 1 ) {
 			latent_reduce_kernel<<<dim3( heads, rows ), dim3( 512 ), 0, stream>>>( workspace, o_lat.ptr<half>(), heads, nsplit );

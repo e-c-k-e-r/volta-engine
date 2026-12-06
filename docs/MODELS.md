@@ -57,7 +57,8 @@ build/volta_server --model-dir <Qwen3.8-27B-exl3> --speculative --set speculator
 ## GLM-5.3-Flash (`glm5_next`)
 
 * 45 layers on four hyper-connection streams: 34 KDA linear-attention layers and 11 absorbed-MLA layers (layers 3, 7, ..., 43; the cache holds
-  a 512-wide latent per token, no decoupled rope key) whose DSA indexer selects 2048 keys per row (`dsa`; false attends densely). Layers 0-2
+  a 512-wide latent per token, no decoupled rope key) whose DSA indexer selects 2048 keys per row (`dsa`; false attends densely; from 4 rows,
+  neighbouring rows attend two at a time over the union of their selections, `mla_pairs`). Layers 0-2
   have a dense MLP (12288), layers 3-44 a routed MoE of 288 experts (top 8, intermediate 2048) plus a shared expert. Hidden 4096, vocabulary 154880.
 * Weights: EXL3 (`GLM-5.3-Flash-exl3-3.05bpw`, or a re-encode in the Volta tile order, `configs/glm_volta.json`; see
   [QUANTIZATION.md](QUANTIZATION.md#volta-tile-order-exl3)). The dense groups can come from the modelopt NVFP4 checkpoint: `nvfp4_dense_src=<NVFP4 dir>`
