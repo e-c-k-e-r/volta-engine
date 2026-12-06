@@ -1,4 +1,5 @@
 #include "engine/core/scratch.h"
+#include "engine/runtime/options.h"
 #include "engine/modules/attention.h"
 #include "engine/modules/norm.h"
 #include "engine/modules/rope.h"
@@ -426,7 +427,7 @@ void attn_sparse_warp_kernel(
 #define PA_OFF_A ( PA_OFF_P + PA_BQ * PA_VS * 2 )
 #define PA_SMEM ( PA_OFF_A + PA_BQ * 12 )
 
-template <KVQ KQ, KVQ VQ, bool SP>
+template <KVQ KQ, KVQ VQ, int SP>
 __global__ __launch_bounds__( 256 )
 void attn_prefill_tc_kernel(
 	const half* __restrict__ q,
@@ -448,7 +449,9 @@ void attn_prefill_tc_kernel(
 	const int* __restrict__ nkeys,
 	int idx_stride,
 	int window = 0,   // > 0: a row attends to its last `window` positions only (the row's own included)
-	int ring = 0      // > 0: position p is cache row p % ring (a sliding-window cache of max_seq == ring rows)
+	int ring = 0,     // > 0: position p is cache row p % ring (a sliding-window cache of max_seq == ring rows)
+	const uint8_t* __restrict__ umask = nullptr   // SP 2: the rows of a block (consecutive rows, one slot) walk their union list idx[blockIdx.y * idx_stride + i],
+	                                              // i < nkeys[blockIdx.y]; key i counts for the block's row j when bit j of umask[blockIdx.y * idx_stride + i] is set
 ) {
 	constexpr int HD = 256;
 	extern __shared__ __align__( 16 ) unsigned char pa_smem[];
@@ -477,8 +480,9 @@ void attn_prefill_tc_kernel(
 	const int last_row = ( q_end - 1 ) / G;
 	int max_pos = 0, min_pos = 0x7fffffff;
 	// SP: max_pos is the last entry of the row's key list (the list position, not the token position)
-	const int sp_nk = SP ? nkeys[q_base / G] : 0;
-	if constexpr ( SP ) max_pos = ( sp_nk >= 0 ? sp_nk : min( rows->pos[q_base / G] + 1, max_seq ) ) - 1;
+	const int sp_nk = SP == 1 ? nkeys[q_base / G] : SP == 2 ? nkeys[blockIdx.y] : 0;
+	if constexpr ( SP == 1 ) max_pos = ( sp_nk >= 0 ? sp_nk : min( rows->pos[q_base / G] + 1, max_seq ) ) - 1;
+	else if constexpr ( SP == 2 ) max_pos = sp_nk - 1;
 	else {
 		for ( int r = q_base / G; r <= last_row; ++r ) {
 			max_pos = max( max_pos, ( rows->bidir && window > 0 ) ? rows->key_end[r] - 1 : rows->pos[r] );
@@ -487,7 +491,7 @@ void attn_prefill_tc_kernel(
 		if ( ring == 0 ) max_pos = min( max_pos, max_seq - 1 );
 	}
 	// The block's keys start at the tile below its earliest row's window
-	const int key_lo = ( !SP && window > 0 ) ? ( max( 0, min_pos - window + 1 ) / PA_BK ) * PA_BK : 0;
+	const int key_lo = ( SP == 0 && window > 0 ) ? ( max( 0, min_pos - window + 1 ) / PA_BK ) * PA_BK : 0;
 	const size_t slot_off = static_cast<size_t>( rows->slot[q_base / G] ) * slot_stride;
 	const size_t kv_stride = static_cast<size_t>( num_kv_heads ) * HD;
 	const size_t kv_base = slot_off + static_cast<size_t>( layer_idx ) * max_seq * kv_stride + static_cast<size_t>( kvh ) * HD;
@@ -497,8 +501,9 @@ void attn_prefill_tc_kernel(
 	const int sub = tid & 7;
 	const int sqi = q_base + srow;
 	const bool svalid = sqi < q_end;
-	const int spos = svalid ? ( SP ? max_pos : ( rows->bidir && window > 0 ) ? rows->key_end[sqi / G] - 1 : rows->pos[sqi / G] ) : -1;   // the row's last key
-	const int sp0 = svalid && !SP ? rows->pos[sqi / G] : spos;   // its position (the window counts back from it)
+	const int spos = svalid ? ( SP != 0 ? max_pos : ( rows->bidir && window > 0 ) ? rows->key_end[sqi / G] - 1 : rows->pos[sqi / G] ) : -1;   // the row's last key
+	const int sp0 = svalid && SP == 0 ? rows->pos[sqi / G] : spos;   // its position (the window counts back from it)
+	const int srow_bit = SP == 2 && svalid ? 1 << ( sqi / G - q_base / G ) : 0;   // SP 2: the query's row within the block
 	float m_run = -1e30f, l_run = 0.0f;
 
 	for ( int u = tid; u < PA_BQ * ( HD / 8 ); u += 256 ) {
@@ -555,7 +560,8 @@ void attn_prefill_tc_kernel(
 					if ( kb + key <= max_pos ) {
 						const int c = ( ( tid >> 5 ) + 8 * ui ) * 2 + cc;
 						int tok = kb + key;
-						if constexpr ( SP ) { if ( sp_nk >= 0 ) tok = idx[static_cast<size_t>( q_base / G ) * idx_stride + kb + key]; }
+						if constexpr ( SP == 1 ) { if ( sp_nk >= 0 ) tok = idx[static_cast<size_t>( q_base / G ) * idx_stride + kb + key]; }
+						else if constexpr ( SP == 2 ) tok = idx[static_cast<size_t>( blockIdx.y ) * idx_stride + kb + key];
 						if ( ring > 0 ) tok %= ring;
 						const size_t at = kv_base + static_cast<size_t>( tok ) * kv_stride + c * 8;
 						k4 = kv_fetch8<KQ>( kv.k, kv.ks, at );
@@ -651,7 +657,8 @@ void attn_prefill_tc_kernel(
 			#pragma unroll
 			for ( int j = 0; j < 8; ++j ) {
 				const int key = kb + sub * 8 + j;
-				const bool ok = svalid && key <= spos && ( window <= 0 || key > sp0 - window );
+				bool ok = svalid && key <= spos && ( window <= 0 || key > sp0 - window );
+				if constexpr ( SP == 2 ) ok = ok && ( umask[static_cast<size_t>( blockIdx.y ) * idx_stride + key] & srow_bit ) != 0;
 				sv[j] = ok ? sS[srow * PA_SS + sub * 8 + j] * scale : -1e30f;
 				mx = fmaxf( mx, sv[j] );
 			}
@@ -1503,8 +1510,8 @@ void Attention::forward_prefill(
 #endif
 	#define LAUNCH_PREFILL() do { \
 		{ \
-			CUDA_CHECK( cudaFuncSetAttribute( attn_prefill_tc_kernel<KQ_, VQ_, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, PA_SMEM ) ); \
-			attn_prefill_tc_kernel<KQ_, VQ_, false><<<grid_tc, 256, PA_SMEM, stream>>>( \
+			CUDA_CHECK( cudaFuncSetAttribute( attn_prefill_tc_kernel<KQ_, VQ_, 0>, cudaFuncAttributeMaxDynamicSharedMemorySize, PA_SMEM ) ); \
+			attn_prefill_tc_kernel<KQ_, VQ_, 0><<<grid_tc, 256, PA_SMEM, stream>>>( \
 				q.ptr<const half>(), kv, gate_ptr, out.ptr<half>(), slot_stride, layer_idx, d_rows, count, num_q_heads, num_kv_heads, max_seq, scale, workspace, nsplit, tile_q, nullptr, nullptr, 0, window, kv.ring ); \
 		} \
 	} while ( 0 )
@@ -1518,6 +1525,115 @@ void Attention::forward_prefill(
 		attn_reduce_kernel<256><<<dim3( num_q_heads, count ), 256, 0, stream>>>( workspace, gate_ptr, out.ptr<half>(), num_q_heads, nsplit, vrot );
 	}
 	#undef LAUNCH_PREFILL
+}
+
+// QSA prefill, rows grouped: 32 / G consecutive rows of a chunk (one slot) share a block of attn_prefill_tc_kernel<.., 2> over the union of their key
+// lists (neighbouring rows select mostly the same pools), each key masked to the rows it counts for. sp_union_kernel builds a group's union: its rows'
+// selected pools (idx[r * stride + 4 i] / 4, i < 512, for a row with nkeys >= 0) sorted with their row bits (a bitonic sort of pool * 8 + row) and
+// merged per pool; the pools wholly below the tail range expanded to their 4 tokens; then the tail range itself, token by token: [lo, hi] with lo
+// the lowest row's start of keys past its selected pools (4 * bound, or 0 for a row attending densely) and hi the highest row's position, a
+// token's mask the rows whose own tail [start, pos] covers it plus the rows that selected its pool. Tokens come out ascending, so a row's
+// softmax runs over exactly its own keys
+constexpr int SPU_SEL = 512, SPU_ROWS = 8, SPU_N = SPU_SEL * SPU_ROWS, SPU_STRIDE = 4 * SPU_N + 2176;   // tokens a group: selected pools + tail
+__global__ __launch_bounds__( 1024 )
+void sp_union_kernel( const int* __restrict__ idx, const int* __restrict__ nkeys, int idx_stride, const pod::BatchRows* __restrict__ rows, int count, int rpg,
+	int* __restrict__ utok, uint8_t* __restrict__ umask, int* __restrict__ ucount ) {
+	__shared__ int key[SPU_N];
+	__shared__ int s_pool[SPU_N];
+	__shared__ uint8_t s_mask[SPU_N];
+	__shared__ int s_start[SPU_ROWS], s_pos[SPU_ROWS];
+	__shared__ int s_scan[33], s_nsel, s_lo, s_hi, s_below;
+	const int g = blockIdx.x, r0 = g * rpg, nr = min( rpg, count - r0 ), t = threadIdx.x, lane = t & 31, warp = t >> 5;
+	if ( t < SPU_ROWS ) {
+		if ( t < nr ) {
+			const int pos = rows->pos[r0 + t];
+			s_pos[t] = pos;
+			s_start[t] = nkeys[r0 + t] < 0 ? 0 : ( ( pos + 1 ) / 4 ) * 4;
+		}
+		else { s_pos[t] = -1; s_start[t] = 0x7fffffff; }
+	}
+	for ( int i = t; i < SPU_N; i += 1024 ) {
+		const int j = i / SPU_SEL, p = i % SPU_SEL;
+		key[i] = ( j < nr && nkeys[r0 + j] >= 0 ) ? ( idx[static_cast<size_t>( r0 + j ) * idx_stride + 4 * p] / 4 ) * 8 + j : 0x7fffffff;
+	}
+	__syncthreads();
+	for ( int k = 2; k <= SPU_N; k <<= 1 ) {
+		for ( int jj = k >> 1; jj > 0; jj >>= 1 ) {
+			for ( int i = t; i < SPU_N; i += 1024 ) {
+				const int ixj = i ^ jj;
+				if ( ixj > i ) {
+					const int a = key[i], b = key[ixj];
+					if ( ( a > b ) == ( ( i & k ) == 0 ) ) { key[i] = b; key[ixj] = a; }
+				}
+			}
+			__syncthreads();
+		}
+	}
+	// a pool's first entry gathers its row bits; the firsts compacted in order (a block-wide scan, 4 entries a thread)
+	int flag[4], mask4[4];
+	int local = 0;
+	#pragma unroll
+	for ( int c = 0; c < 4; ++c ) {
+		const int i = 4 * t + c;
+		const int kv = key[i];
+		flag[c] = kv != 0x7fffffff && ( i == 0 || ( key[i - 1] >> 3 ) != ( kv >> 3 ) );
+		int m = 0;
+		if ( flag[c] ) for ( int e = i; e < SPU_N && ( key[e] >> 3 ) == ( kv >> 3 ) && key[e] != 0x7fffffff; ++e ) m |= 1 << ( key[e] & 7 );
+		mask4[c] = m;
+		local += flag[c];
+	}
+	int incl = local;
+	#pragma unroll
+	for ( int off = 1; off < 32; off <<= 1 ) { const int v = __shfl_up_sync( 0xffffffff, incl, off ); if ( lane >= off ) incl += v; }
+	if ( lane == 31 ) s_scan[warp] = incl;
+	__syncthreads();
+	if ( warp == 0 ) {
+		int v = s_scan[lane], w = v;
+		#pragma unroll
+		for ( int off = 1; off < 32; off <<= 1 ) { const int u = __shfl_up_sync( 0xffffffff, w, off ); if ( lane >= off ) w += u; }
+		s_scan[lane] = w - v;
+		if ( lane == 31 ) s_nsel = w;
+	}
+	__syncthreads();
+	int at = s_scan[warp] + incl - local;
+	#pragma unroll
+	for ( int c = 0; c < 4; ++c ) {
+		if ( flag[c] ) { s_pool[at] = key[4 * t + c] >> 3; s_mask[at] = static_cast<uint8_t>( mask4[c] ); ++at; }
+	}
+	if ( t == 0 ) {
+		int lo = 0x7fffffff, hi = -1;
+		for ( int j = 0; j < nr; ++j ) { lo = min( lo, s_start[j] ); hi = max( hi, s_pos[j] ); }
+		s_lo = lo;
+		s_hi = hi;
+	}
+	__syncthreads();
+	const int nsel = s_nsel, lo = s_lo, hi = s_hi;
+	// selected pools wholly below the tail range: the first `below` of the sorted list
+	if ( t == 0 ) {   // the first selected pool reaching the tail range (the list is ascending)
+		int a = 0, b = nsel;
+		while ( a < b ) { const int mid = ( a + b ) >> 1; if ( 4 * s_pool[mid] + 3 < lo ) a = mid + 1; else b = mid; }
+		s_below = a;
+	}
+	__syncthreads();
+	const int below = s_below;
+	int* out_t = utok + static_cast<size_t>( g ) * SPU_STRIDE;
+	uint8_t* out_m = umask + static_cast<size_t>( g ) * SPU_STRIDE;
+	for ( int i = t; i < 4 * below; i += 1024 ) {
+		out_t[i] = 4 * s_pool[i / 4] + i % 4;
+		out_m[i] = s_mask[i / 4];
+	}
+	for ( int i = t; i <= hi - lo; i += 1024 ) {
+		const int tok = lo + i, pool = tok / 4;
+		int m = 0;
+		#pragma unroll
+		for ( int j = 0; j < SPU_ROWS; ++j ) m |= ( tok >= s_start[j] && tok <= s_pos[j] ) ? 1 << j : 0;
+		int a = below, b = nsel;   // the pool among the selected ones at or above the tail range
+		while ( a < b ) { const int mid = ( a + b ) >> 1; if ( s_pool[mid] < pool ) a = mid + 1; else b = mid; }
+		if ( a < nsel && s_pool[a] == pool ) m |= s_mask[a];
+		out_t[4 * below + i] = tok;
+		out_m[4 * below + i] = static_cast<uint8_t>( m );
+	}
+	if ( t == 0 ) ucount[g] = 4 * below + max( 0, hi - lo + 1 );
 }
 
 void Attention::forward_sparse(
@@ -1546,6 +1662,40 @@ void Attention::forward_sparse(
 #else
 	const bool tc_fits = true;
 #endif
+	static const bool grouped_on = engine::runtime::options().qsa_group;
+	if ( tc_fits && grouped_on && count > pod::MAX_BATCH && head_dim == 256 && num_q_heads % num_kv_heads == 0 && PA_BQ % ( num_q_heads / num_kv_heads ) == 0
+		&& PA_BQ / ( num_q_heads / num_kv_heads ) <= SPU_ROWS && idx_stride >= 4 * SPU_SEL ) {
+		// Prefill rows: tensor-core kernel, a block per (group of 32 / G consecutive rows, kv head) over the union of the group's key lists
+		const int G = num_q_heads / num_kv_heads, rpg = PA_BQ / G, groups = ( count + rpg - 1 ) / rpg;
+		char* ws = static_cast<char*>( engine::core::scratch( "attn.sp_union", static_cast<size_t>( groups ) * SPU_STRIDE * ( sizeof( int ) + 1 ) + groups * sizeof( int ),
+			reinterpret_cast<uintptr_t>( stream ) ) );
+		int* utok = reinterpret_cast<int*>( ws );
+		int* ucount = utok + static_cast<size_t>( groups ) * SPU_STRIDE;
+		uint8_t* umask = reinterpret_cast<uint8_t*>( ucount + groups );
+		sp_union_kernel<<<groups, 1024, 0, stream>>>( idx, nkeys, idx_stride, d_rows, count, rpg, utok, umask, ucount );
+		const int base_blocks = num_kv_heads * groups;
+		int nsplit = 1;
+		if ( base_blocks < 160 ) nsplit = MIN( ( 320 + base_blocks - 1 ) / base_blocks, 32 );
+		nsplit = MAX( 1, MIN( nsplit, SPU_STRIDE / ( 4 * PA_BK ) ) );
+		ENGINE_ASSERT( static_cast<size_t>( count ) * num_q_heads * nsplit <= static_cast<size_t>( ATTN_MAX_ROW_HEADS ) * ATTN_MAX_CHUNKS, "Attention::forward_sparse: workspace" );
+		float* workspace_tc = attn_workspace_ptr();
+		const dim3 grid_tc( num_kv_heads, groups, nsplit );
+		const half* gate_tc = gate.data != nullptr ? gate.ptr<const half>() : nullptr;
+		#define LAUNCH_GROUPED_TC() do { \
+			CUDA_CHECK( cudaFuncSetAttribute( attn_prefill_tc_kernel<KQ_, VQ_, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, PA_SMEM ) ); \
+			attn_prefill_tc_kernel<KQ_, VQ_, 2><<<grid_tc, 256, PA_SMEM, stream>>>( \
+				q.ptr<const half>(), kv, gate_tc, out.ptr<half>(), slot_stride, layer_idx, d_rows, count, num_q_heads, num_kv_heads, max_seq, scale, workspace_tc, nsplit, PA_BQ, \
+				utok, ucount, SPU_STRIDE, 0, 0, umask ); \
+		} while ( 0 )
+		#define KQ_ KQV_
+		#define VQ_ VQV_
+		KV_DISPATCH( KQV_, VQV_, LAUNCH_GROUPED_TC() )
+		#undef KQ_
+		#undef VQ_
+		#undef LAUNCH_GROUPED_TC
+		if ( nsplit > 1 ) attn_reduce_kernel<256><<<dim3( num_q_heads, count ), 256, 0, stream>>>( workspace_tc, gate_tc, out.ptr<half>(), num_q_heads, nsplit, 0 );
+		return;
+	}
 	if ( tc_fits && count > pod::MAX_BATCH && head_dim == 256 && num_q_heads % num_kv_heads == 0 ) {
 		// Prefill rows: tensor-core kernel, one block per (row, kv head) over that row's key list (decode-sized calls keep the fp32 kernel below)
 		const int G = num_q_heads / num_kv_heads;
@@ -1559,8 +1709,8 @@ void Attention::forward_sparse(
 		const dim3 grid_tc( num_kv_heads, count, nsplit );
 		const half* gate_tc = gate.data != nullptr ? gate.ptr<const half>() : nullptr;
 		#define LAUNCH_SPARSE_TC() do { \
-			CUDA_CHECK( cudaFuncSetAttribute( attn_prefill_tc_kernel<KQ_, VQ_, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, PA_SMEM ) ); \
-			attn_prefill_tc_kernel<KQ_, VQ_, true><<<grid_tc, 256, PA_SMEM, stream>>>( \
+			CUDA_CHECK( cudaFuncSetAttribute( attn_prefill_tc_kernel<KQ_, VQ_, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, PA_SMEM ) ); \
+			attn_prefill_tc_kernel<KQ_, VQ_, 1><<<grid_tc, 256, PA_SMEM, stream>>>( \
 				q.ptr<const half>(), kv, gate_tc, out.ptr<half>(), slot_stride, layer_idx, d_rows, count, num_q_heads, num_kv_heads, max_seq, scale, workspace_tc, nsplit, G, idx, nkeys, idx_stride ); \
 		} while ( 0 )
 		#define KQ_ KQV_
