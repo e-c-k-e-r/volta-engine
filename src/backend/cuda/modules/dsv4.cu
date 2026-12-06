@@ -1,4 +1,5 @@
 #include "engine/modules/dsv4.h"
+#include "engine/modules/gemm.h"
 #include "engine/modules/linear.h"
 #include "engine/backend/cuda/reduce.cuh"
 #include "../../../kernels/cuda/mma_sm80.cuh"
@@ -1476,7 +1477,7 @@ void route_partial_kernel( const half* __restrict__ x, const half* __restrict__ 
 // are the chosen experts' unbiased scores over their sum (summed in rank order)
 __global__ __launch_bounds__( 512 )
 void route_select_kernel( const float* __restrict__ part, const float* __restrict__ bias, const float* __restrict__ bias_vl, const uint8_t* __restrict__ img_flags, const int* __restrict__ perm, int* __restrict__ idx_out, half* __restrict__ w_out,
-	int experts, int top_k, float scale ) {
+	int experts, int top_k, float scale, int splits ) {
 	__shared__ float s_raw[512];
 	__shared__ float c_val[16 * 16];
 	__shared__ int c_idx[16 * 16];
@@ -1485,8 +1486,7 @@ void route_select_kernel( const float* __restrict__ part, const float* __restric
 	float s = 0.0f, b = -FLT_MAX;
 	if ( e < experts ) {
 		float acc = 0.0f;
-		#pragma unroll
-		for ( int k = 0; k < ROUTE_SPLITS; ++k ) acc += part[( static_cast<size_t>( r ) * ROUTE_SPLITS + k ) * experts + e];
+		for ( int k = 0; k < splits; ++k ) acc += part[( static_cast<size_t>( r ) * splits + k ) * experts + e];
 		const float sp = acc > 20.0f ? acc : log1pf( expf( acc ) );
 		s = sqrtf( sp );
 		b = s + ( ( img_flags != nullptr && bias_vl != nullptr && img_flags[r] ) ? bias_vl[e] : bias[e] );
@@ -1800,8 +1800,15 @@ void DSV4::route( const half* x, const half* w_t, const float* bias, const float
 	float scale, int rows, cudaStream_t stream ) {
 	ENGINE_ASSERT( experts <= 512 && experts % 8 == 0 && top_k <= 16 && hidden % ( ROUTE_SPLITS * 8 ) == 0,
 		"DSV4::route: at most 512 experts (a multiple of 8), top 16, hidden a multiple of 128" );
-	route_partial_kernel<<<dim3( rows, ROUTE_SPLITS, ( experts / 8 + kRouteOctets - 1 ) / kRouteOctets ), 8 * kRouteOctets, 0, stream>>>( x, w_t, scratch, hidden, experts );
-	route_select_kernel<<<rows, ( experts + 31 ) / 32 * 32, 0, stream>>>( scratch, bias, bias_vl, img_flags, perm, idx_out, w_out, experts, top_k, scale );
+	// Prefill chunks: the logits as one tensor-core GEMM (the weight read once a chunk, not once a row). Its sums run in another order than the
+	// decode kernel's, so a prompt row's routing can differ from a decode row's at a near-tie, as on the other models' prefill routers
+	int splits = ROUTE_SPLITS;
+	if ( rows > pod::MAX_BATCH ) {
+		Gemm::nn( x, hidden, w_t, experts, scratch, experts, true, rows, experts, hidden, 0.0f, stream );
+		splits = 1;
+	}
+	else route_partial_kernel<<<dim3( rows, ROUTE_SPLITS, ( experts / 8 + kRouteOctets - 1 ) / kRouteOctets ), 8 * kRouteOctets, 0, stream>>>( x, w_t, scratch, hidden, experts );
+	route_select_kernel<<<rows, ( experts + 31 ) / 32 * 32, 0, stream>>>( scratch, bias, bias_vl, img_flags, perm, idx_out, w_out, experts, top_k, scale, splits );
 }
 
 void DSV4::hc_collapse_norm( const float* streams, const float* pre, const half* norm_w, half* out, float* post, float post_scale, int hidden, float eps, int rows,

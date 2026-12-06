@@ -1,5 +1,6 @@
 // Prefill throughput: tokens/s for a synthetic prompt at several chunk sizes. BENCH_PROFILE=1 brackets the final run
-// with cudaProfilerStart/Stop for nvprof --profile-from-start off. BENCH_GLM=1 / BENCH_FLASH=1 pick GLM / Flash-Next (default Qwen); BENCH_TP sets the rank count.
+// with cudaProfilerStart/Stop for nvprof --profile-from-start off. BENCH_GLM=1 / BENCH_FLASH=1 pick GLM / Flash-Next (default Qwen), BENCH_MODEL any
+// checkpoint (an architecture or a directory); BENCH_TP sets the rank count.
 // BENCH_TEXT=file: the prompt is the file's first tokens instead of random ids (a MoE model's routes then follow real text).
 // BENCH_HEAT_OUT=file: rank 0's routes per MoE layer and local expert over the last run, a line per layer (bench_moe_prefill's BENCH_COUNTS).
 //   bench_prefill [tokens] [chunk ...]
@@ -24,6 +25,11 @@ int main( int argc, char** argv ) {
 	const bool flash = std::getenv( "BENCH_FLASH" ) != nullptr;   // Qwen3.8-Flash-Next (qwen4_exp)
 	cfg.model_type = glm ? "glm5_next" : flash ? "qwen4_exp" : "qwen3_5";
 	cfg.model_dir = glm ? test::GLM_DIR : flash ? test::FLASH_DIR : test::QWEN_DIR;
+	if ( const char* dir = std::getenv( "BENCH_MODEL" ) ) {   // any checkpoint (an architecture name or a directory, as --model elsewhere)
+		const test::TestModel m = test::resolve_model( dir );
+		cfg.model_type = m.type;
+		cfg.model_dir = m.dir;
+	}
 	if ( const char* tp = std::getenv( "BENCH_TP" ) ) cfg.tp = std::atoi( tp );   // BENCH_TP=1: one GPU, no collectives (CUDA_VISIBLE_DEVICES picks which)
 	ENGINE_ASSERT( mc.init( cfg ), "ModelCluster init failed" );
 	if ( !glm || std::getenv( "BENCH_WARM" ) ) mc.warm_graphs( 8 );  // BENCH_WARM=1: warm the decode graphs for GLM too

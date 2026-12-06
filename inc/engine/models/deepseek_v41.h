@@ -225,7 +225,9 @@ private:
 	void copy_taps( int slot_id, int tokens, char* host, bool to_host, backend::stream_t stream );
 	void embed_raw( const int* token_ids, int count, backend::stream_t stream );
 	void ffn_experts( DeepseekV41LayerWeights& lw, int rows, backend::stream_t stream ); // the routed experts over norm_x_ rows
-	void ffn_back( DeepseekV41LayerWeights& lw, int m, backend::stream_t stream );      // shared expert, all-reduce
+	void ffn_back( DeepseekV41LayerWeights& lw, int m, backend::stream_t stream );      // shared expert, added to the routed experts' output
+	void shared_expert( DeepseekV41LayerWeights& lw, int m, backend::stream_t stream ); // the rank's slice of the shared expert into sh_out_
+	bool moe_fused( const DeepseekV41LayerWeights& lw, int m ) const;                  // the routed experts run the fused decode kernels (no trellis workspace)
 	void forward_head( int m, backend::stream_t stream, int row0 = 0 );   // row0: the first row of the logits it writes (window scoring passes)
 	// After layer L's FFN update: the steering edits of its range and the probe's capture of the stream mean; the penalty on this rank's logit rows
 	void steer_layer( int L, int m, backend::stream_t stream );
@@ -248,6 +250,7 @@ private:
 	// tier's device slots and pinned host memory, or with expert_stream read from the checkpoint before each layer's MoE (the scales stay on the device)
 	engine::modules::ExpertTier tier_;
 	engine::comm::CollectiveRing* ring_ = nullptr;
+	backend::stream_t side_stream_ = nullptr;   // decode rows: the shared expert beside the routed experts (side_streams)
 	engine::core::GraphCache graphs_;
 	bool weights_loaded_ = false;
 	std::unique_ptr<engine::loader::SafeTensorsRepo> repo_;   // kept open: the Engram tables are read through its mappings

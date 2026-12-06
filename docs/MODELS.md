@@ -281,7 +281,10 @@ build/volta_server --model-dir <gemma-4-E4B-it-Q4_0> --speculative --set tp=1 --
   same width. `expert_shard` (auto: on for GGUF experts) gives every rank a slice of every expert instead of whole experts.
 * Prefill: `prefill_window` (-1: as many chunks, up to 4, as the arena holds once every routed expert is resident, else one chunk at a time; up to 16)
   runs several chunks layer by layer; `prefill_truncate` (-1, exact) runs layers 20-39 only for the last 2541 rows of a prefill call (0 runs every row
-  through every layer). The indexer scores prefill rows on tensor cores, and the Engram rows of the next prefill window are read ahead on host threads.
+  through every layer). The indexer and the router score prefill rows on tensor cores, and the Engram rows of the next prefill window are read ahead
+  on host threads.
+* One-row decode steps run each rank's slice of the shared expert on a side stream beside the routed experts (`side_streams`; at verify rows the
+  two compete for the GPU and run one after the other).
 * Caches: the checkpoint's own grids (window rows E4M3, compressed entries and index keys E2M1, each with its block scales), a full copy on every rank:
   about 0.9 KB per token of a slot, plus 0.75 KB per token of `max_seq` for the rotary tables and the indexer's scores. `kv_format` is ignored.
   Prefix-cache snapshots hold the compressed KV and index keys of their positions plus the last 128 window rows of each layer.

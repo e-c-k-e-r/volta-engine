@@ -105,6 +105,9 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
   (register pressure, every phase slower, +25%). What did pay: one int8 launch over the projections that share an input (GDN z and qkv,
   attention k / v / q; decode 8.89 -> 8.24 ms at TP=4). At two rows the tensor-core GEMV stays the faster choice, merged or not.
 
+* **DeepSeek-V4.1's shared expert on a side stream at verify rows:** the 1-row step gains 3.3% (16.56 -> 16.02 ms), but from 2 rows on the
+  routed experts fill the GPU and the side stream only competes (2 rows +1.2%, 4 rows +2.4%, 8 rows +1.5%, 16 rows level); it runs beside them
+  only in one-row steps.
 * **Qwen4-35B-A3B verify blocks (2-16 rows), 2026-12-05.** After the gated residual's split-K gate was opened to its width (d5dd1c1):
   - The router's 16-rows-a-block logits kernel for 2-16 rows: level or slower (bench_router Q4=1: 16 rows 19.1 against 17.2 us a layer; Flash-Next
     21.2 against 19.5). The router weights (1-2 MB a layer) stay in L2, so the per-row re-reads cost little.
@@ -133,6 +136,10 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
   replay and decode kernels for about 4% of prefill.
 * **Tensor-core router logits on Flash-Next:** about 3% of prefill at most, and it changes the summation order the decode router shares, so
   expert ties could differ between prefill and decode.
+* **DeepSeek-V4.1 prefill router logits several rows a block in the decode kernel's summation order** (8 rows a block, with and without the
+  weight slice staged in shared memory): 579 and 1106 us a layer at 512 rows against 517 for one row a block (bench_router DS=1); the
+  3.9 MB weight stays in L2, so the per-row re-reads were not the cost. The prefill router is one tensor-core GEMM instead (73 us), whose
+  KL against the per-row order (0.0084 on 16K tokens) matches that of only reversing the per-row kernel's partial sums (0.0076).
 * **Ruled out from measurements:** decode rows piggybacked on prefill chunks (the chunk time sets the stall), 1024-row prefill chunks (MoE
   per row only -22%), FP16 KDA state (~0.1 ms), expert-aware row choice in a verify block (rows form a chain).
 

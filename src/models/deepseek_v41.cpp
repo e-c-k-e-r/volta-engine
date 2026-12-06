@@ -399,6 +399,10 @@ DeepseekV41Pipeline::DeepseekV41Pipeline() {
 
 DeepseekV41Pipeline::~DeepseekV41Pipeline() {
 	dfly_hessian_dump();
+	if ( side_stream_ != nullptr ) {
+		backend::set_device( rank_ );
+		backend::stream_destroy( side_stream_ );
+	}
 	if ( dec_calls_ > 0 ) LOG_INFO( "[RANK %d] decode forwards (%ld): Engram lookups %.3f ms each, the rest up to the launch returning %.3f ms each (Engram phases per forward since the last window log: hashes + page requests %.3f, wait %.3f, gather + dequantize %.3f, upload %.3f)\n", rank_, dec_calls_, dec_eg_ms_ / dec_calls_, dec_launch_ms_ / dec_calls_, eg_.t_ms[0] / dec_calls_, eg_.t_ms[1] / dec_calls_, eg_.t_ms[2] / dec_calls_, eg_.t_ms[3] / dec_calls_ );
 	if ( eg_.fetcher.joinable() ) eg_.fetcher.join();
 	if ( hess_.on() ) hess_.dump( runtime::options().hessian_dir, rank_ );
@@ -499,6 +503,9 @@ bool DeepseekV41Pipeline::init( int device_id, pod::MemoryArena& arena, engine::
 	rank_ = device_id;
 	arena_ = &arena;
 	ring_ = ring;
+#if ENGINE_BACKEND_CUDA
+	if ( runtime::options().side_streams ) side_stream_ = backend::stream_create();
+#endif
 	config_.tp_size = ring != nullptr ? requested_tp_ : 1;
 	if ( !checkpoint_dir_.empty() && !read_config( checkpoint_dir_.c_str(), rank_ == 0 ) ) return false;
 	ENGINE_ASSERT( config_.tp_size == 1 || config_.tp_size == 2 || config_.tp_size == 4, "DeepSeek-V4.1 runs on 1, 2 or 4 ranks" );
@@ -2598,9 +2605,27 @@ void DeepseekV41Pipeline::attention( int layer, DeepseekV41LayerWeights& lw, int
 void DeepseekV41Pipeline::ffn( int layer, DeepseekV41LayerWeights& lw, int m, backend::stream_t stream ) {
 	ffn_front( lw, m, stream );
 	trace_tensor( 4000 + layer, norm_x_, m, config_.hidden_size, stream );
-	ffn_experts( lw, m, stream );
-	ffn_back( lw, m, stream );
+	// One-row decode steps: the shared expert's slice runs on a side stream beside the routed experts (its own buffers; the fused MoE kernels
+	// use no trellis workspace), added once both are done. From two rows on the routed experts fill the GPU and the two only compete
+	if ( side_stream_ != nullptr && lw.sh_cols > 0 && m == 1 && !lora_ && !hess_.on() && moe_fused( lw, m ) ) {
+		backend::stream_fork( stream, side_stream_ );
+		shared_expert( lw, m, side_stream_ );
+		ffn_experts( lw, m, stream );
+		backend::stream_join( stream, side_stream_ );
+		engine::modules::MoERouter::accumulate( moe_out_.ptr<backend::half_t>(), sh_out_.ptr<const backend::half_t>(), backend::from_float_half( 1.0f ), m * config_.hidden_size, stream );
+	}
+	else {
+		ffn_experts( lw, m, stream );
+		ffn_back( lw, m, stream );
+	}
 	reduce_update( moe_out_, m, stream, 5000 + layer );
+}
+
+bool DeepseekV41Pipeline::moe_fused( const DeepseekV41LayerWeights& lw, int m ) const {
+	if ( lw.merged ) return engine::modules::MoE::fused_decode( *lw.merged, moe_scratch_, m );
+	for ( const auto& g : lw.groups )
+		if ( !engine::modules::MoE::fused_decode( *g.mw, moe_scratch_, m ) ) return false;
+	return !lw.groups.empty();
 }
 
 void DeepseekV41Pipeline::ffn_front( DeepseekV41LayerWeights& lw, int m, backend::stream_t stream, int experts, int top_k ) {
@@ -2780,21 +2805,23 @@ void DeepseekV41Pipeline::ffn_experts( DeepseekV41LayerWeights& lw, int m, backe
 	if ( first ) backend::memset_async( moe_out_.data, 0, static_cast<size_t>( m ) * H * sizeof( backend::half_t ), stream );
 }
 
+void DeepseekV41Pipeline::shared_expert( DeepseekV41LayerWeights& lw, int m, backend::stream_t stream ) {
+	pod::TensorView g = view( sh_g_, 0, sh_g_.shape[0], lw.sh_cols ), u = view( sh_u_, 0, sh_u_.shape[0], lw.sh_cols ), i = view( sh_i_, 0, sh_i_.shape[0], lw.sh_cols );
+	lin_fwd2( norm_x_, lw.sh_gate, g, lw.sh_up, u, fp8_scratch_, stream );
+	if ( lora_ ) {
+		lora_site( lora_->w1, norm_x_, g, m, stream );
+		lora_site( lora_->w3, norm_x_, u, m, stream );
+	}
+	engine::modules::SwiGLU::forward( g, u, i, stream, config_.swiglu_limit );
+	hess_.accumulate( static_cast<int>( &lw - layers_.data() ), 3, i.data, lw.sh_cols, m, stream );
+	lin_fwd( i, lw.sh_down, sh_out_, fp8_scratch_, stream );
+	if ( lora_ ) lora_site( lora_->w2, i, sh_out_, m, stream );
+}
+
 void DeepseekV41Pipeline::ffn_back( DeepseekV41LayerWeights& lw, int m, backend::stream_t stream ) {
-	using engine::modules::Linear;
-	const int H = config_.hidden_size;
 	if ( lw.sh_cols > 0 ) {
-		pod::TensorView g = view( sh_g_, 0, sh_g_.shape[0], lw.sh_cols ), u = view( sh_u_, 0, sh_u_.shape[0], lw.sh_cols ), i = view( sh_i_, 0, sh_i_.shape[0], lw.sh_cols );
-		lin_fwd2( norm_x_, lw.sh_gate, g, lw.sh_up, u, fp8_scratch_, stream );
-		if ( lora_ ) {
-			lora_site( lora_->w1, norm_x_, g, m, stream );
-			lora_site( lora_->w3, norm_x_, u, m, stream );
-		}
-		engine::modules::SwiGLU::forward( g, u, i, stream, config_.swiglu_limit );
-		hess_.accumulate( static_cast<int>( &lw - layers_.data() ), 3, i.data, lw.sh_cols, m, stream );
-		lin_fwd( i, lw.sh_down, sh_out_, fp8_scratch_, stream );
-		if ( lora_ ) lora_site( lora_->w2, i, sh_out_, m, stream );
-		engine::modules::MoERouter::accumulate( moe_out_.ptr<backend::half_t>(), sh_out_.ptr<const backend::half_t>(), backend::from_float_half( 1.0f ), m * H, stream );
+		shared_expert( lw, m, stream );
+		engine::modules::MoERouter::accumulate( moe_out_.ptr<backend::half_t>(), sh_out_.ptr<const backend::half_t>(), backend::from_float_half( 1.0f ), m * config_.hidden_size, stream );
 	}
 }
 
