@@ -64,7 +64,7 @@ __global__ void gr_norm_kernel( float* __restrict__ x, const half* __restrict__ 
 			if ( normed_hi != nullptr ) {
 				const half hi = __float2half_rn( nv );
 				normed_hi[base + d] = hi;
-				normed_lo[base + d] = __float2half_rn( nv - __half2float( hi ) );
+				if ( normed_lo != nullptr ) normed_lo[base + d] = __float2half_rn( nv - __half2float( hi ) );
 			}
 		}
 	}
@@ -74,7 +74,7 @@ __global__ void gr_norm_kernel( float* __restrict__ x, const half* __restrict__ 
 		if ( normed_hi != nullptr ) {
 			const half hi = __float2half_rn( nv );
 			normed_hi[base + d] = hi;
-			normed_lo[base + d] = __float2half_rn( nv - __half2float( hi ) );
+			if ( normed_lo != nullptr ) normed_lo[base + d] = __float2half_rn( nv - __half2float( hi ) );
 		}
 	}
 }
@@ -616,7 +616,7 @@ __global__ void gr_gate_act_kernel( const float* __restrict__ z, int ld, half* _
 			const float tv = engine::math::silu( v );
 			const half hi = __float2half_rn( tv );
 			t_hi[static_cast<size_t>( r ) * rank + j] = hi;
-			t_lo[static_cast<size_t>( r ) * rank + j] = __float2half_rn( tv - __half2float( hi ) );
+			if ( t_lo != nullptr ) t_lo[static_cast<size_t>( r ) * rank + j] = __float2half_rn( tv - __half2float( hi ) );
 		}
 		else post[static_cast<size_t>( r ) * hc + ( j - rank )] = 2.0f / ( 1.0f + __expf( -v ) );
 	}

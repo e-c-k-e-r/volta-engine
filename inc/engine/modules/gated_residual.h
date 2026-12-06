@@ -51,12 +51,12 @@ struct GatedResidual {
 		const float* prev_post = nullptr, const backend::half_t* prev_y = nullptr
 	);
 
-	// Tensor-core variant of mix() for many rows, composed by the caller. The fp32 operands are split into fp16 hi / lo halves and every product is two fp16 GEMMs
-	// accumulated in fp32 (fp32-class accuracy):
-	//   norm():        the norm pass of mix() (with the folded deferred apply), also writing normed as fp16 hi / lo when normed_hi is set
-	//   gemm_f32 x2:   z = normed_hi @ [down; inject]^T, then z += normed_lo @ [down; inject]^T   (fp32 [rows, ld])
-	//   gate_act():    t = silu( z / hc ) over `rank` columns (as hi / lo), post = 2 * sigmoid( z / hc ) over the hc columns after them
-	//   gemm_f32 x2:   u = t_hi @ up^T, then u += t_lo @ up^T   (fp32 [rows, hc * hidden])
+	// Tensor-core variant of mix() for many rows, composed by the caller. The fp32 operands are rounded to fp16 (hi), optionally with their rounding errors as a
+	// second fp16 half (lo; every product then two fp16 GEMMs, fp32-class accuracy), accumulated in fp32:
+	//   norm():        the norm pass of mix() (with the folded deferred apply), also writing normed as fp16 hi (and lo when normed_lo is set) when normed_hi is set
+	//   gemm_f32:      z = normed_hi @ [down; inject]^T (then z += normed_lo @ [down; inject]^T)   (fp32 [rows, ld])
+	//   gate_act():    t = silu( z / hc ) over `rank` columns (as hi, and lo when t_lo is set), post = 2 * sigmoid( z / hc ) over the hc columns after them
+	//   gemm_f32:      u = t_hi @ up^T (then u += t_lo @ up^T)   (fp32 [rows, hc * hidden])
 	//   up_epilogue(): mixed = mean_s( sigmoid( u[s] ) * normed[s] )
 	static void norm( float* x, const backend::half_t* norm_w, float* normed, backend::half_t* normed_hi, backend::half_t* normed_lo, int rows, int hidden, int hc, float eps,
 		const float* prev_post, const backend::half_t* prev_y, backend::stream_t stream );

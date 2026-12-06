@@ -1332,24 +1332,26 @@ void Qwen4ExpPipeline::trace_route( int tag, int m, backend::stream_t stream ) {
 }
 
 void Qwen4ExpPipeline::gr_mix( const Qwen4ExpGatedResidual& g, bool with_post, int m, backend::stream_t stream ) {
-	// Prefill rows: the gate and up projections run on the tensor cores as fp16 hi / lo GEMM pairs with fp32 accumulation (the row-tile kernels below are fp32
-	// FMA bound at hundreds of rows); decode rows (up to kGrDecodeRows, the blocks of a joint verify) keep the fp32 kernels, whose reads of the 13 MB of
-	// weights are the floor there. The GEMMs always run at the full row capacity: Gemm then picks one tile size and split and a row's result is bit-identical
-	// whatever its position in the chunk or the chunk size (test_gr_tc); the rows past m are stale but never read.
+	// Prefill rows: the gate and up projections run on the tensor cores with fp32 accumulation, their fp32 operands rounded to fp16 (gr_hilo: as fp16
+	// hi / lo pairs, two GEMMs a product; one GEMM moved KL as much as cutting the prompt into other chunks does, and prefill went +11%); decode
+	// rows (up to kGrDecodeRows, the blocks of a joint verify) keep the fp32 kernels, whose reads of the 13 MB of weights are the floor there. The
+	// GEMMs always run at the full row capacity: Gemm then picks one tile size and split and a row's result is bit-identical whatever its position
+	// in the chunk or the chunk size (test_gr_tc); the rows past m are stale but never read.
 	if ( with_post && m > kGrDecodeRows && g.down_lw.is_valid() ) {
 		using GR = engine::modules::GatedResidual;
 		using half_t = backend::half_t;
+		static const bool hilo = runtime::options().gr_hilo;
 		const int H = config_.hidden_size, hc = config_.hc_mult, flat = hc * H, rank = config_.hc_rank;
-		GR::norm( streams_.ptr<float>(), g.norm.ptr<const half_t>(), gr_scratch_, gr16_hi_.ptr<half_t>(), gr16_lo_.ptr<half_t>(), m, H, hc, config_.rms_norm_eps,
+		GR::norm( streams_.ptr<float>(), g.norm.ptr<const half_t>(), gr_scratch_, gr16_hi_.ptr<half_t>(), hilo ? gr16_lo_.ptr<half_t>() : nullptr, m, H, hc, config_.rms_norm_eps,
 			apply_pending_ ? post_ : nullptr, apply_pending_ ? y_.ptr<const half_t>() : nullptr, stream );
 		apply_pending_ = false;
 		const half_t* wd = g.down_lw.w0.ptr<const half_t>();
 		const half_t* wu = g.up_lw.w0.ptr<const half_t>();
 		GR::gemm_f32( gr16_hi_.ptr<const half_t>(), wd, gr16_z_.ptr<float>(), gemm_rows( m ), rank + 8, flat, false, stream );
-		GR::gemm_f32( gr16_lo_.ptr<const half_t>(), wd, gr16_z_.ptr<float>(), gemm_rows( m ), rank + 8, flat, true, stream );
-		GR::gate_act( gr16_z_.ptr<const float>(), rank + 8, gr16_thi_.ptr<half_t>(), gr16_tlo_.ptr<half_t>(), post_, m, rank, hc, true, stream );
+		if ( hilo ) GR::gemm_f32( gr16_lo_.ptr<const half_t>(), wd, gr16_z_.ptr<float>(), gemm_rows( m ), rank + 8, flat, true, stream );
+		GR::gate_act( gr16_z_.ptr<const float>(), rank + 8, gr16_thi_.ptr<half_t>(), hilo ? gr16_tlo_.ptr<half_t>() : nullptr, post_, m, rank, hc, true, stream );
 		GR::gemm_f32( gr16_thi_.ptr<const half_t>(), wu, gr16_u_.ptr<float>(), gemm_rows( m ), flat, rank, false, stream );
-		GR::gemm_f32( gr16_tlo_.ptr<const half_t>(), wu, gr16_u_.ptr<float>(), gemm_rows( m ), flat, rank, true, stream );
+		if ( hilo ) GR::gemm_f32( gr16_tlo_.ptr<const half_t>(), wu, gr16_u_.ptr<float>(), gemm_rows( m ), flat, rank, true, stream );
 		GR::up_epilogue( gr16_u_.ptr<const float>(), gr_scratch_, mixed_.ptr<half_t>(), m, H, hc, stream );
 		return;
 	}
