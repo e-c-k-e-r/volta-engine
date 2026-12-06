@@ -1,3 +1,4 @@
+#include <atomic>
 #include "engine/loader/ngram_table.h"
 #include "engine/quant/fp4_fp8.h"
 #include "engine/loader/safetensors.h"
@@ -224,7 +225,17 @@ void NgramTable::prefetch_row( uint64_t uid ) const {
 	const size_t bytes = gguf_rows_ ? gguf_row_bytes_ : bf16_ ? static_cast<size_t>( row_dim_ ) * 2 : fp8_ ? row_dim_ : static_cast<size_t>( words_ ) * sizeof( uint16_t );
 	static const uintptr_t pg = static_cast<uintptr_t>( sysconf( _SC_PAGESIZE ) );
 	const uintptr_t a = reinterpret_cast<uintptr_t>( p ) & ~( pg - 1 ), b = ( reinterpret_cast<uintptr_t>( p ) + bytes + pg - 1 ) & ~( pg - 1 );
-	madvise( reinterpret_cast<void*>( a ), b - a, MADV_WILLNEED );
+	// A page is requested once: the request is a system call, which on resident pages costs more than the decode it serves (prefill chunks decode
+	// thousands of rows). A hashed bit per page; a collision only skips a request (the decode then faults the page in itself)
+	static constexpr size_t kBits = size_t( 1 ) << 26;
+	static std::atomic<uint64_t> requested[kBits / 64];
+	bool all = true;
+	for ( uintptr_t q = a; q < b; q += pg ) {
+		const size_t bit = static_cast<size_t>( ( ( q / pg ) * 0x9E3779B97F4A7C15ull ) >> 38 ) & ( kBits - 1 );
+		const uint64_t mask = uint64_t( 1 ) << ( bit & 63 );
+		if ( !( requested[bit >> 6].fetch_or( mask, std::memory_order_relaxed ) & mask ) ) all = false;
+	}
+	if ( !all ) madvise( reinterpret_cast<void*>( a ), b - a, MADV_WILLNEED );
 }
 
 void NgramTable::decode_row( uint64_t uid, int head, float* out ) const {
