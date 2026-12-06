@@ -11,12 +11,14 @@ namespace engine::comm {
 // One staging slot per (stage, rank). Sized for a 512-row prefill chunk at hidden 5120 (5 MiB); 16 slots per device.
 #define IPC_SLOT_BYTES ( kAllReduceBytes )
 
-// Flag page layout (per rank, uint32 words): [stage(4)][row(512)][rank(4)] publish flags,
+// Flag page layout (per rank, uint32 words): [stage(4)][row(AR_MAX_ROWS)][rank(4)] publish flags,
 // then a device-resident sequence counter and a block-retire counter. Sequence numbers live
 // on the device so launches carry no host-incremented arguments and replay inside CUDA graphs.
-#define AR_MAX_ROWS 512
+#define AR_MAX_ROWS 2048
 #define AR_SEQ_WORD ( 4 * AR_MAX_ROWS * 4 )
 #define AR_RETIRE_WORD ( AR_SEQ_WORD + 1 )
+// A rank's flag words: 4 stages x AR_MAX_ROWS rows x 4 senders, then the sequence and retire words
+static constexpr size_t kFlagBytes = ( AR_SEQ_WORD + 64 ) * sizeof( uint32_t );
 
 __device__ __forceinline__ uint32_t* ar_flag( uint32_t* base, uint32_t stage, int row, int p ) {
 	return base + ( stage * AR_MAX_ROWS + row ) * 4 + p;
@@ -1064,8 +1066,8 @@ void CollectiveRing::reduce_scatter_rows( pod::TensorView& x, int per, cudaStrea
 	const int rows = x.shape[0], hidden_size = x.shape[1];
 	const size_t row_bytes = static_cast<size_t>( hidden_size ) * sizeof( half );
 	ENGINE_ASSERT( rows >= 1 && row_bytes * nranks <= IPC_SLOT_BYTES && hidden_size % 8 == 0 && per >= 1, "reduce_scatter_rows: shape" );
-	// spans of sub rows of every owner's range, as many as one staging slot holds
-	const int sub = static_cast<int>( MIN( static_cast<size_t>( AR_MAX_ROWS ), IPC_SLOT_BYTES / row_bytes ) ) / nranks;
+	// spans of sub rows of every owner's range, up to 512 rows a call (bench_all_reduce BENCH_AR=rs: larger spans outgrow a resident wave of blocks)
+	const int sub = static_cast<int>( MIN( static_cast<size_t>( 512 ), IPC_SLOT_BYTES / row_bytes ) ) / nranks;
 	auto kernel = nranks == 2 ? reduce_scatter_rows_kernel<2> : reduce_scatter_rows_kernel<4>;
 	for ( int sp = 0; sp * sub < per; ++sp ) {
 		kernel<<<( nranks * sub + AR_RB_RS - 1 ) / AR_RB_RS, 256, 0, stream>>>( rank, peer_ptrs[0], peer_ptrs[1], peer_ptrs[2], peer_ptrs[3], static_cast<uint32_t*>( sync_flags[0] ),
@@ -1075,6 +1077,7 @@ void CollectiveRing::reduce_scatter_rows( pod::TensorView& x, int per, cudaStrea
 
 void CollectiveRing::all_gather_rows( void* buf, size_t row_bytes, int rows, int per, cudaStream_t stream ) {
 	ENGINE_ASSERT( rows >= 1 && row_bytes % 16 == 0 && row_bytes * nranks <= IPC_SLOT_BYTES && per >= 1, "all_gather_rows: shape" );
+	// spans of sub rows of every owner's range, as many as one staging slot holds
 	const int sub = static_cast<int>( MIN( static_cast<size_t>( AR_MAX_ROWS ), IPC_SLOT_BYTES / row_bytes ) ) / nranks;
 	auto kernel = nranks == 2 ? all_gather_rows_kernel<2> : all_gather_rows_kernel<4>;
 	for ( int sp = 0; sp * sub < per; ++sp ) {
@@ -1157,8 +1160,8 @@ void init_4gpu_mesh(
 		CUDA_CHECK( cudaMalloc( &staging_ptrs[d], staging_bytes ) );
 		CUDA_CHECK( cudaMemset( staging_ptrs[d], 0, staging_bytes ) );
 
-		CUDA_CHECK( cudaMalloc( &flag_ptrs[d], 65536 ) );
-		CUDA_CHECK( cudaMemset( flag_ptrs[d], 0, 65536 ) );
+		CUDA_CHECK( cudaMalloc( &flag_ptrs[d], kFlagBytes ) );
+		CUDA_CHECK( cudaMemset( flag_ptrs[d], 0, kFlagBytes ) );
 	}
 
 	for ( int r = 0; r < ranks; ++r ) {

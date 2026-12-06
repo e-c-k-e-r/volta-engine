@@ -239,7 +239,7 @@ int main() {
 			CUDA_CHECK( cudaGraphDestroy( g ) );
 			return 1000.0 * ms / 5 / reps;
 		};
-		for ( int R : { 64, 512, 1024, 2048, 4096 } ) {
+		for ( int R : { 64, 128, 256, 512, 1024, 2048, 4096 } ) {
 			rows_path( R );
 			tiled_path( R );
 			CUDA_CHECK( cudaStreamSynchronize( stream ) );

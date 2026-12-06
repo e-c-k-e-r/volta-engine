@@ -1069,7 +1069,8 @@ void MoE::forward(
 		t.hidden = x.shape[x.ndim - 1];
 		t.inter = weights.up[0].w0.shape[0];   // up's packed codes are [inter, hidden / 2] bytes
 		// Chunks with moe_tiled_routes routes an expert or more (over all ranks' experts) take the tiled path: the routes sorted by expert into tiles of
-		// 64, an expert's weights decoded once per 32 of its rows (bench_nvfp4_moe, Qwen4-35B-A3B's shapes: 512 rows 1.1x, 2048 2.3x, 4096 2.9x)
+		// 64, an expert's weights decoded once per 32 of its rows (bench_nvfp4_moe: level with the row kernels at 2.5 to 4 routes an expert, ahead
+		// from 5)
 		static const int tiled_routes = runtime::options().moe_tiled_routes;
 		if ( tiled_routes > 0 && scratch.nv_sorted != nullptr && rows <= scratch.nv_tile_rows && rows > pod::MAX_BATCH &&
 			static_cast<long long>( rows ) * weights.top_k >= static_cast<long long>( tiled_routes ) * ( weights.num_experts > 0 ? weights.num_experts : 4 * E ) ) {

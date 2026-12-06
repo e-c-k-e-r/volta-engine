@@ -443,6 +443,15 @@ void nvfp4_moe_gate_up_tiled( NVFP4ExpertTable t, const half* __restrict__ x, co
 		for ( int i = 0; i < 8; i++ ) { cg[q][i] = 0.f; cu[q][i] = 0.f; }
 	}
 	__syncthreads();
+	// the next k16 step's codes and scales are loaded one step ahead
+	uint2 ng = make_uint2( 0, 0 ), nu = make_uint2( 0, 0 );
+	uint8_t nsg = 0, nsu = 0;
+	if ( nq > 0 ) {
+		ng = __ldcs( gc );
+		nu = __ldcs( uc );
+		nsg = __ldcs( gs );
+		nsu = __ldcs( us );
+	}
 	for ( int s = 0; s < K / TL_KS; ++s ) {
 		tl_stage( sa, x, srow, K, s );
 		__syncthreads();
@@ -450,9 +459,15 @@ void nvfp4_moe_gate_up_tiled( NVFP4ExpertTable t, const half* __restrict__ x, co
 			#pragma unroll 2
 			for ( int gg = 0; gg < TL_KS / 16; ++gg ) {
 				const int g = s * ( TL_KS / 16 ) + gg;
-				const uint2 qg = __ldcs( gc + ( size_t ) g * 32 ), qu = __ldcs( uc + ( size_t ) g * 32 );
-				const half2 scg = __hmul2( fp8e4m3_to_half2( __ldcs( gs + ( size_t ) g * 32 ) ), gmg );
-				const half2 scu = __hmul2( fp8e4m3_to_half2( __ldcs( us + ( size_t ) g * 32 ) ), gmu );
+				const uint2 qg = ng, qu = nu;
+				const half2 scg = __hmul2( fp8e4m3_to_half2( nsg ), gmg );
+				const half2 scu = __hmul2( fp8e4m3_to_half2( nsu ), gmu );
+				if ( g + 1 < G ) {
+					ng = __ldcs( gc + ( size_t ) ( g + 1 ) * 32 );
+					nu = __ldcs( uc + ( size_t ) ( g + 1 ) * 32 );
+					nsg = __ldcs( gs + ( size_t ) ( g + 1 ) * 32 );
+					nsu = __ldcs( us + ( size_t ) ( g + 1 ) * 32 );
+				}
 				half2 bg[8], bu[8];
 				dequant8_tm( qg.x, scg, bg + 0 );
 				dequant8_tm( qg.y, scg, bg + 4 );
@@ -533,6 +548,14 @@ void nvfp4_moe_down_tiled( NVFP4ExpertTable t, const half* __restrict__ h, const
 		}
 	}
 	__syncthreads();
+	// the next k16 step's codes and scales are loaded one step ahead
+	uint2 nd[CT];
+	uint8_t nsd[CT];
+	#pragma unroll
+	for ( int j = 0; j < CT; ++j ) {
+		nd[j] = nq > 0 ? __ldcs( dc[j] ) : make_uint2( 0, 0 );
+		nsd[j] = nq > 0 ? __ldcs( ds[j] ) : 0;
+	}
 	for ( int s = 0; s < K / TL_KS; ++s ) {
 		tl_stage( sa, h, srow, K, s );
 		__syncthreads();
@@ -543,8 +566,12 @@ void nvfp4_moe_down_tiled( NVFP4ExpertTable t, const half* __restrict__ h, const
 				half2 b[CT][8];
 				#pragma unroll
 				for ( int j = 0; j < CT; ++j ) {
-					const uint2 qd = __ldcs( dc[j] + ( size_t ) g * 32 );
-					const half2 sc = __hmul2( fp8e4m3_to_half2( __ldcs( ds[j] + ( size_t ) g * 32 ) ), gm );
+					const uint2 qd = nd[j];
+					const half2 sc = __hmul2( fp8e4m3_to_half2( nsd[j] ), gm );
+					if ( g + 1 < G ) {
+						nd[j] = __ldcs( dc[j] + ( size_t ) ( g + 1 ) * 32 );
+						nsd[j] = __ldcs( ds[j] + ( size_t ) ( g + 1 ) * 32 );
+					}
 					dequant8_tm( qd.x, sc, b[j] + 0 );
 					dequant8_tm( qd.y, sc, b[j] + 4 );
 				}
