@@ -47,6 +47,10 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
   with a wait after every draft. A joint round is 42-44 ms, of which the drafts take about 2.5 ms (the walk's wait on each block's GPU work
   2.1 ms, launching 0.4); the drafts are GPU-bound in turn, so hiding the host waits gains nothing, and drafting all blocks in one drafter
   forward could save at most about half of those 2.5 ms (~3%).
+* **A device-side DFly2 draft chain for DeepSeek (the next step's token kept on the GPU, no host merge between steps).** Sized from an nsys
+  serving profile (chat turns, one slot): a draft step is 731 us on GPU 0, 621 of them GPU work and about 110 the host's argmax merge and
+  launches, so at 3.7 steps a round it could save about 0.4 ms of a 29 ms round (~1.4%). The step is the GPU's: the target's LM head shard
+  (one int8 GEMV, 251 us, 41%) and the drafter's NVFP4 projections (135 us).
 
 * **The Flash-Next shared expert rotated over the ranks** (layer L's on rank L mod tp, instead of all on rank 0): the per-rank kernel time evened
   out as intended (rank 0 -88 ms, the others +27 ms over a 4096-token prefill) but the prefill got 4% slower (1826 vs 1758 ms), idle gaps

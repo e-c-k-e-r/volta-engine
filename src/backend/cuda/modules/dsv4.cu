@@ -1,4 +1,5 @@
 #include "engine/modules/dsv4.h"
+#include "engine/core/scratch.h"
 #include "engine/modules/gemm.h"
 #include "engine/modules/linear.h"
 #include "engine/backend/cuda/reduce.cuh"
@@ -145,9 +146,8 @@ __device__ __forceinline__ uint4 comp_dec( uint32_t b, uint32_t sc ) {
 __device__ __forceinline__ uint4 win_dims8( const uint8_t* row, int c ) { return win_dec( *reinterpret_cast<const uint2*>( row + 8 * c ), row[HD + c / 4] ); }
 __device__ __forceinline__ uint4 comp_dims8( const uint8_t* ent, int c ) { return comp_dec( *reinterpret_cast<const uint32_t*>( ent + 4 * c ), ent[HD / 2 + c / 2] ); }
 // dims 8 c .. 8 c + 7 of an index key: E2M1 pairs times the 32-block's power of two (as win_dec: the nibbles' halves are value / 2^14)
-__device__ __forceinline__ uint4 idx_dims8( const uint8_t* key, int c ) {
-	const uint32_t b = *reinterpret_cast<const uint32_t*>( key + 4 * c );
-	const uint32_t e = key[DSV4::IDX_DIM / 2 + c / 4];
+// from its packed bytes b (8 nibbles) and the block's scale byte e
+__device__ __forceinline__ uint4 idx_dec8( uint32_t b, uint32_t e ) {
 	const int k = static_cast<int>( e ) - 127 + 14;
 	uint4 out;
 	uint32_t* o = reinterpret_cast<uint32_t*>( &out );
@@ -170,6 +170,9 @@ __device__ __forceinline__ uint4 idx_dims8( const uint8_t* key, int c ) {
 		o[i] = *reinterpret_cast<const uint32_t*>( &h );
 	}
 	return out;
+}
+__device__ __forceinline__ uint4 idx_dims8( const uint8_t* key, int c ) {
+	return idx_dec8( *reinterpret_cast<const uint32_t*>( key + 4 * c ), key[DSV4::IDX_DIM / 2 + c / 4] );
 }
 
 // interleaved pair rotation: (a, b) -> (a c - b s, a s + b c); inverse with -s
@@ -383,19 +386,21 @@ void index_score_kernel( const half* __restrict__ q, const half* __restrict__ w,
 }
 
 // ---- indexer scores on tensor cores --------------------------------------------------------------------------------------------------
-// Block = 2 consecutive rows of one slot x a span of IDX_TC_SPAN keys, 8 warps. The rows' queries (rope, E2M1 grid) are prepared once, then the span is
-// walked in tiles of 32 keys. Warp = (row, 16-key half, 16-head half): a 16 x 16 x 128 product on wmma m16n16k16 (fp16 operands, fp32 accumulate: the
-// products are exact as in the scalar kernel, only the sum order differs). The two head halves of a (row, key) meet in shared memory for the ReLU, the
-// head weight and the head sum. The key tile is read once for both rows.
+// Block = 2 consecutive rows of one slot x a span of keys (IDX_TC_SPAN; IDX_TC_SPAN_ROWS at decode and verify sizes, for more blocks), 8 warps.
+// The rows' queries (rope, E2M1 grid) are prepared once, then the span is walked in tiles of 32 keys. Warp = (row, 16-key half, 16-head half):
+// a 16 x 16 x 128 product on wmma m16n16k16 (fp16 operands, fp32 accumulate: the products are exact as in the scalar kernel, only the sum order
+// differs). The two head halves of a (row, key) meet in shared memory for the ReLU, the head weight and the head sum. The key tile is read once
+// for both rows.
 constexpr int IDX_TC_KEYS = 32;     // keys per tile
 constexpr int IDX_TC_SPAN = 1024;   // keys per block
+constexpr int IDX_TC_SPAN_ROWS = 512;   // keys per block at up to 8 rows
 constexpr int IDX_TC_LD = DSV4::IDX_DIM + 8;   // shared-memory row stride in halves: 272 bytes, so the fragment loads of 16 rows hit different banks
 
 __global__ __launch_bounds__( 256 )
 void index_score_tc_kernel( const half* __restrict__ q, const half* __restrict__ w, const uint8_t* __restrict__ idx_k, float* __restrict__ scores, const uint8_t* __restrict__ cand,
-	int cand_block, const float2* __restrict__ rope, int ratio, int cap, int row0, int nr, const pod::BatchRows* __restrict__ rows, DSPool idx_pool ) {
+	int cand_block, const float2* __restrict__ rope, int ratio, int cap, int row0, int nr, const pod::BatchRows* __restrict__ rows, DSPool idx_pool, int span ) {
 	constexpr int NH = DSV4::IDX_HEADS, D = DSV4::IDX_DIM;
-	const int lr0 = blockIdx.x * 2, span0 = blockIdx.y * IDX_TC_SPAN;
+	const int lr0 = blockIdx.x * 2, span0 = blockIdx.y * span;
 	int pos[2] = { 0, 0 }, n[2] = { 0, 0 };
 	bool live[2];
 	int nmax = 0;
@@ -450,9 +455,10 @@ void index_score_tc_kernel( const half* __restrict__ q, const half* __restrict__
 	}
 	const int kslot = rows->slot[row0 + lr0 + ( split ? g : ( live[0] ? 0 : 1 ) )];
 	const int gmax = split ? n[g] : nmax;
-	const int gend = min( span0 + IDX_TC_SPAN, gmax );
-	for ( int t0 = span0; t0 < gend; t0 += IDX_TC_KEYS ) {
-		if ( cand != nullptr ) {   // after the candidate source: a tile whose blocks were all dropped is never read
+	const int gend = min( span0 + span, gmax );
+	// after the candidate source a tile whose blocks were all dropped is never read
+	auto next_tile = [&]( int t0 ) {
+		for ( ; t0 < gend && cand != nullptr; t0 += IDX_TC_KEYS ) {
 			bool any = false;
 			#pragma unroll
 			for ( int i = 0; i < 2; ++i ) {
@@ -460,28 +466,53 @@ void index_score_tc_kernel( const half* __restrict__ q, const half* __restrict__
 				const uint8_t* cm = cand + static_cast<size_t>( row0 + lr0 + i ) * ( cap / cand_block );
 				for ( int b = t0 / cand_block; b < ( t0 + IDX_TC_KEYS ) / cand_block && b * cand_block < n[i]; ++b ) any = any || cm[b];
 			}
-			if ( !any ) continue;
+			if ( any ) break;
 		}
-		__syncthreads();   // the previous tile's shared memory is free (and the first iteration waits for the query)
-		for ( int i = tid; i < IDX_TC_KEYS * D / 8; i += 256 ) {
-			const int k = i / ( D / 8 ), c = i % ( D / 8 );
-			const int t = t0 + k;
-			*reinterpret_cast<uint4*>( kt + k * IDX_TC_LD + 8 * c ) = t < gmax ? idx_dims8( idx_k + idx_pool.row( kslot, t ) * DSV4::IDX_ROW, c ) : make_uint4( 0, 0, 0, 0 );
-		}
-		__syncthreads();
-		wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
-		wmma::fill_fragment( acc, 0.0f );
+		return t0;
+	};
+	// a thread's two 8-dim pieces of a tile's keys, loaded a tile ahead (the loads run during the tile before)
+	static_assert( IDX_TC_KEYS * D / 8 == 2 * 256, "two key pieces a thread" );
+	uint32_t kb[2] = { 0u, 0u }, ke[2] = { 0u, 0u };
+	bool kin[2] = { false, false };
+	auto fetch = [&]( int t0 ) {
 		#pragma unroll
-		for ( int k = 0; k < D; k += 16 ) {
-			wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> fb;
-			wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa;
-			wmma::load_matrix_sync( fb, kt + nt * 16 * IDX_TC_LD + k, IDX_TC_LD );
-			wmma::load_matrix_sync( fa, sq[ri] + slab * 16 * IDX_TC_LD + k, IDX_TC_LD );
-			wmma::mma_sync( acc, fa, fb, acc );
+		for ( int j = 0; j < 2; ++j ) {
+			const int i = tid + 256 * j, k = i / ( D / 8 ), c = i % ( D / 8 ), t = t0 + k;
+			kin[j] = t < gmax;
+			if ( kin[j] ) {
+				const uint8_t* key = idx_k + idx_pool.row( kslot, t ) * DSV4::IDX_ROW;
+				kb[j] = *reinterpret_cast<const uint32_t*>( key + 4 * c );
+				ke[j] = key[D / 2 + c / 4];
+			}
 		}
-		wmma::store_matrix_sync( sl[warp], acc, 16, wmma::mem_row_major );
+	};
+	int t0 = next_tile( span0 );
+	if ( t0 < gend ) fetch( t0 );
+	while ( t0 < gend ) {
+		const int tn = next_tile( t0 + IDX_TC_KEYS );
+		__syncthreads();   // the previous tile's shared memory is free (and the first iteration waits for the query)
+		#pragma unroll
+		for ( int j = 0; j < 2; ++j ) {
+			const int i = tid + 256 * j, k = i / ( D / 8 ), c = i % ( D / 8 );
+			*reinterpret_cast<uint4*>( kt + k * IDX_TC_LD + 8 * c ) = kin[j] ? idx_dec8( kb[j], ke[j] ) : make_uint4( 0, 0, 0, 0 );
+		}
+		if ( tn < gend ) fetch( tn );
 		__syncthreads();
-		if ( tid < 64 ) {
+		if ( live[ri] ) {   // a dead row's warps idle
+			wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+			wmma::fill_fragment( acc, 0.0f );
+			#pragma unroll
+			for ( int k = 0; k < D; k += 16 ) {
+				wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> fb;
+				wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa;
+				wmma::load_matrix_sync( fb, kt + nt * 16 * IDX_TC_LD + k, IDX_TC_LD );
+				wmma::load_matrix_sync( fa, sq[ri] + slab * 16 * IDX_TC_LD + k, IDX_TC_LD );
+				wmma::mma_sync( acc, fa, fb, acc );
+			}
+			wmma::store_matrix_sync( sl[warp], acc, 16, wmma::mem_row_major );
+		}
+		__syncthreads();
+		if ( tid < 64 && live[tid >> 5] ) {
 			const int i = tid >> 5, tt = ( tid >> 4 ) & 1, kk = tid & 15;
 			const int wa = i * 4 + tt * 2;   // the two head halves of this (row, key half)
 			float v = 0.0f;
@@ -493,6 +524,7 @@ void index_score_tc_kernel( const half* __restrict__ q, const half* __restrict__
 			const int t = t0 + tt * 16 + kk;
 			if ( live[i] && t < n[i] ) scores[static_cast<size_t>( lr0 + i ) * cap + t] = v;
 		}
+		t0 = tn;
 	}
 	}
 }
@@ -502,60 +534,181 @@ __device__ __forceinline__ uint32_t f2key( float f ) {
 	return ( u & 0x80000000u ) ? ~u : ( u | 0x80000000u );
 }
 
-// The k-th largest key among keys(i), i < n, by an 8-bit MSB-first radix select (1024 threads). Returns the key and, in *above, how many keys exceed it.
-// The histograms add one atomic per distinct bin of a warp (the keys' high bytes cluster), and warp 0 finds each pass's bin with a scan
-template <typename KeyFn>
-__device__ uint32_t radix_kth( int n, int k, KeyFn key, int* above ) {
+// ---- top-k selection over many blocks -----------------------------------------------------------------------------------------------
+// A row's TOPK best entries (and at the candidate source its best candidate blocks) by an 8-bit MSB-first radix select whose passes each span the
+// grid: the row's entries split into chunks of a block, each block adds its chunk's histogram to the row's, and the next launch finds the pass's
+// bin from that (every block alike; the first block keeps the result for the launch after). The count launch takes each chunk's better and tied
+// entries at the found key, and the write launch places a chunk's picks after those of the chunks before it. The result is that of one block
+// walking the row: the TOPK largest keys, ties at the cut to the lowest entries, in ascending entry order (the same list every run, so the
+// attention sums over it in the same order). Problem 0 (blockIdx.z) is the entries; problem 1, at the candidate source, the candidate blocks
+// by their best score, the newest block always kept, written as cand[row] marks
+constexpr int SEL_THREADS = 256;
+constexpr int SEL_MIN_CHUNK = 1024;   // entries a block takes at least
+constexpr int SEL_STATE = 8;          // ints of a problem's state: the prefix and the count still needed after each of the 4 passes
+
+struct SelArgs {
+	const float* scores;
+	uint8_t* cand;
+	int* sel;
+	int* nsel;
+	int* hist;     // [row][problem][pass][256]
+	int* state;    // [row][problem][SEL_STATE]: after the last pass the key at the cut and the count above it
+	int* counts;   // [row][problem][block][2]: the chunk's better and tied entries
+	const pod::BatchRows* rows;
+	int ratio, cap, cand_mode, cand_blocks, cand_block, row0, blocks;
+};
+
+struct SelView {
+	const float* sc;
+	const uint8_t* cm;
+	int r, n, nb, N, k, c0, c1, prob;
+};
+
+__device__ __forceinline__ SelView sel_view( const SelArgs& a ) {
+	SelView v;
+	v.r = a.row0 + blockIdx.y;
+	v.prob = blockIdx.y * gridDim.z + blockIdx.z;
+	v.n = ( a.rows->pos[v.r] + 1 ) / a.ratio;
+	v.nb = ( v.n + a.cand_block - 1 ) / a.cand_block;
+	v.N = blockIdx.z ? v.nb : v.n;
+	v.k = blockIdx.z ? a.cand_blocks : DSV4::TOPK;
+	int C = ( v.N + a.blocks - 1 ) / a.blocks;
+	C = max( SEL_MIN_CHUNK, ( C + SEL_THREADS - 1 ) / SEL_THREADS * SEL_THREADS );
+	v.c0 = min( v.N, static_cast<int>( blockIdx.x ) * C );
+	v.c1 = min( v.N, v.c0 + C );
+	v.sc = a.scores + static_cast<size_t>( blockIdx.y ) * a.cap;
+	v.cm = a.cand ? a.cand + static_cast<size_t>( v.r ) * ( a.cap / a.cand_block ) : nullptr;
+	return v;
+}
+
+__device__ __forceinline__ uint32_t sel_key( const SelArgs& a, const SelView& v, int i ) {
+	if ( blockIdx.z == 0 ) {
+		if ( a.cand_mode == 2 && !v.cm[i / a.cand_block] ) return 0u;   // outside the candidate blocks: never competes
+		return f2key( v.sc[i] );
+	}
+	if ( i == v.nb - 1 ) return 0xffffffffu;   // the newest block is pinned
+	float m = -FLT_MAX;
+	const int e = min( v.n, ( i + 1 ) * a.cand_block );
+	for ( int t = i * a.cand_block; t < e; ++t ) m = fmaxf( m, v.sc[t] );
+	return f2key( m );
+}
+
+// Warp 0: the bin of the pass at `shift` from the row's histogram g: the largest bin b whose count, with those of the bins above it, reaches
+// need. Leaves the prefix with b and the count still needed within it in *prefix and *need (every lane)
+__device__ __forceinline__ void sel_pick( const int* g, int shift, uint32_t* prefix, int* need ) {
+	const int lane = threadIdx.x & 31;
+	const int want = *need;
+	int c[8], sum = 0;
+	#pragma unroll
+	for ( int j = 0; j < 8; ++j ) { c[j] = g[255 - lane * 8 - j]; sum += c[j]; }
+	int incl = sum;
+	#pragma unroll
+	for ( int o = 1; o < 32; o <<= 1 ) {
+		const int y = __shfl_up_sync( 0xffffffffu, incl, o );
+		if ( lane >= o ) incl += y;
+	}
+	int cum = incl - sum, hit = -1, hit_cum = 0;
+	#pragma unroll
+	for ( int j = 0; j < 8; ++j ) {
+		if ( hit < 0 && cum + c[j] >= want ) { hit = 255 - lane * 8 - j; hit_cum = cum; }
+		cum += c[j];
+	}
+	const int src = __ffs( __ballot_sync( 0xffffffffu, hit >= 0 ) ) - 1;
+	hit = __shfl_sync( 0xffffffffu, hit, src );
+	hit_cum = __shfl_sync( 0xffffffffu, hit_cum, src );
+	*prefix |= static_cast<uint32_t>( hit ) << shift;
+	*need = want - hit_cum;
+}
+
+// The prefix and need after `pass` passes (0: none yet), in shared memory: the state the previous launch's first block kept, then the last
+// pass's pick from its histogram. The launch's first block keeps the result
+__device__ __forceinline__ void sel_state( const SelArgs& a, const SelView& v, int pass, uint32_t* s_prefix, int* s_need ) {
+	int* st = a.state + static_cast<size_t>( v.prob ) * SEL_STATE;
+	if ( threadIdx.x < 32 && pass > 0 ) {
+		uint32_t prefix = pass > 1 ? static_cast<uint32_t>( st[( pass - 2 ) * 2] ) : 0u;
+		int need = pass > 1 ? st[( pass - 2 ) * 2 + 1] : v.k;
+		sel_pick( a.hist + ( static_cast<size_t>( v.prob ) * 4 + pass - 1 ) * 256, 24 - 8 * ( pass - 1 ), &prefix, &need );
+		if ( threadIdx.x == 0 ) { *s_prefix = prefix; *s_need = need; }
+	}
+	else if ( threadIdx.x == 0 ) { *s_prefix = 0u; *s_need = v.k; }
+	__syncthreads();
+	if ( pass > 0 && blockIdx.x == 0 && threadIdx.x == 0 ) {
+		st[( pass - 1 ) * 2] = static_cast<int>( *s_prefix );
+		st[( pass - 1 ) * 2 + 1] = *s_need;
+	}
+}
+
+// The histograms of a block of rows (4 x 256 a problem, a block a problem)
+__global__ __launch_bounds__( SEL_THREADS )
+void sel_zero_kernel( int* __restrict__ hist ) {
+	int4* h = reinterpret_cast<int4*>( hist + static_cast<size_t>( blockIdx.x ) * 4 * 256 );
+	h[threadIdx.x] = make_int4( 0, 0, 0, 0 );
+}
+
+// Pass `pass` (byte 3 - pass, MSB first): the chunk's keys under the prefix of the passes before, into the row's histogram
+__global__ __launch_bounds__( SEL_THREADS )
+void sel_hist_kernel( SelArgs a, int pass ) {
+	const SelView v = sel_view( a );
+	if ( v.N <= v.k || v.c0 >= v.c1 ) return;
 	__shared__ int hist[256];
 	__shared__ uint32_t s_prefix;
 	__shared__ int s_need;
-	const int lane = threadIdx.x & 31;
-	if ( threadIdx.x == 0 ) { s_prefix = 0; s_need = k; }
-	uint32_t mask = 0;
-	for ( int shift = 24; shift >= 0; shift -= 8 ) {
-		for ( int i = threadIdx.x; i < 256; i += blockDim.x ) hist[i] = 0;
-		__syncthreads();
-		const uint32_t prefix = s_prefix;
-		for ( int i = threadIdx.x; i < n; i += blockDim.x ) {
-			const uint32_t kv = key( i );
-			const bool in = ( kv & mask ) == prefix;
-			const unsigned m_in = __ballot_sync( __activemask(), in );
-			if ( in ) {
-				const unsigned b = ( kv >> shift ) & 0xffu;
-				const unsigned peers = __match_any_sync( m_in, b );
-				if ( lane == __ffs( peers ) - 1 ) atomicAdd( &hist[b], __popc( peers ) );
-			}
+	hist[threadIdx.x] = 0;
+	sel_state( a, v, pass, &s_prefix, &s_need );   // syncs
+	const uint32_t prefix = s_prefix, mask = pass > 0 ? 0xffffffffu << ( 32 - 8 * pass ) : 0u;
+	const int shift = 24 - 8 * pass, lane = threadIdx.x & 31;
+	for ( int i0 = v.c0; i0 < v.c1; i0 += SEL_THREADS ) {
+		const int i = i0 + threadIdx.x;
+		const uint32_t kv = i < v.c1 ? sel_key( a, v, i ) : 0u;
+		const bool in = i < v.c1 && ( kv & mask ) == prefix;
+		const unsigned m_in = __ballot_sync( 0xffffffffu, in );
+		if ( in ) {
+			const unsigned b = ( kv >> shift ) & 0xffu;
+			const unsigned peers = __match_any_sync( m_in, b );
+			if ( lane == __ffs( peers ) - 1 ) atomicAdd( &hist[b], __popc( peers ) );
 		}
-		__syncthreads();
-		if ( threadIdx.x < 32 ) {
-			// the largest bin b whose count, with the counts of the bins above it, reaches need (the serial scan from 255 down)
-			const int need = s_need;
-			int c[8], sum = 0;
-			#pragma unroll
-			for ( int j = 0; j < 8; ++j ) { c[j] = hist[255 - lane * 8 - j]; sum += c[j]; }
-			int incl = sum;
-			#pragma unroll
-			for ( int o = 1; o < 32; o <<= 1 ) {
-				const int y = __shfl_up_sync( 0xffffffffu, incl, o );
-				if ( lane >= o ) incl += y;
-			}
-			int cum = incl - sum, hit = -1, hit_cum = 0;
-			#pragma unroll
-			for ( int j = 0; j < 8; ++j ) {
-				if ( hit < 0 && cum + c[j] >= need ) { hit = 255 - lane * 8 - j; hit_cum = cum; }
-				cum += c[j];
-			}
-			const unsigned any = __ballot_sync( 0xffffffffu, hit >= 0 );
-			if ( lane == __ffs( any ) - 1 ) {
-				s_prefix = prefix | ( static_cast<uint32_t>( hit ) << shift );
-				s_need = need - hit_cum;
-			}
-		}
-		__syncthreads();
-		mask |= 0xffu << shift;
 	}
-	if ( above ) *above = k - s_need;
-	return s_prefix;
+	__syncthreads();
+	const int c = hist[threadIdx.x];
+	if ( c ) atomicAdd( a.hist + ( static_cast<size_t>( v.prob ) * 4 + pass ) * 256 + threadIdx.x, c );
+}
+
+__device__ __forceinline__ int block_sum_int( int x, int* s_red ) {
+	const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+	#pragma unroll
+	for ( int o = 16; o > 0; o >>= 1 ) x += __shfl_xor_sync( 0xffffffffu, x, o );
+	__syncthreads();   // s_red is free
+	if ( lane == 0 ) s_red[warp] = x;
+	__syncthreads();
+	int t = 0;
+	for ( int w = 0; w < SEL_THREADS / 32; ++w ) t += s_red[w];
+	return t;
+}
+
+// The key at the cut and the count above it (from the last pass), and the chunk's better and tied entries
+__global__ __launch_bounds__( SEL_THREADS )
+void sel_count_kernel( SelArgs a ) {
+	const SelView v = sel_view( a );
+	if ( v.N <= v.k ) return;
+	int* cnt = a.counts + ( static_cast<size_t>( v.prob ) * a.blocks + blockIdx.x ) * 2;
+	if ( v.c0 >= v.c1 ) {
+		if ( threadIdx.x == 0 ) { cnt[0] = 0; cnt[1] = 0; }
+		return;
+	}
+	__shared__ uint32_t s_prefix;
+	__shared__ int s_need;
+	__shared__ int s_red[SEL_THREADS / 32];
+	sel_state( a, v, 4, &s_prefix, &s_need );
+	const uint32_t th = s_prefix;
+	int gt = 0, tie = 0;
+	for ( int i = v.c0 + threadIdx.x; i < v.c1; i += SEL_THREADS ) {
+		const uint32_t kv = sel_key( a, v, i );
+		gt += kv != 0u && kv > th;
+		tie += kv != 0u && kv == th;
+	}
+	gt = block_sum_int( gt, s_red );
+	tie = block_sum_int( tie, s_red );
+	if ( threadIdx.x == 0 ) { cnt[0] = gt; cnt[1] = tie; }
 }
 
 // Exclusive prefix sum of v over the block's threads in thread order (blockDim.x a multiple of 32, at most 1024); *total gets the block's sum.
@@ -585,77 +738,53 @@ __device__ int block_excl_scan( int v, int* total ) {
 	return base + x - v;
 }
 
-// One block (1024 threads) per row. cand_mode 1: mark the best cand_blocks blocks (by their best score; the newest block always) in cand[row];
-// cand_mode 2: entries outside cand[row] do not compete. Then the TOPK best entries into sel[row]
-__global__ __launch_bounds__( 1024 )
-void index_select_kernel( float* __restrict__ scores, uint8_t* __restrict__ cand, int* __restrict__ sel, int* __restrict__ nsel, int ratio, int cap, int cand_mode,
-	int cand_blocks, int cand_block, int row0, const pod::BatchRows* __restrict__ rows ) {
-	const int r = row0 + blockIdx.x;
-	const int pos = rows->pos[r];
-	const int n = ( pos + 1 ) / ratio;
-	int* out = sel + static_cast<size_t>( r ) * DSV4::TOPK;
-	const int nblk_cap = cap / cand_block;
-	uint8_t* cm = cand ? cand + static_cast<size_t>( r ) * nblk_cap : nullptr;
-	const int nb = ( n + cand_block - 1 ) / cand_block;
-	if ( n <= DSV4::TOPK ) {
-		for ( int i = threadIdx.x; i < n; i += blockDim.x ) out[i] = i;
-		if ( threadIdx.x == 0 ) nsel[r] = n;
-		if ( cand_mode == 1 ) for ( int b = threadIdx.x; b < nb; b += blockDim.x ) cm[b] = 1;
+// The picks of the chunk: entry lists in ascending order (an entry's place is the better entries before it plus its ties before it up to the
+// ties' quota; one scan a step of the packed counts better | tie << 16), candidate marks for every block
+__global__ __launch_bounds__( SEL_THREADS )
+void sel_write_kernel( SelArgs a ) {
+	const SelView v = sel_view( a );
+	int* out = a.sel + static_cast<size_t>( v.r ) * DSV4::TOPK;
+	uint8_t* cm = blockIdx.z ? a.cand + static_cast<size_t>( v.r ) * ( a.cap / a.cand_block ) : nullptr;
+	if ( v.N <= v.k ) {   // every one kept
+		for ( int i = v.c0 + threadIdx.x; i < v.c1; i += SEL_THREADS ) {
+			if ( blockIdx.z ) cm[i] = 1;
+			else out[i] = i;
+		}
+		if ( blockIdx.z == 0 && blockIdx.x == 0 && threadIdx.x == 0 ) a.nsel[v.r] = v.n;
 		return;
 	}
-	float* sc = scores + static_cast<size_t>( blockIdx.x ) * cap;
-	if ( cand_mode == 1 ) {
-		if ( nb <= cand_blocks ) {
-			for ( int b = threadIdx.x; b < nb; b += blockDim.x ) cm[b] = 1;
-		}
-		else {
-			auto bkey = [&]( int b ) -> uint32_t {
-				if ( b == nb - 1 ) return 0xffffffffu;   // the newest block is pinned
-				float m = -FLT_MAX;
-				const int e = min( n, ( b + 1 ) * cand_block );
-				for ( int i = b * cand_block; i < e; ++i ) m = fmaxf( m, sc[i] );
-				return f2key( m );
-			};
-			int above = 0;
-			const uint32_t th = radix_kth( nb, cand_blocks, bkey, &above );
-			// blocks tied at the threshold: the lowest indices fill the remaining places (in block order, so every run keeps the same ones)
-			int ties_seen = 0;
-			for ( int b0 = 0; b0 < nb; b0 += blockDim.x ) {
-				const int b = b0 + threadIdx.x;
-				const uint32_t k = b < nb ? bkey( b ) : 0u;
-				const int tie = b < nb && k == th;
-				int tie_total;
-				const int rank = ties_seen + block_excl_scan( tie, &tie_total );
-				if ( b < nb ) cm[b] = ( k > th || ( tie && rank < cand_blocks - above ) ) ? 1 : 0;
-				ties_seen += tie_total;
-			}
-			__syncthreads();
-		}
+	if ( v.c0 >= v.c1 ) return;
+	__shared__ int s_red[SEL_THREADS / 32];
+	const int* st = a.state + static_cast<size_t>( v.prob ) * SEL_STATE;
+	const uint32_t th = static_cast<uint32_t>( st[6] );
+	const int above = v.k - st[7], quota = v.k - above;
+	// the better and tied entries of the chunks before this one, and the ties of all
+	const int* cnt = a.counts + static_cast<size_t>( v.prob ) * a.blocks * 2;
+	int gb = 0, tb = 0, tt = 0;
+	for ( int j = threadIdx.x; j < a.blocks; j += SEL_THREADS ) {
+		if ( j < static_cast<int>( blockIdx.x ) ) { gb += cnt[j * 2]; tb += cnt[j * 2 + 1]; }
+		tt += cnt[j * 2 + 1];
 	}
-	auto ekey = [&]( int i ) -> uint32_t {
-		if ( cand_mode == 2 && !cm[i / cand_block] ) return 0u;
-		return f2key( sc[i] );
-	};
-	int above = 0;
-	const uint32_t th = radix_kth( n, DSV4::TOPK, ekey, &above );
-	// the selection in ascending entry order, ties at the threshold to the lowest entries: the same list every run, so the attention sums
-	// over it in the same order. One scan a pass of the packed counts (better | tie << 16): an entry's place is the better entries before it
-	// plus its ties before it up to the ties' quota
-	const int quota = DSV4::TOPK - above;
-	int gt_seen = 0, ties_seen = 0;
-	for ( int i0 = 0; i0 < n; i0 += blockDim.x ) {
+	gb = block_sum_int( gb, s_red );
+	tb = block_sum_int( tb, s_red );
+	tt = block_sum_int( tt, s_red );
+	if ( blockIdx.z == 0 && blockIdx.x == 0 && threadIdx.x == 0 ) a.nsel[v.r] = above + min( tt, quota );
+	if ( blockIdx.z == 0 && gb >= above && tb >= quota ) return;   // the chunks before fill every place
+	int gt_seen = gb, ties_seen = tb;
+	for ( int i0 = v.c0; i0 < v.c1; i0 += SEL_THREADS ) {
 		const int i = i0 + threadIdx.x;
-		const uint32_t k = i < n ? ekey( i ) : 0u;
-		const int gt = k != 0u && k > th, tie = k != 0u && k == th;
+		const uint32_t kv = i < v.c1 ? sel_key( a, v, i ) : 0u;
+		const int gt = kv != 0u && kv > th, tie = kv != 0u && kv == th;
 		int total;
 		const int before = block_excl_scan( gt | ( tie << 16 ), &total );
 		const int gt_before = gt_seen + ( before & 0xffff ), tie_before = ties_seen + ( before >> 16 );
-		if ( gt || ( tie && tie_before < quota ) ) out[gt_before + min( tie_before, quota )] = i;
+		const bool take = gt || ( tie && tie_before < quota );
+		if ( blockIdx.z ) { if ( i < v.c1 ) cm[i] = take ? 1 : 0; }
+		else if ( take ) out[gt_before + min( tie_before, quota )] = i;
 		gt_seen += total & 0xffff;
 		ties_seen += total >> 16;
-		if ( gt_seen >= above && ties_seen >= quota ) break;   // every place filled (the same in every thread)
+		if ( blockIdx.z == 0 && gt_seen >= above && ties_seen >= quota ) break;   // every place filled (the same in every thread)
 	}
-	if ( threadIdx.x == 0 ) nsel[r] = above + min( ties_seen, quota );
 }
 
 // ---- attention ----------------------------------------------------------------------------------------------------------------------------
@@ -1666,20 +1795,34 @@ void DSV4::indexer( const half* q, const half* w, const uint8_t* idx_k, float* s
 	// the tensor-core scorer pairs consecutive rows (two rows of different slots take turns in their block): every row count, so decode, verify
 	// and prefill rows sum their scores in one order
 	const bool tc = tensor_cores;
+	// the selection's histograms, per-pass state and chunk counts (sized for a full block of rows, so the block is taken once)
+	const int probs = cand_mode == 1 ? 2 : 1;
+	constexpr int SEL_MAX_BLOCKS = 640;   // the grid a selection aims for: its rows' chunks share it
+	const size_t hist_ints = static_cast<size_t>( SCORE_ROWS ) * 2 * 4 * 256, state_ints = static_cast<size_t>( SCORE_ROWS ) * 2 * SEL_STATE;
+	int* sel_mem = static_cast<int*>( engine::core::scratch( "dsv4.select", ( hist_ints + state_ints + 2 * ( SEL_MAX_BLOCKS + 2 * SCORE_ROWS ) ) * sizeof( int ),
+		reinterpret_cast<uintptr_t>( stream ) ) );
 	// blocks of SCORE_ROWS rows share the score buffer
 	for ( int row0 = 0; row0 < rows; row0 += SCORE_ROWS ) {
 		const int nr = rows - row0 < SCORE_ROWS ? rows - row0 : SCORE_ROWS;
 		if ( tc ) {
-			const dim3 grid( ( nr + 1 ) / 2, ( cap + IDX_TC_SPAN - 1 ) / IDX_TC_SPAN );
+			const int span = nr <= 8 ? IDX_TC_SPAN_ROWS : IDX_TC_SPAN;   // decode and verify rows: more blocks over the keys
+			const dim3 grid( ( nr + 1 ) / 2, ( cap + span - 1 ) / span );
 			index_score_tc_kernel<<<grid, 256, 0, stream>>>( q, w, idx_k, scores, cand_mode == 2 ? cand : nullptr, cand_block, reinterpret_cast<const float2*>( rope_f ), ratio, cap, row0, nr,
-				d_rows, idx_pool );
+				d_rows, idx_pool, span );
 		}
 		else {
 			const dim3 grid( nr, ( cap + IDX_TILE - 1 ) / IDX_TILE );
 			index_score_kernel<<<grid, 256, 0, stream>>>( q, w, idx_k, scores, cand_mode == 2 ? cand : nullptr, cand_block, reinterpret_cast<const float2*>( rope_f ), ratio, cap, row0,
 				d_rows, idx_pool );
 		}
-		index_select_kernel<<<nr, 1024, 0, stream>>>( scores, cand, sel, nsel, ratio, cap, cand_mode, cand_blocks, cand_block, row0, d_rows );
+		// chunks of at least SEL_MIN_CHUNK entries, at most SEL_MAX_BLOCKS blocks over the rows' problems (a row at least one)
+		const int blocks = std::max( 1, std::min( ( cap + SEL_MIN_CHUNK - 1 ) / SEL_MIN_CHUNK, SEL_MAX_BLOCKS / ( nr * probs ) ) );
+		SelArgs a{ scores, cand, sel, nsel, sel_mem, sel_mem + hist_ints, sel_mem + hist_ints + state_ints, d_rows, ratio, cap, cand_mode, cand_blocks, cand_block, row0, blocks };
+		sel_zero_kernel<<<nr * 2, SEL_THREADS, 0, stream>>>( a.hist );   // a kernel: a memset node crashed nsys's graph node trace
+		const dim3 grid( blocks, nr, probs );
+		for ( int pass = 0; pass < 4; ++pass ) sel_hist_kernel<<<grid, SEL_THREADS, 0, stream>>>( a, pass );
+		sel_count_kernel<<<grid, SEL_THREADS, 0, stream>>>( a );
+		sel_write_kernel<<<grid, SEL_THREADS, 0, stream>>>( a );
 	}
 }
 

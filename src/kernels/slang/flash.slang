@@ -710,6 +710,224 @@ void dsa_select(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uniform Se
 	if (t == 0) p.nkeys[r] = SEL_POOLS * QSA_POOL + tail;
 }
 
+// ---------------------------------------------------------------- DSA selection over many groups a row (select_wide)
+// dsa_select's selection with a row's pools split into spans of WIDE_SPAN, a group a span: each group writes its span's histogram, the next pass
+// sums them (so no atomics and nothing to clear: a pass reads only the groups that hold pools), then every group's strictly-better and tied
+// counts, and a compaction that places a group's pools after those of the groups before it. Scratch per row (row_ints):
+// [hist1 blocks x 256 | hist2 blocks x 256 | counts blocks x 2 | sel SEL_POOLS]
+
+static const int WIDE_SPAN = 4096;
+
+struct WideSelectParams { uint16_t* scores; int* scratch; int* idx; int* nkeys; int* pos; int score_stride; int kpad; int blocks; int row_ints; };
+
+groupshared int s_hist2[256];
+
+// the summed histogram of the row's groups at `off` (blocks x 256) into s_hist (thread t a bin)
+void wide_sum(int* g, int off, int nb, int t) {
+	int c = 0;
+	for (int b = 0; b < nb; ++b) c += g[off + b * 256 + t];
+	s_hist[t] = c;
+	GroupMemoryBarrierWithGroupSync();
+}
+
+// thread 0: the bin where the running count from the top reaches need, and the count above it
+void wide_scan(int need, out int bin, out int above) {
+	int cum = 0;
+	int b = 255;
+	for (; b > 0; --b) {
+		if (cum + s_hist[b] >= need) break;
+		cum += s_hist[b];
+	}
+	bin = b;
+	above = cum;
+}
+
+// the threshold key and the tie quota (s_misc[2], s_misc[3]) from both summed histograms; every group derives the same
+void wide_threshold(int* g, int blocks, int nb, int t) {
+	wide_sum(g, 0, nb, t);
+	if (t == 0) {
+		int b1, above1;
+		wide_scan(SEL_POOLS, b1, above1);
+		s_misc[0] = b1;
+		s_misc[1] = above1;
+	}
+	GroupMemoryBarrierWithGroupSync();
+	wide_sum(g, blocks * 256, nb, t);
+	if (t == 0) {
+		let rem = SEL_POOLS - s_misc[1];
+		int b2, above2;
+		wide_scan(rem, b2, above2);
+		s_misc[2] = (s_misc[0] << 8) | b2;
+		s_misc[3] = rem - above2;
+	}
+	GroupMemoryBarrierWithGroupSync();
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void dsa_wide_hist1(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uniform WideSelectParams p) {
+	let t = int(tid.x);
+	let r = int(gid.y);
+	let n = (p.pos[r] + 1) / QSA_POOL;
+	let p0 = int(gid.x) * WIDE_SPAN;
+	if (n <= SEL_POOLS || p0 >= n) return;
+	uint16_t* sc = p.scores + int64_t(r) * p.score_stride;
+	s_hist[t] = 0;
+	GroupMemoryBarrierWithGroupSync();
+	let p1 = min(n, p0 + WIDE_SPAN);
+	for (int i = p0 + t; i < p1; i += 256) {
+		int old;
+		InterlockedAdd(s_hist[score_key(sc[i]) >> 8], 1, old);
+	}
+	GroupMemoryBarrierWithGroupSync();
+	p.scratch[int64_t(r) * p.row_ints + int(gid.x) * 256 + t] = s_hist[t];
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void dsa_wide_hist2(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uniform WideSelectParams p) {
+	let t = int(tid.x);
+	let r = int(gid.y);
+	let n = (p.pos[r] + 1) / QSA_POOL;
+	let p0 = int(gid.x) * WIDE_SPAN;
+	if (n <= SEL_POOLS || p0 >= n) return;
+	int* g = p.scratch + int64_t(r) * p.row_ints;
+	let nb = (n + WIDE_SPAN - 1) / WIDE_SPAN;
+	s_hist2[t] = 0;
+	wide_sum(g, 0, nb, t);
+	if (t == 0) {
+		int b1, above1;
+		wide_scan(SEL_POOLS, b1, above1);
+		s_misc[0] = b1;
+	}
+	GroupMemoryBarrierWithGroupSync();
+	let b1 = s_misc[0];
+	uint16_t* sc = p.scores + int64_t(r) * p.score_stride;
+	let p1 = min(n, p0 + WIDE_SPAN);
+	for (int i = p0 + t; i < p1; i += 256) {
+		let key = score_key(sc[i]);
+		if ((key >> 8) == b1) {
+			int old;
+			InterlockedAdd(s_hist2[key & 255], 1, old);
+		}
+	}
+	GroupMemoryBarrierWithGroupSync();
+	g[p.blocks * 256 + int(gid.x) * 256 + t] = s_hist2[t];
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void dsa_wide_count(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uniform WideSelectParams p) {
+	let t = int(tid.x);
+	let r = int(gid.y);
+	let n = (p.pos[r] + 1) / QSA_POOL;
+	let p0 = int(gid.x) * WIDE_SPAN;
+	if (n <= SEL_POOLS || p0 >= n) return;
+	int* g = p.scratch + int64_t(r) * p.row_ints;
+	let nb = (n + WIDE_SPAN - 1) / WIDE_SPAN;
+	wide_threshold(g, p.blocks, nb, t);
+	let thr = s_misc[2];
+	uint16_t* sc = p.scores + int64_t(r) * p.score_stride;
+	let p1 = min(n, p0 + WIDE_SPAN);
+	int gt = 0;
+	int eq = 0;
+	for (int i = p0 + t; i < p1; i += 256) {
+		let key = score_key(sc[i]);
+		gt += key > thr ? 1 : 0;
+		eq += key == thr ? 1 : 0;
+	}
+	let lanes = int(WaveGetLaneCount());
+	let both = WaveActiveSum(gt | (eq << 16));   // a span's counts fit 16 bits
+	if (WaveIsFirstLane()) s_wcnt[0][t / lanes] = both;
+	GroupMemoryBarrierWithGroupSync();
+	if (t == 0) {
+		int all = 0;
+		for (int w = 0; w < 256 / lanes; ++w) all += s_wcnt[0][w];
+		g[2 * p.blocks * 256 + 2 * int(gid.x)] = all & 0xFFFF;
+		g[2 * p.blocks * 256 + 2 * int(gid.x) + 1] = all >> 16;
+	}
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void dsa_wide_compact(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uniform WideSelectParams p) {
+	let t = int(tid.x);
+	let r = int(gid.y);
+	let n = (p.pos[r] + 1) / QSA_POOL;
+	let p0 = int(gid.x) * WIDE_SPAN;
+	if (n <= SEL_POOLS || p0 >= n) return;
+	int* g = p.scratch + int64_t(r) * p.row_ints;
+	let nb = (n + WIDE_SPAN - 1) / WIDE_SPAN;
+	wide_threshold(g, p.blocks, nb, t);
+	let thr = s_misc[2];
+	let need_eq = s_misc[3];
+	let total_gt = SEL_POOLS - need_eq;
+	// the strictly-better and tied pools of the groups before this one
+	int off_gt = 0;
+	int off_eq = 0;
+	for (int b = 0; b < int(gid.x); ++b) {
+		off_gt += g[2 * p.blocks * 256 + 2 * b];
+		off_eq += g[2 * p.blocks * 256 + 2 * b + 1];
+	}
+	if (off_gt >= total_gt && off_eq >= need_eq) return;   // the groups before fill every place
+	int* sel = g + 2 * p.blocks * 256 + 2 * p.blocks;
+	uint16_t* sc = p.scores + int64_t(r) * p.score_stride;
+	let p1 = min(n, p0 + WIDE_SPAN);
+	let lanes = int(WaveGetLaneCount());
+	let wave = t / lanes;
+	let nwaves = 256 / lanes;
+	int carry_gt = off_gt;
+	int carry_eq = off_eq;
+	int pass = 0;
+	for (int base = p0; base < p1; base += 256) {
+		let i = base + t;
+		int key = 0;
+		if (i < p1) key = score_key(sc[i]);
+		let gt = i < p1 && key > thr;
+		let eq = i < p1 && key == thr;
+		let pg = int(WavePrefixCountBits(gt));
+		let pe = int(WavePrefixCountBits(eq));
+		let cg = int(WaveActiveCountBits(gt));
+		let ce = int(WaveActiveCountBits(eq));
+		if (WaveIsFirstLane()) s_wcnt[pass][wave] = cg | (ce << 16);
+		GroupMemoryBarrierWithGroupSync();
+		int before = 0;
+		int all = 0;
+		for (int w = 0; w < nwaves; ++w) {
+			let x = s_wcnt[pass][w];
+			if (w < wave) before += x;
+			all += x;
+		}
+		let pos_gt = carry_gt + (before & 0xFFFF) + pg;
+		let pos_eq = carry_eq + (before >> 16) + pe;
+		if (gt) sel[pos_gt] = i;
+		if (eq && pos_eq < need_eq) sel[total_gt + pos_eq] = i;
+		carry_gt += all & 0xFFFF;
+		carry_eq += all >> 16;
+		pass ^= 1;
+		if (carry_gt >= total_gt && carry_eq >= need_eq) break;   // every place filled (the same in every thread)
+	}
+}
+
+// a group a row: the selected pools expanded to token indices followed by the raw tail, as dsa_select
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void dsa_wide_expand(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uniform WideSelectParams p) {
+	let t = int(tid.x);
+	let r = int(gid.x);
+	let vis = p.pos[r] + 1;
+	if (vis / QSA_POOL <= SEL_POOLS) {
+		if (t == 0) p.nkeys[r] = -1;
+		return;
+	}
+	int* sel = p.scratch + int64_t(r) * p.row_ints + 2 * p.blocks * 256 + 2 * p.blocks;
+	int* o = p.idx + int64_t(r) * p.kpad;
+	for (int i = t; i < SEL_POOLS * QSA_POOL; i += 256) o[i] = sel[i / QSA_POOL] * QSA_POOL + (i % QSA_POOL);
+	let tail = vis % QSA_POOL;
+	if (t < tail) o[SEL_POOLS * QSA_POOL + t] = vis - tail + t;
+	if (t == 0) p.nkeys[r] = SEL_POOLS * QSA_POOL + tail;
+}
+
 // ---------------------------------------------------------------- sparse-list attention
 
 struct SparseAttnParams {

@@ -12,7 +12,7 @@
 		"kv_pool": 1441792,
 		"speculator": "dfly2",
 		"spec_depth": 0.25,
-		"vram_reserve_mib": 160,
+		"vram_reserve_mib": 224,
 		"max_image_tokens": 0,
 		"vision_cpu": 576,
 		"vision_mmproj": "/path/to/DeepSeek-V4.1-Flash-mmproj"

@@ -329,6 +329,28 @@ void test_sparse() {
 	DSA::select( dsc, NP, idx, nkeys, R, drows, nullptr );
 	emit( "sparse_select_idx", dli( idx, static_cast<size_t>( R ) * DSA::KPAD ) );
 	emit( "sparse_select_nkeys", dli( nkeys, R ) );
+	{
+		// the many-block selection over a longer field: a row over three spans of pools with ties at the threshold, one within a span, a dense one
+		GoldenRng wrng( 7005 );
+		const int RW = 3, NPW = 10000;
+		const int wslots[RW] = { 0, 0, 0 };
+		const int wpos[RW] = { 39990, 2500, 1500 };
+		pod::BatchRows* wrows = up_rows( pod::BatchRows::batched( RW, wslots, wpos ) );
+		std::vector<half_t> wsc( static_cast<size_t>( RW ) * NPW );
+		for ( int r = 0; r < RW; ++r ) {
+			std::vector<int> perm( NPW );
+			for ( int p = 0; p < NPW; ++p ) perm[p] = p;
+			for ( int p = NPW - 1; p > 0; --p ) std::swap( perm[p], perm[wrng.next() % ( p + 1 )] );
+			for ( int p = 0; p < NPW; ++p ) wsc[static_cast<size_t>( r ) * NPW + p] = backend::from_float_half( r == 0 ? ( perm[p] % 997 ) * 0.25f : ( perm[p] + 1 ) * 0.03125f );
+		}
+		half_t* dwsc = up( wsc );
+		int* widx = up( std::vector<int>( static_cast<size_t>( RW ) * DSA::KPAD, -7 ) );
+		int* wnk = up( std::vector<int>( RW, -5 ) );
+		int* wscratch = zeros<int>( DSA::select_wide_scratch_ints( RW, NPW ) );
+		DSA::select_wide( dwsc, NPW, widx, wnk, RW, wrows, NPW, wscratch, nullptr );
+		emit( "sparse_select_wide_idx", dli( widx, static_cast<size_t>( RW ) * DSA::KPAD ) );
+		emit( "sparse_select_wide_nkeys", dli( wnk, RW ) );
+	}
 
 	const size_t slot_stride = static_cast<size_t>( LAYERS ) * MAXSEQ * HKV * HD;
 	half_t* dk = up( rh( rng, SLOTS * slot_stride, 1.0f ) );

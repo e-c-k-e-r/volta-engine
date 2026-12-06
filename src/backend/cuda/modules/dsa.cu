@@ -506,6 +506,12 @@ constexpr int WIDE_THREADS = 256;
 
 __device__ __forceinline__ int wide_bound( const pod::BatchRows* rows, int r ) { return ( rows->pos[r] + 1 ) / P; }
 
+__global__ __launch_bounds__( WIDE_THREADS )
+void wide_zero_kernel( int* __restrict__ scratch, int n ) {
+	const int i = blockIdx.x * WIDE_THREADS + threadIdx.x;
+	if ( i < n ) scratch[i] = 0;
+}
+
 // threshold scan of a 256-bin histogram from the top, as select_top: the bin where the running count reaches need, the count above it
 __device__ __forceinline__ void wide_scan( const int* hist, int need, int& bin, int& above ) {
 	int cum = 0, b = 255;
@@ -735,7 +741,7 @@ void DSA::select_wide( const half* scores, int score_stride, int* idx, int* nkey
 	cudaStream_t stream ) {
 	const int blocks = ( max_pools + WIDE_SPAN - 1 ) / WIDE_SPAN;
 	const int row_ints = 512 + 2 * blocks + SEL_POOLS;
-	CUDA_CHECK( cudaMemsetAsync( scratch, 0, static_cast<size_t>( rows ) * row_ints * sizeof( int ), stream ) );
+	wide_zero_kernel<<<dim3( ( rows * row_ints + WIDE_THREADS - 1 ) / WIDE_THREADS ), WIDE_THREADS, 0, stream>>>( scratch, rows * row_ints );   // a kernel: a memset node crashed nsys's graph node trace
 	const dim3 grid( blocks, rows );
 	select_wide_hist1_kernel<<<grid, WIDE_THREADS, 0, stream>>>( scores, score_stride, scratch, row_ints, d_rows );
 	select_wide_hist2_kernel<<<grid, WIDE_THREADS, 0, stream>>>( scores, score_stride, scratch, row_ints, d_rows );

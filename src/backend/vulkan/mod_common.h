@@ -198,6 +198,7 @@ struct QsaPoolParams { uint64_t ring, pool_plane, kw, slots, pos; int layer; int
 struct QsaScoreParams { uint64_t q, pool_plane, scores, slots, pos; int score_stride, layer, max_pools; int64_t pool_slot_stride; float scale; };
 struct QsaScoreRowsParams { uint64_t q, pool_plane, scores, slots, pos; int score_stride, layer, max_pools, rows, pad0; int64_t pool_slot_stride; float scale; };
 struct SelectParams { uint64_t scores, idx, nkeys, pos; int score_stride, kpad; };
+struct WideSelectParams { uint64_t scores, scratch, idx, nkeys, pos; int score_stride, kpad, blocks, row_ints; };
 struct SparseAttnParams { uint64_t q, k, v, gate, out_, slots, pos, idx, nkeys; int64_t slot_stride; int layer_idx, num_q_heads, num_kv_heads, head_dim, max_seq, idx_stride, has_gate; float scale; uint64_t ks, vs; int kq, vq; };
 struct RouterSmParams { uint64_t x, w, partials, topk_idx, topk_w; int hidden, experts, top_k, round_fp16, slices; };
 struct MoeCombineParams { uint64_t route_out, topk_w, topk_idx, out_; int hidden, top_k, start_expert, end_expert; };

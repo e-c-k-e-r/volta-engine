@@ -196,16 +196,30 @@ void DSA::select( const backend::half_t* scores, int score_stride, int* idx, int
 	vki::launch( "dsa_select", p, stream, rows );
 }
 
-// The CUDA backend's tensor-core scorer and many-block selection: here the plain kernels (the same selection; scores in the scalar rounding)
+// The CUDA backend's tensor-core scorer: here the plain kernel (scores in the scalar rounding)
 void QSA::score_tc( const backend::half_t* q, const backend::half_t* pool_plane, backend::half_t* scores, int score_stride, int layer, int max_pools, int rows,
 	const pod::BatchRows* d_rows, size_t pool_slot_stride, backend::stream_t stream ) {
 	score( q, pool_plane, scores, score_stride, layer, max_pools, rows, d_rows, pool_slot_stride, stream );
 }
 
-size_t DSA::select_wide_scratch_ints( int, int ) { return 1; }
+// The same selection over many groups a row (spans of WIDE_SPAN pools): per row [hist1 | hist2: blocks x 256 each | counts blocks x 2 | sel SEL_POOLS]
+namespace {
+constexpr int WIDE_SPAN = 4096;
+int wide_blocks( int max_pools ) { return ( max_pools + WIDE_SPAN - 1 ) / WIDE_SPAN; }
+int wide_row_ints( int max_pools ) { return 2 * wide_blocks( max_pools ) * 256 + 2 * wide_blocks( max_pools ) + DSA::SEL_POOLS; }
+} // namespace
 
-void DSA::select_wide( const backend::half_t* scores, int score_stride, int* idx, int* nkeys, int rows, const pod::BatchRows* d_rows, int, int*, backend::stream_t stream ) {
-	select( scores, score_stride, idx, nkeys, rows, d_rows, stream );
+size_t DSA::select_wide_scratch_ints( int rows, int max_pools ) { return static_cast<size_t>( rows ) * wide_row_ints( max_pools ); }
+
+void DSA::select_wide( const backend::half_t* scores, int score_stride, int* idx, int* nkeys, int rows, const pod::BatchRows* d_rows, int max_pools, int* scratch,
+	backend::stream_t stream ) {
+	const int blocks = wide_blocks( max_pools );
+	vki::WideSelectParams p{ vki::dp( scores ), vki::dp( scratch ), vki::dp( idx ), vki::dp( nkeys ), vki::rows_pos( d_rows ), score_stride, KPAD, blocks, wide_row_ints( max_pools ) };
+	vki::launch( "dsa_wide_hist1", p, stream, blocks, rows );
+	vki::launch( "dsa_wide_hist2", p, stream, blocks, rows );
+	vki::launch( "dsa_wide_count", p, stream, blocks, rows );
+	vki::launch( "dsa_wide_compact", p, stream, blocks, rows );
+	vki::launch( "dsa_wide_expand", p, stream, rows );
 }
 
 // kv_shard's per-rank selection reads paged pools spread over the GPUs: CUDA only (the Vulkan backend has no shared token pool)
