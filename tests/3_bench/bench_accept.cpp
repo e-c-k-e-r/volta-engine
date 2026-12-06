@@ -2,7 +2,8 @@
 // enabled (the regime DFlash2 was trained on) or suppressed (--nothink), reporting per-position candidate
 // quality: how often the drafter's best candidate / its top-k set / the selector walk hit the target's token.
 //   bench_accept [--model qwen3_5 | glm5_next | DIR] [--nothink] [--tokens N] [--prompts K] [--temp T]   (T > 0 samples, top_p 0.95)
-//   bench_accept --model <gemma4 dir> --draft <dir> ...   (another target and drafter; Gemma 4 prompts use its turn format)
+//   bench_accept --model <gemma4 | qwen4_exp dir> --draft <dir> ...   (another target and drafter; Gemma 4 prompts use its turn format, Qwen4-35B-A3B
+//   its chat template)
 #include "engine/runtime/test_driver.h"
 #include "engine/loader/tokenizer.h"
 #include "engine/loader/chat_template.h"
@@ -49,13 +50,14 @@ int main( int argc, char** argv ) {
 	const int total = one_prompt ? 1 : static_cast<int>( sizeof( prompts ) / sizeof( prompts[0] ) );
 
 	const test::TestModel tm = test::model_arg( argc, argv, "qwen3_5" );
-	const bool glm = tm.is( "glm5_next" ), gemma = tm.is( "gemma4" );
-	ENGINE_ASSERT( tm.is( "qwen3_5" ) || glm || ( gemma && draft_dir ), "bench_accept: --model qwen3_5, glm5_next, or gemma4 with --draft" );
+	const bool glm = tm.is( "glm5_next" ), gemma = tm.is( "gemma4" ), qwen4 = tm.is( "qwen4_exp" );
+	ENGINE_ASSERT( tm.is( "qwen3_5" ) || glm || ( ( gemma || qwen4 ) && draft_dir ), "bench_accept: --model qwen3_5, glm5_next, or gemma4 / qwen4_exp with --draft" );
 	const char* dir = tm.dir.c_str();
 	engine::loader::Tokenizer tok;
 	ENGINE_ASSERT( tok.load( dir ), "tokenizer load failed" );
 	engine::loader::ChatTemplate chat;
 	ENGINE_ASSERT( gemma || chat.load( dir ), "chat template load failed" );
+	const bool qwen4_tpl = qwen4;   // Qwen4-35B-A3B and Flash-Next: the model's own template (Qwen4 has its own tokenizer)
 	ModelCluster mc;
 	ClusterConfig cfg;
 	cfg.model_type = tm.type;
@@ -83,10 +85,19 @@ int main( int argc, char** argv ) {
 			ids.insert( ids.end(), { 106, 107, 105 } );
 			ids.insert( ids.end(), head.begin(), head.end() );
 		}
-		else if ( glm ) {
+		else if ( glm || qwen4_tpl ) {
+			// the model's chat template at its default effort (Qwen4-35B-A3B: high, as its drafter's data; Flash-Next: xhigh, it has no "high")
 			engine::loader::ChatTemplateOptions opts;
 			opts.enable_thinking = think;
-			ids = tok.encode( chat.render( { { "user", ( one_prompt ? one_prompt : prompts[pi] ) } }, opts ), false );
+			const std::vector<engine::loader::ChatMessage> msg = { { "user", ( one_prompt ? one_prompt : prompts[pi] ) } };
+			if ( qwen4_tpl ) opts.reasoning_effort = "high";
+			std::string text = chat.render( msg, opts );
+			if ( text.empty() && qwen4_tpl ) {
+				opts.reasoning_effort = "xhigh";
+				text = chat.render( msg, opts );
+			}
+			ENGINE_ASSERT( !text.empty(), "bench_accept: the chat template rejected the prompt" );
+			ids = tok.encode( text, false );
 		}
 		else {
 			ids = { 248045, 846, 198 };

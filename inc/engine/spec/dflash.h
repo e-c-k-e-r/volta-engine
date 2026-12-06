@@ -59,6 +59,9 @@ struct DFlashConfig {
 
 	int conv_groups() const { return hidden_size / conv_group_size; }
 	int conv_proj_out() const { return 2 * conv_kernel_size * conv_groups(); }
+	// KV heads a rank holds: a share of them, or with fewer KV heads than ranks the one its query heads read (each replicated on tp / num_kv_heads ranks)
+	int kv_heads_local( int tp ) const { return num_kv_heads >= tp ? num_kv_heads / tp : 1; }
+	int kv_head_first( int rank, int tp ) const { return num_kv_heads >= tp ? rank * ( num_kv_heads / tp ) : rank * num_kv_heads / tp; }
 };
 
 } // namespace pod

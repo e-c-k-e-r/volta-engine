@@ -64,14 +64,15 @@ bool DFlashSpeculator::init(
 	const int H = config_.hidden_size;
 	const int TP = tp_size_;
 	const int q_heads_local = config_.num_q_heads / TP;
-	const int kv_heads_local = config_.num_kv_heads / TP;
+	const int kv_heads_local = config_.kv_heads_local( TP );
 	const int inter_local = config_.intermediate_size / TP;
 	const int groups = config_.conv_groups();
 	const int proj_out = config_.conv_proj_out();
 	ENGINE_ASSERT( config_.num_hidden_layers >= 1 && config_.num_hidden_layers <= 8 && config_.num_target_layer_ids <= 8, "DFlashSpeculator::init: at most 8 drafter layers and 8 taps" );
-	ENGINE_ASSERT( config_.num_q_heads % TP == 0 && config_.num_kv_heads % TP == 0
-		&& config_.intermediate_size % TP == 0 && H % TP == 0,
-		"DFlashSpeculator::init: TP size must divide the head and intermediate counts" );
+	// fewer KV heads than ranks: each rank keeps the KV head its query heads read (its query heads within one GQA group)
+	ENGINE_ASSERT( config_.num_q_heads % TP == 0 && ( config_.num_kv_heads % TP == 0 || ( TP % config_.num_kv_heads == 0
+		&& ( config_.num_q_heads / config_.num_kv_heads ) % q_heads_local == 0 ) ) && config_.intermediate_size % TP == 0 && H % TP == 0,
+		"DFlashSpeculator::init: TP size must divide the query heads and the intermediate size, and divide or be divided by the KV heads" );
 
 	// 1. Allocate device execution buffers in static arena
 	d_draft_tokens_ = static_cast<int*>( engine::core::arena_alloc( arena, M * sizeof( int ) ) );
@@ -241,7 +242,7 @@ bool DFlashSpeculator::init(
 }
 
 DFlashSpeculator::LayerKV DFlashSpeculator::layer_kv( int l ) const {
-	const int kvh = config_.num_kv_heads / tp_size_, hd = config_.head_dim;
+	const int kvh = config_.kv_heads_local( tp_size_ ), hd = config_.head_dim;
 	half* k = static_cast<half*>( drafter_k_.data );
 	half* v = static_cast<half*>( drafter_v_.data );
 	if ( kv_per_layer_ ) return { k + kv_off_[l], v + kv_off_[l], ring_l_[l], 0, kvh * hd, 0 };
@@ -439,10 +440,12 @@ bool DFlashSpeculator::load_weights( const char* model_dir, cudaStream_t stream 
 
 		std::snprintf( key, sizeof( key ), "layers.%d.self_attn.q_proj", i );
 		ly.q_proj = load_shard( repo, key, *arena_, 1, R, TP, stream );
+		// k / v: this rank's KV heads (with fewer KV heads than ranks, the one its query heads read)
+		const int kv_parts = MIN( TP, config_.num_kv_heads ), kv_part = config_.kv_head_first( R, TP ) / config_.kv_heads_local( TP );
 		std::snprintf( key, sizeof( key ), "layers.%d.self_attn.k_proj", i );
-		ly.k_proj = load_shard( repo, key, *arena_, 1, R, TP, stream );
+		ly.k_proj = load_shard( repo, key, *arena_, 1, kv_part, kv_parts, stream );
 		std::snprintf( key, sizeof( key ), "layers.%d.self_attn.v_proj", i );
-		ly.v_proj = load_shard( repo, key, *arena_, 1, R, TP, stream );
+		ly.v_proj = load_shard( repo, key, *arena_, 1, kv_part, kv_parts, stream );
 		std::snprintf( key, sizeof( key ), "layers.%d.self_attn.o_proj", i );
 		ly.o_proj = load_shard( repo, key, *arena_, 0, R, TP, stream );
 

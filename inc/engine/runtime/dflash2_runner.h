@@ -13,6 +13,9 @@ namespace engine::runtime {
 
 class ModelCluster;
 
+// A DFlash / DFlash2 drafter's config.json into cfg (its geometry, block, selector and target_layer_ids); missing keys keep the defaults
+void load_draft_config( const std::string& dir, pod::DFlashConfig& cfg );
+
 // Per-stage wall time of a speculative round (host clock: several stages are host syncs whose cost a
 // device event would not attribute to them). Accumulated since the last dump.
 struct SpecProfile {

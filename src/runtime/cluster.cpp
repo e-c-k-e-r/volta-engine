@@ -104,6 +104,11 @@ bool ModelCluster::init( const ClusterConfig& cfg ) {
 			: cfg.speculate && ( opt.speculator == "dspark" || opt.speculator == "dfly2" || opt.speculator == "suffix" ) ? Spec::Other
 			: !cfg.draft_model_dir.empty() ? Spec::DFlash : cfg.spec_rows ? Spec::Other : Spec::None;
 		models_[d]->set_speculation( spec );
+		if ( spec == Spec::DFlash ) {
+			pod::DFlashConfig dc;
+			load_draft_config( cfg.draft_model_dir, dc );
+			models_[d]->set_draft_taps( dc.target_layer_ids, dc.num_target_layer_ids );
+		}
 		models_[d]->set_model_dir( cfg.model_dir.c_str() );
 		if ( !models_[d]->init( d, arenas_[d], ( tp_ > 1 ) ? &rings_[d] : nullptr ) ) return false;
 	}

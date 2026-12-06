@@ -21,6 +21,8 @@ double now_ms() {
 	return std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now().time_since_epoch() ).count();
 }
 
+} // namespace impl
+
 // Geometry from the drafter checkpoint's own config.json (DFlashConfig's defaults describe the Qwen drafter).
 // Missing keys keep the defaults.
 void load_draft_config( const std::string& dir, pod::DFlashConfig& cfg ) {
@@ -74,8 +76,6 @@ void load_draft_config( const std::string& dir, pod::DFlashConfig& cfg ) {
 	}
 }
 
-} // namespace impl
-
 bool DFlash2Runner::init( ModelCluster& mc, const std::string& draft_dir ) {
 	mc_ = &mc;
 	for ( int d = 0; d < mc.tp(); ++d ) {
@@ -83,7 +83,7 @@ bool DFlash2Runner::init( ModelCluster& mc, const std::string& draft_dir ) {
 	}
 	const auto& meta = mc.metadata();
 	pod::DFlashConfig cfg;
-	impl::load_draft_config( draft_dir, cfg );
+	load_draft_config( draft_dir, cfg );
 	ENGINE_ASSERT( cfg.hidden_size == meta.hidden_size, "DFlash2Runner: drafter hidden size does not match the target" );
 	cfg.hidden_size = meta.hidden_size;
 	cfg.vocab_size = meta.vocab_size;

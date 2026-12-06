@@ -118,6 +118,12 @@ public:
 	// drafter's tap ring only for DFlash2
 	enum class Speculation { None, Mtp, DFlash, Other };
 	void set_speculation( Speculation s ) { speculation_ = s; }
+	// A DFlash2 drafter's target_layer_ids (call before init()): a model taps these layers instead of its built-in ones (the drafter of another size of
+	// the architecture reads others); n == 0 keeps the built-in ones
+	void set_draft_taps( const int* layers, int n ) {
+		draft_taps_n_ = n < 0 ? 0 : ( n > 8 ? 8 : n );
+		for ( int i = 0; i < draft_taps_n_; ++i ) draft_taps_[i] = layers[i];
+	}
 	// The checkpoint directory load_weights will read (call before init()): init checks its config.json against the layout the model implements
 	// (or reads the layout from it), and a model whose buffers depend on the checkpoint's format reads that here
 	virtual void set_model_dir( const char* dir ) { checkpoint_dir_ = dir != nullptr ? dir : ""; }
@@ -392,6 +398,8 @@ protected:
 	std::string checkpoint_dir_;   // set_model_dir's (empty: init uses the built-in layout unchecked, as standalone tests do)
 	int requested_tp_ = ENGINE_NUM_GPUS;
 	Speculation speculation_ = Speculation::DFlash;   // what a model allocates for when nobody says (standalone tests)
+	int draft_taps_[8] = {};                           // set_draft_taps: the drafter's target layers (draft_taps_n_ of them; 0: the model's own)
+	int draft_taps_n_ = 0;
 };
 
 // Factory helper to instantiate models dynamically

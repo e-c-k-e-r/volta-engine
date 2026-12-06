@@ -239,6 +239,22 @@ bool Qwen4ExpPipeline::init( int device_id, pod::MemoryArena& arena, engine::com
 		LOG_ERROR( "Qwen4ExpPipeline: tp=%d unsupported (experts are placed whole, num_experts / tp per rank: tp 1, 2 or 4)\n", tp_ );
 		return false;
 	}
+	// the DFlash2 drafter's tap layers (Flash-Next's built-in ones; another size's drafter names its own)
+	if ( draft_taps_n_ > 0 ) {
+		if ( draft_taps_n_ != 5 ) {
+			LOG_ERROR( "Qwen4ExpPipeline: the DFlash2 drafter reads %d target layers, this model publishes 5\n", draft_taps_n_ );
+			return false;
+		}
+		for ( int t = 0; t < 5; ++t ) config_.tap_layers[t] = draft_taps_[t];
+	}
+	if ( speculation_ == Speculation::DFlash ) {
+		for ( int t = 0; t < 5; ++t ) {
+			if ( config_.tap_layers[t] < 0 || config_.tap_layers[t] >= config_.num_layers ) {
+				LOG_ERROR( "Qwen4ExpPipeline: DFlash2 tap layer %d is outside the model's %d layers\n", config_.tap_layers[t], config_.num_layers );
+				return false;
+			}
+		}
+	}
 	backend::set_device( rank_ );
 	layers_.assign( config_.num_layers, Qwen4ExpLayerWeights{} );
 	for ( int L = 0; L < config_.num_layers; ++L ) layers_[L].is_full_attention = config_.is_full_attention( L );

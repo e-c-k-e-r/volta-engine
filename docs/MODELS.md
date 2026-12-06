@@ -206,7 +206,8 @@ BF16 experts, a BF16 n-gram table and the tokenizer / chat template under `token
 * **Images and video** run on the Flash-Next tower code: the same vision config apart from the merger's output width (2048, read from `vision_config`).
 * **Speculation.** `speculator=mtp` with the checkpoint's own MTP block. Rounds can flip near-ties against plain greedy decoding (`test_mtp --max-gap 0.5`):
   verify blocks of 5 rows and more sum the gated residual's gate in split-K order (Flash-Next does from 3), and an EXL3 checkpoint's one-row projections run
-  the int8 GEMV, which rounds the activations to int8, its verify blocks the FP16 tiles.
+  the int8 GEMV, which rounds the activations to int8, its verify blocks the FP16 tiles. A DFlash2 drafter (`draft_model_dir`, e.g.
+  `RadixArk/Qwen4-35B-A3B-Dflash2`: 2 KV heads, each held by two of the four GPUs) is tapped at the layers its `target_layer_ids` name.
 * **Context.** The 1M positions of the config fit at BF16 with one slot (11.1 GiB of buffers a GPU at TP=4, about 11 KB a token); the needle test passes at
   32K, 128K, 256K and 1M. QSA keeps the attention at about 2K tokens a row, but its indexer reads every pooled key: prefill and the selection grow with
   the context (see [PERFORMANCE.md](PERFORMANCE.md)).

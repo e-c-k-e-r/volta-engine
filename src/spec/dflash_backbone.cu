@@ -20,7 +20,7 @@ void DFlashSpeculator::ingest_context( const half* tapped_states, int n_ctx, int
 	const int H = config_.hidden_size;
 	const int L = config_.num_hidden_layers;
 	const int hd = config_.head_dim;
-	const int kvh_local = config_.num_kv_heads / tp_size_;
+	const int kvh_local = config_.kv_heads_local( tp_size_ );
 	const int rope_pairs = hd / 2;
 	const int tn = config_.num_target_layer_ids;   // tapped target layers per position
 	const int row = fc_rows_ ? tap_slice_.cols : tn * H;   // columns of a tap row here: this rank's share of a sharded ring
@@ -135,7 +135,7 @@ void DFlashSpeculator::forward_backbone(
 	const int proj_out = config_.conv_proj_out();
 	const int hd = config_.head_dim;
 	const int qh_local = config_.num_q_heads / tp_size_;
-	const int kvh_local = config_.num_kv_heads / tp_size_;
+	const int kvh_local = config_.kv_heads_local( tp_size_ );
 	const int rope_pairs = hd / 2;
 
 	// ---- Stage 1: project the target context into the drafter's own KV cache ----
@@ -174,7 +174,7 @@ void DFlashSpeculator::block_stage( const pod::TensorView& embed_table, const in
 	const int proj_out = config_.conv_proj_out();
 	const int hd = config_.head_dim;
 	const int qh_local = config_.num_q_heads / tp_size_;
-	const int kvh_local = config_.num_kv_heads / tp_size_;
+	const int kvh_local = config_.kv_heads_local( tp_size_ );
 	const int rope_pairs = hd / 2;
 	const int* pos_dev = dev ? d_round_ : nullptr;
 	engine::modules::Embedding::forward( embed_table, d_input_ids, rows, bb_normed_, stream );

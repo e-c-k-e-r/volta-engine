@@ -58,7 +58,7 @@ struct Qwen4ExpConfig {
 	int ple_layer = 1;
 	int ple_embed_dim = 2560;
 
-	int tap_layers[5] = { 5, 15, 25, 35, 45 };   // DFlash2 drafter taps (target_layer_ids): the completed output of these layers, mean of the streams
+	int tap_layers[5] = { 5, 15, 25, 35, 45 };   // DFlash2 drafter taps (Flash-Next's drafter; set_draft_taps takes the drafter's target_layer_ids): the completed output of these layers, mean of the streams
 
 	int max_seq = 32768;
 	int max_slots = 2;

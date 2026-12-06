@@ -5,6 +5,10 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
 
 ## Speculation and drafting
 
+* **Qwen4-35B-A3B with RadixArk's DFlash2 drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`) instead of its MTP head**, EXL3 5 bpw target, bench_serve
+  natural8k (256 tokens): greedy one stream 153 against 158 tok/s, T=1 149 against 155, four streams 277 against 385 aggregate (qwen4_exp drafts for
+  one slot at a time). 2.7-3.8 tokens a round (bench_accept: 2.72 on the EXL3 target, 2.86 on BF16; a GSM8K-style prompt 4.2), a round ~19 ms against
+  MTP's ~16. The drafter loads (`speculator=dflash2`, `draft_model_dir`); MTP stays Qwen4's speculator.
 * **Drafter adaptation (LoRA on the DFlash2 drafter), first attempt, GLM.** Trained on recorded Claude Code sessions (Claude's text, not the
   served model's) with 768-position contexts and served through an unmerged adapter path. +20% tokens per round live on agent turns, but
   decode tok/s was flat: the adapter added 2-5% to every round, and the survival-based depth controller answered the higher acceptance with
@@ -125,6 +129,10 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
   rows past 128K tokens): the 160K decode step 18.26 / 18.27 -> 19.06 / 19.02 ms (bench_decode with the wide variant's graph captured before
   timing, `expert_cache=auto`, NVFP4 KV; greedy tokens identical). GLM selects on a side stream beside the kv and latent chain, where the
   one-block selection hides behind them; the wide one's five dependent launches do not.
+* **FP32 QSA / DSA indexer scores** (exllamav3 63efe980: FP16 scores tie at the top-k cut, which then goes by pool index): on Flash-Next at
+  64K tokens (15K pools a row) the tie group at the cut straddles it in 65% of rows, so 1.45 of the 512 selected pools are picked by index rather than
+  score, among pools whose scores agree to FP16. A comparable near-tie change (Qwen4's tensor-core against its scalar scorer) moved KL by 0.0013,
+  at the noise floor.
 * **Qwen4-35B-A3B's shared expert cut over the ranks** (as GLM's and DeepSeek's; NVFP4 slices of 128 columns): 1-row step 6.28 -> 6.42 ms,
   8 rows 10.09 -> 10.27. Rank 0's whole shared expert on its side stream is already hidden: skipping it outright leaves the step at 6.33 / 10.09.
   The other ranks' all-reduce wait in a profile is mostly the first all-reduce of a forward (rank 0 samples the previous token first).
@@ -170,6 +178,9 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
 
 ## Expert offload and the host link
 
+* **Flash-Next's n-gram (PLE) rows gathered on the GPU from a pinned host table** (1Cat-vLLM's `ple_gather_pinned_fp8_kernel`, overlapping layer 0):
+  the host lookup it would replace costs 0.07-0.13 ms a decode forward with the table's pages cached (`ple_log` over 600 steps: 0.6-1.1% of the
+  10.7-11.2 ms step); the larger swings are cold pages.
 * **Copy-engine DMA staging of cold experts for DeepSeek prefill** (double buffer, event-ordered): 17.9 vs 13.8 s against the kernels'
   zero-copy reads.
 * **One-layer-ahead (L+1) expert prefetch for decode:** a decode layer is ~0.37 ms and a cold expert ~0.8 ms on its own (~3 ms with four
