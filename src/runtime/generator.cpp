@@ -1103,15 +1103,18 @@ void Generator::step_batch() {
 	int spec_slot = -1;
 	int e_ids[MAX_SLOTS], d_ids[MAX_SLOTS], ne = 0, nd = 0;
 	int group[MAX_SLOTS], ng = 0;   // slots of a joint round
+	// Joint rounds: the speculator's own default unless spec_joint says otherwise (-1: its default, 0 off, 1 on), at most joint_max slots to a round
+	const bool joint_on = per_slot && cluster_.speculator().joint() && ( runtime::options().spec_joint > 0 || ( runtime::options().spec_joint < 0 && cluster_.speculator().joint_default() ) );
 	if ( per_slot ) {
+		// A slot's own controller weighs its single-slot rounds against its share of a plain step, which a joint round beats where the single
+		// round does not: with joint rounds and two slots or more every slot that keeps a context takes part, and the rates below choose between
+		// joint rounds and plain steps
 		for ( int i = 0; i < n; ++i ) {
 			const int s = ids[i];
-			if ( cluster_.spec_owns( s ) && !slots_[s].ctrl.dense_mode() && !slots_[s].soft_close ) e_ids[ne++] = s;
+			if ( cluster_.spec_owns( s ) && ( ( joint_on && n >= 2 ) || !slots_[s].ctrl.dense_mode() ) && !slots_[s].soft_close ) e_ids[ne++] = s;
 			else d_ids[nd++] = s;
 		}
 	}
-	// Joint rounds: the speculator's own default unless spec_joint says otherwise (-1: its default, 0 off, 1 on), at most joint_max slots to a round
-	const bool joint_on = per_slot && cluster_.speculator().joint() && ( runtime::options().spec_joint > 0 || ( runtime::options().spec_joint < 0 && cluster_.speculator().joint_default() ) );
 	const int nj = per_slot ? MIN( ne, cluster_.speculator().joint_max() ) : 0;
 	const bool joint_rounds = joint_on && nj >= 2;
 	// With several slots decoding, a plain step over all of them returns n tokens for little more than the cost of one, while a round returns
@@ -1123,6 +1126,10 @@ void Generator::step_batch() {
 		agg_dense = dense_ms_n_[n] <= 0.0 || ( rate > 0.0 && n / dense_ms_n_[n] > rate * 1.1 );
 		if ( probe ) agg_dense = !agg_dense;
 		if ( runtime::options().spec_agg_dense >= 0 ) agg_dense = runtime::options().spec_agg_dense > 0;
+		static const bool ctrl_log = runtime::options().spec_ctrl_log;
+		if ( ctrl_log && probe )
+			LOG_INFO( "[ctrl] %d slots: plain step %.2f ms = %.1f tok/ms, %s rounds %.3f tok/ms -> %s\n", n, dense_ms_n_[n], dense_ms_n_[n] > 0.0 ? n / dense_ms_n_[n] : 0.0,
+				joint_rounds ? "joint" : "single", rate, agg_dense ? "plain" : "rounds" );
 	}
 	if ( per_slot && !agg_dense ) {
 		// A slot in plain mode gets its probe round when its counter says so
