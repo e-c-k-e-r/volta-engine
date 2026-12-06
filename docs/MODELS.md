@@ -145,11 +145,12 @@ chunk's rows are owned a quarter per rank (`gr_rows`): a rank mixes, gates and a
 by row instead of all-reduced and the mixed rows all-gathered, and the streams are gathered whole before the PLE layer and the head. Forwards with
 drafter taps, steering or a looped core mix every row on every rank.
 
-With NVFP4 routed experts, all resident, a prompt prefills four 512-row chunks at a time layer by layer (`prefill_window`): every chunk runs a
-layer's attention or GDN site and its router, the routed experts run once over the window's rows on the tiled kernels (`moe_tiled_routes`: the
-routes sorted by expert into tiles of 64, an expert's weights decoded once per 32 of its rows), and every chunk then finishes the layer. A
-route's sums do not depend on its tile, so the logits equal those of chunk-by-chunk prefill; the MTP head's prompt pass reads each chunk's
-streams afterwards. Not with a DFlash2 drafter (it reads every chunk's taps), images, a looped core, steering or `expert_cache` below 1.
+With NVFP4 routed experts, all resident, a prompt prefills eight 512-row chunks at a time layer by layer (`prefill_window`), as one forward of
+their 4096 rows except for the kernels that run along the sequence: the gated residuals (row ownership split over the window), the projections,
+norms, shared expert and collectives run once over every row, the routed experts on the tiled kernels (`moe_tiled_routes`: the routes sorted by
+expert into tiles of 64, an expert's weights decoded once per 32 of its rows), and the GDN conv and scan, the QSA indexer, RoPE, the KV store,
+the attention and the PLE layer chunk by chunk. A row's results do not depend on the rows beside it, so the logits match chunk-by-chunk
+prefill up to the GEMMs' tile choice; the MTP head's prompt pass reads each chunk's streams afterwards. Not with a DFlash2 drafter (it reads every chunk's taps), images, a looped core, steering or `expert_cache` below 1.
 
 * Parallelism: `tp` 1, 2 or 4. GDN, attention and the dense projections are split over the ranks, the routed experts are placed whole (512 / `tp` per
   rank), the shared expert runs on rank 0 beside the routed ones, and the vocabulary is sharded for the head. The EXL3 conversion keeps 61 GB of

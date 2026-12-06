@@ -377,7 +377,10 @@ void all_reduce_ring_kernel(
 template <int NR>
 __global__ __launch_bounds__( 256 )
 void reduce_scatter_rows_kernel( int rank, const void* __restrict__ p0, const void* __restrict__ p1, const void* __restrict__ p2, const void* __restrict__ p3,
-	uint32_t* __restrict__ f0, uint32_t* __restrict__ f1, uint32_t* __restrict__ f2, uint32_t* __restrict__ f3, half* __restrict__ x, int rows, int hidden_size, int per ) {
+	uint32_t* __restrict__ f0, uint32_t* __restrict__ f1, uint32_t* __restrict__ f2, uint32_t* __restrict__ f3, half* __restrict__ x, int row0, int rows, int hidden_size,
+	int per ) {
+	// this call's rows [row0, row0 + rows) of x; slot rows and flags by position in the call
+	x += static_cast<size_t>( row0 ) * hidden_size;
 	const int r0 = blockIdx.x * AR_RB_RS, r1 = min( rows, r0 + AR_RB_RS );
 	const size_t n4 = static_cast<size_t>( hidden_size ) / 8;
 	const void* peer_slots[4] = { p0, p1, p2, p3 };
@@ -385,7 +388,7 @@ void reduce_scatter_rows_kernel( int rank, const void* __restrict__ p0, const vo
 	const uint32_t seq = ar_next_seq( flags[rank] ), stage = seq & 3;
 	bool any_own = false, any_push = false;
 	for ( int row = r0; row < r1; ++row ) {
-		const int owner = min( row / per, NR - 1 );
+		const int owner = min( ( row0 + row ) / per, NR - 1 );
 		if ( owner == rank ) { any_own = true; continue; }
 		any_push = true;
 		// this rank's partial of the row into the owner's slot (stage, rank)
@@ -398,14 +401,14 @@ void reduce_scatter_rows_kernel( int rank, const void* __restrict__ p0, const vo
 		if ( threadIdx.x == 0 ) {
 			__threadfence_system();
 			for ( int row = r0; row < r1; ++row ) {
-				const int owner = min( row / per, NR - 1 );
+				const int owner = min( ( row0 + row ) / per, NR - 1 );
 				if ( owner != rank ) stg_release_sys_u32( ar_flag( flags[owner], stage, row, rank ), seq );
 			}
 		}
 	}
 	if ( any_own ) {
 		for ( int row = r0; row < r1; ++row ) {
-			if ( min( row / per, NR - 1 ) != rank ) continue;
+			if ( min( ( row0 + row ) / per, NR - 1 ) != rank ) continue;
 			if ( threadIdx.x < NR && static_cast<int>( threadIdx.x ) != rank ) {
 				const uint32_t* f = ar_flag( flags[rank], stage, row, threadIdx.x );
 				while ( ldg_acquire_sys_u32( f ) < seq ) __nanosleep( 64 );
@@ -413,7 +416,7 @@ void reduce_scatter_rows_kernel( int rank, const void* __restrict__ p0, const vo
 		}
 		__syncthreads();
 		for ( int row = r0; row < r1; ++row ) {
-			if ( min( row / per, NR - 1 ) != rank ) continue;
+			if ( min( ( row0 + row ) / per, NR - 1 ) != rank ) continue;
 			uint4* row_x = reinterpret_cast<uint4*>( x + static_cast<size_t>( row ) * hidden_size );
 			const uint4* r_ptrs[NR];
 			r_ptrs[0] = row_x;
@@ -1040,11 +1043,16 @@ void CollectiveRing::all_reduce_gated_norm(
 
 void CollectiveRing::reduce_scatter_rows( pod::TensorView& x, int per, cudaStream_t stream ) {
 	const int rows = x.shape[0], hidden_size = x.shape[1];
-	ENGINE_ASSERT( rows >= 1 && rows <= AR_MAX_ROWS && static_cast<size_t>( rows ) * hidden_size * sizeof( half ) <= IPC_SLOT_BYTES && hidden_size % 8 == 0 && per >= 1,
-		"reduce_scatter_rows: rows out of range for the staging slot" );
+	const size_t row_bytes = static_cast<size_t>( hidden_size ) * sizeof( half );
+	ENGINE_ASSERT( rows >= 1 && row_bytes <= IPC_SLOT_BYTES && hidden_size % 8 == 0 && per >= 1, "reduce_scatter_rows: shape" );
+	// a call covers the rows one staging slot holds (a prefill window's rows run in several)
+	const int span = static_cast<int>( MIN( static_cast<size_t>( AR_MAX_ROWS ), IPC_SLOT_BYTES / row_bytes ) );
 	auto kernel = nranks == 2 ? reduce_scatter_rows_kernel<2> : reduce_scatter_rows_kernel<4>;
-	kernel<<<( rows + AR_RB_RS - 1 ) / AR_RB_RS, 256, 0, stream>>>( rank, peer_ptrs[0], peer_ptrs[1], peer_ptrs[2], peer_ptrs[3], static_cast<uint32_t*>( sync_flags[0] ),
-		static_cast<uint32_t*>( sync_flags[1] ), static_cast<uint32_t*>( sync_flags[2] ), static_cast<uint32_t*>( sync_flags[3] ), x.ptr<half>(), rows, hidden_size, per );
+	for ( int r0 = 0; r0 < rows; r0 += span ) {
+		const int n = MIN( span, rows - r0 );
+		kernel<<<( n + AR_RB_RS - 1 ) / AR_RB_RS, 256, 0, stream>>>( rank, peer_ptrs[0], peer_ptrs[1], peer_ptrs[2], peer_ptrs[3], static_cast<uint32_t*>( sync_flags[0] ),
+			static_cast<uint32_t*>( sync_flags[1] ), static_cast<uint32_t*>( sync_flags[2] ), static_cast<uint32_t*>( sync_flags[3] ), x.ptr<half>(), r0, n, hidden_size, per );
+	}
 }
 
 void CollectiveRing::all_gather_rows( void* buf, size_t row_bytes, int rows, int per, cudaStream_t stream ) {

@@ -300,6 +300,26 @@ bool Qwen4ExpPipeline::init( int device_id, pod::MemoryArena& arena, engine::com
 	d_token_ids_ = static_cast<int*>( engine::core::arena_alloc( arena, R * sizeof( int ) ) );
 	d_rows_ = static_cast<pod::BatchRows*>( engine::core::arena_alloc( arena, sizeof( pod::BatchRows ) ) );
 	steer_.init( arena, config_.hidden_size, config_.num_layers, S, rank_, R );
+	// Prefill window: with NVFP4 routed experts all resident, consecutive chunks of a prompt run layer by layer, everything but the sequence's
+	// own kernels (GDN, the QSA indexer and attention, PLE) once over all their rows (the experts on the tiled kernels: 8 chunks give
+	// Qwen4-35B-A3B 128 routes an expert). Not with readers of every chunk's rows between layers (a
+	// looped core, steering, Hessians, traces, the route / QSA dumps and replays, training-input dumps)
+	{
+		const auto& o = runtime::options();
+		const int pw = o.prefill_window < 0 ? 8 : o.prefill_window;
+		const bool nv_experts = nv_model_ || !o.nvfp4_experts.empty();
+		const bool readers = loop_.on || steer_.on() || !o.hessian_dir.empty() || !o.trace_layers.empty() || !o.route_dump.empty() || !o.router_dump.empty() ||
+			!o.qsa_dump.empty() || !o.route_replay.empty() || !o.qsa_replay.empty() || !o.train_inputs.empty();
+#if defined(ENGINE_BACKEND_CUDA) && ENGINE_BACKEND_CUDA == 1
+		const bool cuda = true;
+#else
+		const bool cuda = false;
+#endif
+		window_ = ( cuda && pw > 1 && nv_experts && !readers && o.moe_tiled_routes > 0 && o.expert_cache >= 1.0 && o.cpu_experts <= 0.0 && H % 128 == 0 &&
+			config_.moe_intermediate % 128 == 0 ) ? MIN( pw, 16 ) : 1;
+	}
+	// A window's rows run through the row-independent kernels at once: their buffers hold window_ chunks
+	const int RW = R * window_;
 	int h_shape[2] = { R, H };
 	embed_rows_ = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, h_shape, 2 );
 	mixed_ = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, h_shape, 2 );
@@ -321,13 +341,13 @@ bool Qwen4ExpPipeline::init( int device_id, pod::MemoryArena& arena, engine::com
 		gr16_thi_ = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, s_t, 2 );
 		gr16_tlo_ = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, s_t, 2 );
 	}
-	int qg_shape[2] = { R, q_heads_ * config_.head_dim * 2 };
+	int qg_shape[2] = { RW, q_heads_ * config_.head_dim * 2 };
 	q_gate_buf_ = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, qg_shape, 2 );
-	int q_shape[2] = { R, q_heads_ * config_.head_dim };
+	int q_shape[2] = { RW, q_heads_ * config_.head_dim };
 	q_buf_ = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, q_shape, 2 );
 	gate_attn_buf_ = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, q_shape, 2 );
 	attn_out_ = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, q_shape, 2 );
-	int kv_shape[2] = { R, kv_heads_ * config_.head_dim };
+	int kv_shape[2] = { RW, kv_heads_ * config_.head_dim };
 	k_buf_ = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, kv_shape, 2 );
 	v_buf_ = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, kv_shape, 2 );
 	state_.gdn_checkpoint = static_cast<float*>( engine::core::arena_alloc( arena, state_.slot_gdn_floats * sizeof( float ) ) );
@@ -355,7 +375,7 @@ bool Qwen4ExpPipeline::init( int device_id, pod::MemoryArena& arena, engine::com
 		qsa_pool_ = static_cast<backend::half_t*>( engine::core::arena_alloc( arena, static_cast<size_t>( S ) * qsa_pool_slot_ * sizeof( backend::half_t ) ) );
 		backend::memset_sync( qsa_ring_, 0, static_cast<size_t>( S ) * qsa_ring_slot_ * sizeof( backend::half_t ) );
 		backend::memset_sync( qsa_pool_, 0, static_cast<size_t>( S ) * qsa_pool_slot_ * sizeof( backend::half_t ) );
-		int qk_shape[2] = { R, engine::modules::QSA::PROJ };
+		int qk_shape[2] = { RW, engine::modules::QSA::PROJ };
 		qsa_qk_ = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, qk_shape, 2 );
 		int qq_shape[2] = { R, engine::modules::QSA::HEADS * engine::modules::QSA::DIM };
 		qsa_q_ = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, qq_shape, 2 );
@@ -420,52 +440,36 @@ bool Qwen4ExpPipeline::init( int device_id, pod::MemoryArena& arena, engine::com
 	topk_w_ = static_cast<backend::half_t*>( engine::core::arena_alloc( arena, static_cast<size_t>( R ) * config_.top_k * sizeof( backend::half_t ) ) );
 	moe_scratch_ = engine::modules::MoE::alloc_scratch( arena, config_.num_experts / tp_, config_.top_k, H, config_.moe_intermediate, R, nv_model_ || !runtime::options().nvfp4_experts.empty() || !runtime::options().mtp_head_dir.empty() );
 	streams_base_ = streams_.ptr<float>();
-	// Prefill window: with NVFP4 routed experts all resident, consecutive chunks of a prompt run layer by layer and a layer's experts once over all
-	// their rows (the tiled kernels; 4 chunks give Qwen4-35B-A3B 64 routes an expert). Not with readers of every chunk's rows between layers (a
-	// looped core, steering, Hessians, traces, the route / QSA dumps and replays, training-input dumps)
-	{
-		const auto& o = runtime::options();
-		const int pw = o.prefill_window < 0 ? 4 : o.prefill_window;
-		const bool nv_experts = nv_model_ || !o.nvfp4_experts.empty();
-		const bool readers = loop_.on || steer_.on() || !o.hessian_dir.empty() || !o.trace_layers.empty() || !o.route_dump.empty() || !o.router_dump.empty() ||
-			!o.qsa_dump.empty() || !o.route_replay.empty() || !o.qsa_replay.empty() || !o.train_inputs.empty();
+	if ( window_ > 1 ) {
+		const size_t W = static_cast<size_t>( window_ ), hc = static_cast<size_t>( config_.hc_mult ), K = static_cast<size_t>( config_.top_k );
+		win_streams_ = static_cast<float*>( engine::core::arena_alloc( arena, W * R * hc * H * sizeof( float ) ) );
+		win_mixed_ = static_cast<backend::half_t*>( engine::core::arena_alloc( arena, W * R * H * sizeof( backend::half_t ) ) );
+		win_y_ = static_cast<backend::half_t*>( engine::core::arena_alloc( arena, W * R * H * sizeof( backend::half_t ) ) );
+		win_post_ = static_cast<float*>( engine::core::arena_alloc( arena, W * R * hc * sizeof( float ) ) );
+		win_topk_idx_ = static_cast<int*>( engine::core::arena_alloc( arena, W * R * K * sizeof( int ) ) );
+		win_topk_w_ = static_cast<backend::half_t*>( engine::core::arena_alloc( arena, W * R * K * sizeof( backend::half_t ) ) );
 #if defined(ENGINE_BACKEND_CUDA) && ENGINE_BACKEND_CUDA == 1
-		const bool cuda = true;
-#else
-		const bool cuda = false;
+		engine::modules::MoE::alloc_tiled( arena, moe_scratch_, window_ * R, config_.top_k, config_.num_experts / tp_, H, config_.moe_intermediate );
 #endif
-		window_ = ( cuda && pw > 1 && nv_experts && !readers && o.moe_tiled_routes > 0 && o.expert_cache >= 1.0 && o.cpu_experts <= 0.0 && H % 128 == 0 &&
-			config_.moe_intermediate % 128 == 0 ) ? MIN( pw, 16 ) : 1;
-		if ( window_ > 1 ) {
-			const size_t W = static_cast<size_t>( window_ ), hc = static_cast<size_t>( config_.hc_mult ), K = static_cast<size_t>( config_.top_k );
-			win_streams_ = static_cast<float*>( engine::core::arena_alloc( arena, ( W - 1 ) * R * hc * H * sizeof( float ) ) );
-			win_mixed_ = static_cast<backend::half_t*>( engine::core::arena_alloc( arena, W * R * H * sizeof( backend::half_t ) ) );
-			win_y_ = static_cast<backend::half_t*>( engine::core::arena_alloc( arena, W * R * H * sizeof( backend::half_t ) ) );
-			win_post_ = static_cast<float*>( engine::core::arena_alloc( arena, W * R * hc * sizeof( float ) ) );
-			win_topk_idx_ = static_cast<int*>( engine::core::arena_alloc( arena, W * R * K * sizeof( int ) ) );
-			win_topk_w_ = static_cast<backend::half_t*>( engine::core::arena_alloc( arena, W * R * K * sizeof( backend::half_t ) ) );
-#if defined(ENGINE_BACKEND_CUDA) && ENGINE_BACKEND_CUDA == 1
-			engine::modules::MoE::alloc_tiled( arena, moe_scratch_, window_ * R, config_.top_k, config_.num_experts / tp_, H, config_.moe_intermediate );
-#endif
-		}
 	}
-	int sh_shape[2] = { R, config_.shared_intermediate };
+	int sh_shape[2] = { RW, config_.shared_intermediate };
 	sh_gate_buf_ = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, sh_shape, 2 );
 	sh_up_buf_ = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, sh_shape, 2 );
 	sh_inter_buf_ = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, sh_shape, 2 );
-	sh_out_ = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, h_shape, 2 );
+	int shw_shape[2] = { RW, H };
+	sh_out_ = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, shw_shape, 2 );
 	sh_gate_ = engine::core::arena_alloc_tensor( arena, pod::DType::FP32, h_shape, 1 );
-	int qkv_shape[2] = { R, lin_channels_ };
+	int qkv_shape[2] = { RW, lin_channels_ };
 	qkv_buf_ = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, qkv_shape, 2 );
 	conv_out_ = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, qkv_shape, 2 );
 	{
 		const size_t chunk_bytes = engine::modules::GDN::recurrent_step_chunked_scratch_bytes( R, lin_k_heads_, lin_v_heads_ );
 		if ( chunk_bytes > 0 ) gdn_chunk_scratch_ = engine::core::arena_alloc( arena, chunk_bytes );
 	}
-	int z_shape[2] = { R, lin_v_heads_ * config_.linear_head_dim };
+	int z_shape[2] = { RW, lin_v_heads_ * config_.linear_head_dim };
 	z_buf_ = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, z_shape, 2 );
 	gdn_out_ = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, z_shape, 2 );
-	int gp_shape[1] = { R * lin_v_heads_ };
+	int gp_shape[1] = { RW * lin_v_heads_ };
 	gdn_gate_ = engine::core::arena_alloc_tensor( arena, pod::DType::FP32, gp_shape, 1 );
 	gdn_beta_ = engine::core::arena_alloc_tensor( arena, pod::DType::FP32, gp_shape, 1 );
 #if ENGINE_BACKEND_CUDA
@@ -1375,21 +1379,26 @@ void Qwen4ExpPipeline::gr_mix( const Qwen4ExpGatedResidual& g, bool with_post, i
 		using half_t = backend::half_t;
 		static const bool hilo = runtime::options().gr_hilo;
 		const int H = config_.hidden_size, hc = config_.hc_mult, flat = hc * H, rank = config_.hc_rank;
-		// row ownership: this rank's rows [own0_, own1_) only, the GEMMs at a fixed capacity of a rank's share of MAX_ROWS, then the mixed rows gathered
-		const int r0 = row_own_ ? own0_ : 0, mr = row_own_ ? own1_ - own0_ : m, cap = row_own_ ? ( ( pod::MAX_ROWS + tp_ - 1 ) / tp_ + 15 ) / 16 * 16 : gemm_rows( m );
-		GR::norm( streams_.ptr<float>() + static_cast<size_t>( r0 ) * hc * H, g.norm.ptr<const half_t>(), gr_scratch_, gr16_hi_.ptr<half_t>(), hilo ? gr16_lo_.ptr<half_t>() : nullptr,
-			mr, H, hc, config_.rms_norm_eps, apply_pending_ ? post_ + static_cast<size_t>( r0 ) * hc : nullptr,
-			apply_pending_ ? y_.ptr<const half_t>() + static_cast<size_t>( r0 ) * H : nullptr, stream );
+		// row ownership: this rank's rows [own0_, own1_) only, then the mixed rows gathered. The rows run in pieces of up to MAX_ROWS (a prefill
+		// window's share is larger), the GEMMs at a fixed capacity: a rank's share of MAX_ROWS for a chunk's share, else MAX_ROWS
+		const int r0 = row_own_ ? own0_ : 0, mr = row_own_ ? own1_ - own0_ : m, own_cap = ( ( pod::MAX_ROWS + tp_ - 1 ) / tp_ + 15 ) / 16 * 16;
+		const bool pend = apply_pending_;
 		apply_pending_ = false;
 		const half_t* wd = g.down_lw.w0.ptr<const half_t>();
 		const half_t* wu = g.up_lw.w0.ptr<const half_t>();
-		GR::gemm_f32( gr16_hi_.ptr<const half_t>(), wd, gr16_z_.ptr<float>(), cap, rank + 8, flat, false, stream );
-		if ( hilo ) GR::gemm_f32( gr16_lo_.ptr<const half_t>(), wd, gr16_z_.ptr<float>(), cap, rank + 8, flat, true, stream );
-		GR::gate_act( gr16_z_.ptr<const float>(), rank + 8, gr16_thi_.ptr<half_t>(), hilo ? gr16_tlo_.ptr<half_t>() : nullptr, post_ + static_cast<size_t>( r0 ) * hc, mr, rank, hc,
-			true, stream );
-		GR::gemm_f32( gr16_thi_.ptr<const half_t>(), wu, gr16_u_.ptr<float>(), cap, flat, rank, false, stream );
-		if ( hilo ) GR::gemm_f32( gr16_tlo_.ptr<const half_t>(), wu, gr16_u_.ptr<float>(), cap, flat, rank, true, stream );
-		GR::up_epilogue( gr16_u_.ptr<const float>(), gr_scratch_, mixed_.ptr<half_t>() + static_cast<size_t>( r0 ) * H, mr, H, hc, stream );
+		for ( int p0 = r0; p0 < r0 + mr; p0 += pod::MAX_ROWS ) {
+			const int pn = MIN( pod::MAX_ROWS, r0 + mr - p0 ), cap = row_own_ && pn <= own_cap ? own_cap : gemm_rows( pn );
+			GR::norm( streams_.ptr<float>() + static_cast<size_t>( p0 ) * hc * H, g.norm.ptr<const half_t>(), gr_scratch_, gr16_hi_.ptr<half_t>(),
+				hilo ? gr16_lo_.ptr<half_t>() : nullptr, pn, H, hc, config_.rms_norm_eps, pend ? post_ + static_cast<size_t>( p0 ) * hc : nullptr,
+				pend ? y_.ptr<const half_t>() + static_cast<size_t>( p0 ) * H : nullptr, stream );
+			GR::gemm_f32( gr16_hi_.ptr<const half_t>(), wd, gr16_z_.ptr<float>(), cap, rank + 8, flat, false, stream );
+			if ( hilo ) GR::gemm_f32( gr16_lo_.ptr<const half_t>(), wd, gr16_z_.ptr<float>(), cap, rank + 8, flat, true, stream );
+			GR::gate_act( gr16_z_.ptr<const float>(), rank + 8, gr16_thi_.ptr<half_t>(), hilo ? gr16_tlo_.ptr<half_t>() : nullptr, post_ + static_cast<size_t>( p0 ) * hc, pn,
+				rank, hc, true, stream );
+			GR::gemm_f32( gr16_thi_.ptr<const half_t>(), wu, gr16_u_.ptr<float>(), cap, flat, rank, false, stream );
+			if ( hilo ) GR::gemm_f32( gr16_tlo_.ptr<const half_t>(), wu, gr16_u_.ptr<float>(), cap, flat, rank, true, stream );
+			GR::up_epilogue( gr16_u_.ptr<const float>(), gr_scratch_, mixed_.ptr<half_t>() + static_cast<size_t>( p0 ) * H, pn, H, hc, stream );
+		}
 		if ( row_own_ ) ring_->all_gather_rows( mixed_.data, static_cast<size_t>( H ) * sizeof( half_t ), m, own_per_, stream );
 		return;
 	}
@@ -2154,20 +2163,22 @@ void Qwen4ExpPipeline::head_forward( int m, backend::stream_t stream, int out_ro
 	steer_.penalize( lout.ptr<backend::half_t>(), lm_shard_cols_, d_rows_, first, n, rank_ * lm_shard_real_cols_, lm_shard_real_cols_, stream );
 }
 
-// A prefill window: consecutive chunks of one slot, layer by layer. Every chunk runs a layer's sites up to its MoE router; the routed experts then
-// run once over all the window's rows (the tiled kernels decode an expert's weights once per 32 of its rows instead of once per 8 or 16 of a
-// chunk's), and every chunk finishes the layer (rank 0's shared expert, the reduce, the deferred gated add). Each chunk keeps its own streams,
-// gates and pending add; its mixed rows, expert outputs and routes are slices of window buffers. Only the last chunk's head runs; window_select
-// hands a speculator's prompt pass each chunk's final streams afterwards.
+// A prefill window: consecutive chunks of one slot, layer by layer, as one forward of all their rows except for the kernels that run along the
+// sequence. Every gated residual, projection, norm, the shared and routed experts and the collectives run once over the window's rows (the
+// row ownership split over the window, the experts on the tiled kernels); the GDN conv and scan, the QSA indexer and attention (with RoPE and
+// the KV store) and the PLE layer run chunk by chunk, each with its chunk's rows on the device. A route's and a projection's results do not
+// depend on the rows around them, so the logits match chunk-by-chunk prefill up to the GEMMs' tile choice. Only the last chunk's head runs
+// (every chunk's for a scoring pass with glm_logit_rows); window_select hands a speculator's prompt pass each chunk's streams afterwards.
 void Qwen4ExpPipeline::forward_window( const int* tokens, const pod::BatchRows* chunks, int n, backend::stream_t stream ) {
 	ENGINE_ASSERT( weights_loaded_ && window_ > 1 && n >= 1 && n <= window_, "Qwen4ExpPipeline::forward_window: no window configured" );
 	backend::set_device( rank_ );
-	const int H = config_.hidden_size, hc = config_.hc_mult, K = config_.top_k, R = pod::MAX_ROWS;
+	const int H = config_.hidden_size, hc = config_.hc_mult, R = pod::MAX_ROWS;
 	int off[17] = {};
 	for ( int c = 0; c < n; ++c ) {
 		ENGINE_ASSERT( chunks[c].count > pod::MAX_BATCH && chunks[c].count <= R, "Qwen4ExpPipeline::forward_window: chunk size out of range" );
 		off[c + 1] = off[c] + chunks[c].count;
 		win_rows_[c] = chunks[c].count;
+		win_off_[c] = off[c];
 	}
 	win_n_ = n;
 	const int total = off[n];
@@ -2176,25 +2187,16 @@ void Qwen4ExpPipeline::forward_window( const int* tokens, const pod::BatchRows* 
 	float* const post0 = post_;
 	int* const ti0 = topk_idx_;
 	backend::half_t* const tw0 = topk_w_;
-	bool pend[16] = {};
-	int cur = -1;
-	auto bind = [&]( int c ) {
-		if ( cur >= 0 ) pend[cur] = apply_pending_;
-		cur = c;
-		const int m = chunks[c].count;
-		streams_.data = c == 0 ? streams_base_ : win_streams_ + static_cast<size_t>( c - 1 ) * R * hc * H;
-		mixed_.data = win_mixed_ + static_cast<size_t>( off[c] ) * H;
-		y_.data = win_y_ + static_cast<size_t>( off[c] ) * H;
-		post_ = win_post_ + static_cast<size_t>( c ) * R * hc;
-		topk_idx_ = win_topk_idx_ + static_cast<size_t>( off[c] ) * K;
-		topk_w_ = win_topk_w_ + static_cast<size_t>( off[c] ) * K;
-		set_rows( m );
-		apply_pending_ = pend[c];
-		normed_ready_ = false;
-		key_hint_ = chunks[c].pos[m - 1] + 1;
-		backend::memcpy_async( d_rows_, &chunks[c], chunks[c].upload_bytes(), backend::Copy::H2D, stream );
-		own_rows( m );
-		return m;
+	// the window's views: every row of every chunk
+	auto wide = [&]() {
+		streams_.data = win_streams_;
+		mixed_.data = win_mixed_;
+		y_.data = win_y_;
+		post_ = win_post_;
+		topk_idx_ = win_topk_idx_;
+		topk_w_ = win_topk_w_;
+		set_rows( total );
+		own_rows( total );
 	};
 	lm_mode_ = chunks[n - 1].logits_mode;
 	last_rows_ = ( lm_mode_ == pod::BatchRows::LOGITS_NONE ) ? 0 : ( lm_mode_ == pod::BatchRows::LOGITS_LAST ? 1 : chunks[n - 1].count );
@@ -2202,56 +2204,60 @@ void Qwen4ExpPipeline::forward_window( const int* tokens, const pod::BatchRows* 
 	qsa_wide_ = false;
 	ple_rows_ = nullptr;
 	lora_ = nullptr;
+	normed_ready_ = false;
+	apply_pending_ = false;
 	for ( int c = 0; c < n; ++c ) {
-		const int m = bind( c );
-		embed_tokens( tokens + off[c], m, stream );
-		engine::modules::GatedResidual::init_streams( embed_rows_.ptr<const backend::half_t>(), streams_.ptr<float>(), m, H, hc, stream );
-		apply_pending_ = false;
+		embed_tokens( tokens + off[c], chunks[c].count, stream );
+		engine::modules::GatedResidual::init_streams( embed_rows_.ptr<const backend::half_t>(), win_streams_ + static_cast<size_t>( off[c] ) * hc * H, chunks[c].count, H, hc, stream );
 	}
+	wide();
 	int linear_idx = 0, attn_idx = 0;
 	const int per_rank = config_.num_experts / tp_;
 	for ( int L = 0; L < config_.num_layers; ++L ) {
 		auto& lw = layers_[L];
 		if ( L == config_.ple_layer ) {
+			// the PLE layer reads and updates every row's streams, chunk by chunk
+			flush_apply( total, stream );
+			if ( row_own_ ) ring_->all_gather_rows( win_streams_, static_cast<size_t>( hc ) * H * sizeof( float ), total, own_per_, stream );
+			row_own_ = false;
 			for ( int c = 0; c < n; ++c ) {
-				const int m = bind( c );
+				const int m = window_chunk( chunks[c], stream );
+				streams_.data = win_streams_ + static_cast<size_t>( off[c] ) * hc * H;
+				set_rows( m );
 				host_tokens_.assign( tokens + off[c], tokens + off[c] + m );
 				ple_prepare( chunks[c], m, stream );
-				if ( row_own_ ) {   // the PLE layer reads and updates every row's streams
-					flush_apply( m, stream );
-					ring_->all_gather_rows( streams_.data, static_cast<size_t>( hc ) * H * sizeof( float ), m, own_per_, stream );
-				}
 				ple_forward( m, stream );
 			}
+			wide();
 		}
 		const int idx = lw.is_full_attention ? attn_idx++ : linear_idx++;
+		gr_mix( lw.attn_hc, true, total, stream );
+		if ( lw.is_full_attention ) attention_window( lw, idx, chunks, n, off, stream );
+		else gdn_window( lw, idx, chunks, n, off, stream );
+		site_reduce( total, nullptr, stream );
+		defer_apply();
+		gr_mix( lw.mlp_hc, true, total, stream );
+		// the router a chunk at a time (its kernels take up to MAX_ROWS rows), the experts over the window
 		for ( int c = 0; c < n; ++c ) {
-			const int m = bind( c );
-			attn_site( lw, idx, L, m, stream, nullptr );
-			gr_mix( lw.mlp_hc, true, m, stream );
-			moe_route( lw, m, stream );
+			mixed_.data = win_mixed_ + static_cast<size_t>( off[c] ) * H;
+			topk_idx_ = win_topk_idx_ + static_cast<size_t>( off[c] ) * config_.top_k;
+			topk_w_ = win_topk_w_ + static_cast<size_t>( off[c] ) * config_.top_k;
+			set_rows( chunks[c].count );
+			moe_route( lw, chunks[c].count, stream );
 		}
-		// the routed experts over the whole window
-		pod::TensorView xw = pod::make_tensor_2d( win_mixed_, pod::DType::FP16, total, H );
-		pod::TensorView yw = pod::make_tensor_2d( win_y_, pod::DType::FP16, total, H );
-		engine::modules::MoE::forward( xw, lw.experts, win_topk_idx_, win_topk_w_, yw, rank_ * per_rank, ( rank_ + 1 ) * per_rank, moe_scratch_, 0.0f, stream );
-		for ( int c = 0; c < n; ++c ) {
-			const int m = bind( c );
-			if ( rank_ == 0 ) {
-				shared_expert( lw, m, stream, false );
-				engine::modules::GatedResidual::add_sigmoid_gated( y_.ptr<backend::half_t>(), sh_out_.ptr<const backend::half_t>(), mixed_.ptr<const backend::half_t>(),
-					lw.shared_expert_gate.ptr<const backend::half_t>(), m, H, stream );
-			}
-			site_reduce( m, nullptr, stream );
-			defer_apply();
+		wide();
+		engine::modules::MoE::forward( mixed_, lw.experts, topk_idx_, topk_w_, y_, rank_ * per_rank, ( rank_ + 1 ) * per_rank, moe_scratch_, 0.0f, stream );
+		if ( rank_ == 0 ) {
+			shared_expert( lw, total, stream, false );
+			engine::modules::GatedResidual::add_sigmoid_gated( y_.ptr<backend::half_t>(), sh_out_.ptr<const backend::half_t>(), mixed_.ptr<const backend::half_t>(),
+				lw.shared_expert_gate.ptr<const backend::half_t>(), total, H, stream );
 		}
+		site_reduce( total, nullptr, stream );
+		defer_apply();
 	}
-	for ( int c = 0; c < n; ++c ) {
-		const int m = bind( c );
-		flush_apply( m, stream );
-		if ( row_own_ ) ring_->all_gather_rows( streams_.data, static_cast<size_t>( hc ) * H * sizeof( float ), m, own_per_, stream );
-	}
-	// The head over the last chunk (its streams and rows stay bound), the other views back on their own buffers; a scoring pass (every chunk
+	flush_apply( total, stream );
+	if ( row_own_ ) ring_->all_gather_rows( win_streams_, static_cast<size_t>( hc ) * H * sizeof( float ), total, own_per_, stream );
+	// The head over the last chunk (its streams and rows selected), the other views back on their own buffers; a scoring pass (every chunk
 	// LOGITS_ALL, glm_logit_rows covering the window) keeps every chunk's logits, chunk c's from row off[c]
 	mixed_.data = mixed0;
 	y_.data = y0;
@@ -2265,7 +2271,8 @@ void Qwen4ExpPipeline::forward_window( const int* tokens, const pod::BatchRows* 
 	if ( all && n > 1 ) {
 		ENGINE_ASSERT( total <= logit_rows_, "Qwen4ExpPipeline::forward_window: the logits of every row need glm_logit_rows covering the window" );
 		for ( int c = 0; c < n; ++c ) {
-			streams_.data = c == 0 ? streams_base_ : win_streams_ + static_cast<size_t>( c - 1 ) * R * hc * H;
+			window_chunk( chunks[c], stream );
+			streams_.data = win_streams_ + static_cast<size_t>( off[c] ) * hc * H;
 			set_rows( chunks[c].count );
 			head_forward( chunks[c].count, stream, off[c] );
 		}
@@ -2273,13 +2280,106 @@ void Qwen4ExpPipeline::forward_window( const int* tokens, const pod::BatchRows* 
 		logits_.shape[0] = total;
 		return;
 	}
+	window_chunk( chunks[n - 1], stream );
+	streams_.data = win_streams_ + static_cast<size_t>( off[n - 1] ) * hc * H;
 	set_rows( chunks[n - 1].count );
 	head_forward( chunks[n - 1].count, stream );
 }
 
+// A window chunk's rows on the device for the kernels that run along the sequence
+int Qwen4ExpPipeline::window_chunk( const pod::BatchRows& rows, backend::stream_t stream ) {
+	const int m = rows.count;
+	key_hint_ = rows.pos[m - 1] + 1;
+	backend::memcpy_async( d_rows_, &rows, rows.upload_bytes(), backend::Copy::H2D, stream );
+	return m;
+}
+
+// GDN sublayer of a window: the projections, gates and norms over every row, the conv and the scan chunk by chunk (the state carries over)
+void Qwen4ExpPipeline::gdn_window( const Qwen4ExpLayerWeights& lw, int linear_idx, const pod::BatchRows* chunks, int n, const int* off, backend::stream_t stream ) {
+	const int k_heads = lin_k_heads_, v_heads = lin_v_heads_, channels = lin_channels_, hd = config_.linear_head_dim, total = off[n];
+	engine::modules::Linear::forward( mixed_, lw.in_proj_z, z_buf_, stream );
+	pod::TensorView gate_rows = pod::make_tensor_2d( gdn_gate_.ptr<float>(), pod::DType::FP32, total, v_heads );
+	pod::TensorView beta_rows = pod::make_tensor_2d( gdn_beta_.ptr<float>(), pod::DType::FP32, total, v_heads );
+	engine::modules::GDN::project_gates( mixed_, lw.in_proj_a, lw.in_proj_b, lw.A_log, lw.dt_bias, gate_rows, beta_rows, v_heads, config_.hidden_size, stream, total );
+	engine::modules::Linear::forward( mixed_, lw.in_proj_qkv, qkv_buf_, stream );
+	float* hist = state_.conv_history + static_cast<size_t>( linear_idx ) * channels * 3;
+	float* layer_state = state_.gdn_states + static_cast<size_t>( linear_idx ) * v_heads * 128 * 128;
+	static const bool chunked = runtime::options().gdn_chunked;
+	for ( int c = 0; c < n; ++c ) {
+		const int m = window_chunk( chunks[c], stream );
+		const size_t r0 = static_cast<size_t>( off[c] );
+		pod::TensorView qkv_rows = pod::make_tensor_2d( qkv_buf_.ptr<backend::half_t>() + r0 * channels, pod::DType::FP16, m, channels );
+		pod::TensorView conv_rows = pod::make_tensor_2d( conv_out_.ptr<backend::half_t>() + r0 * channels, pod::DType::FP16, m, channels );
+		pod::TensorView g_rows = pod::make_tensor_2d( gdn_gate_.ptr<float>() + r0 * v_heads, pod::DType::FP32, m, v_heads );
+		pod::TensorView b_rows = pod::make_tensor_2d( gdn_beta_.ptr<float>() + r0 * v_heads, pod::DType::FP32, m, v_heads );
+		pod::TensorView out_rows = pod::make_tensor_2d( gdn_out_.ptr<backend::half_t>() + r0 * v_heads * 128, pod::DType::FP16, m, v_heads * 128 );
+		engine::modules::GDN::causal_conv1d_silu_tiled( qkv_rows, conv_rows, hist, lw.conv1d_w, channels, m, d_rows_, state_.slot_conv_floats, stream );
+		engine::modules::GDN::l2_norm_heads( conv_rows, k_heads, hd, stream, false, m, channels );
+		if ( chunked ) {
+			engine::modules::GDN::recurrent_step_chunked( layer_state, conv_rows, g_rows, b_rows, out_rows, k_heads, v_heads, hd, m, d_rows_, state_.slot_gdn_floats,
+				gdn_chunk_scratch_, stream );
+		}
+		else {
+			engine::modules::GDN::recurrent_step_rows( layer_state, conv_rows, g_rows, b_rows, out_rows, k_heads, v_heads, hd, m, d_rows_, state_.slot_gdn_floats, nullptr,
+				state_.slot_gdn_floats, 0, state_.d_snap_on, stream );
+		}
+	}
+	pod::TensorView out_all = pod::make_tensor_2d( gdn_out_.ptr<backend::half_t>(), pod::DType::FP16, total, v_heads * 128 );
+	pod::TensorView z_all = pod::make_tensor_2d( z_buf_.ptr<backend::half_t>(), pod::DType::FP16, total, v_heads * 128 );
+	engine::modules::GDN::gated_rmsnorm( out_all, z_all, lw.linear_norm, v_heads, hd, stream, true, total );
+	engine::modules::Linear::forward( gdn_out_, lw.out_proj, y_, stream );
+}
+
+// Attention sublayer of a window: the projections and head norms over every row; per chunk the QSA indexer (ring, pooled keys, selection), RoPE,
+// the KV store and the attention (each chunk's queries see the keys of the chunks before it, stored by then)
+void Qwen4ExpPipeline::attention_window( const Qwen4ExpLayerWeights& lw, int attn_idx, const pod::BatchRows* chunks, int n, const int* off, backend::stream_t stream ) {
+	using engine::modules::QSA;
+	const pod::KVRef kv = kv_pool_.ref();
+	const size_t kv_slot_stride = kv_pool_.slot_stride_elems;
+	const int hd = config_.head_dim;
+	static const bool qsa_off = runtime::options().qsa_off;
+	static const bool qsa_tc = runtime::options().qsa_tc;
+	engine::modules::Linear::forward( mixed_, lw.idx_qk_proj, qsa_qk_, stream );
+	engine::modules::Linear::forward( mixed_, lw.k_proj, k_buf_, stream );
+	engine::modules::RMSNorm::forward_heads( k_buf_, lw.k_norm, kv_heads_, hd, config_.rms_norm_eps, 1.0f, stream );
+	engine::modules::Linear::forward( mixed_, lw.v_proj, v_buf_, stream );
+	engine::modules::Linear::forward( mixed_, lw.q_proj, q_gate_buf_, stream );
+	engine::modules::Attention::unpack_q_gate( q_gate_buf_, q_buf_, gate_attn_buf_, q_heads_, hd, stream );
+	engine::modules::RMSNorm::forward_heads( q_buf_, lw.q_norm, q_heads_, hd, config_.rms_norm_eps, 1.0f, stream );
+	const int qw = q_heads_ * hd, kvw = kv_heads_ * hd;
+	for ( int c = 0; c < n; ++c ) {
+		const int m = window_chunk( chunks[c], stream );
+		const size_t r0 = static_cast<size_t>( off[c] );
+		QSA::prep( qsa_qk_.ptr<const backend::half_t>() + r0 * QSA::PROJ, lw.idx_q_norm.ptr<const backend::half_t>(), qsa_q_.ptr<backend::half_t>(), qsa_ring_, attn_idx, m,
+			d_rows_, qsa_ring_slot_, config_.rot_dim, config_.rope_theta, config_.rms_norm_eps, stream );
+		QSA::pool_update( qsa_ring_, qsa_pool_, lw.idx_k_norm.ptr<const backend::half_t>(), attn_idx, m, d_rows_, qsa_ring_slot_, qsa_pool_slot_, qsa_max_pools_,
+			config_.rot_dim, config_.rope_theta, config_.rms_norm_eps, stream );
+		const bool sparse = !qsa_off && key_hint_ >= ( config_.indexer_budget / QSA::POOL + 1 ) * QSA::POOL;
+		if ( sparse ) {
+			if ( qsa_tc && qsa_max_pools_ % 16 == 0 )
+				QSA::score_tc( qsa_q_.ptr<const backend::half_t>(), qsa_pool_, qsa_scores_, qsa_max_pools_, attn_idx, qsa_max_pools_, m, d_rows_, qsa_pool_slot_, stream );
+			else QSA::score( qsa_q_.ptr<const backend::half_t>(), qsa_pool_, qsa_scores_, qsa_max_pools_, attn_idx, qsa_max_pools_, m, d_rows_, qsa_pool_slot_, stream );
+			engine::modules::DSA::select( qsa_scores_, qsa_max_pools_, qsa_idx_, qsa_nkeys_, m, d_rows_, stream );
+		}
+		pod::TensorView q = pod::make_tensor_2d( q_buf_.ptr<backend::half_t>() + r0 * qw, pod::DType::FP16, m, qw );
+		pod::TensorView g = pod::make_tensor_2d( gate_attn_buf_.ptr<backend::half_t>() + r0 * qw, pod::DType::FP16, m, qw );
+		pod::TensorView o = pod::make_tensor_2d( attn_out_.ptr<backend::half_t>() + r0 * qw, pod::DType::FP16, m, qw );
+		pod::TensorView k = pod::make_tensor_2d( k_buf_.ptr<backend::half_t>() + r0 * kvw, pod::DType::FP16, m, kvw );
+		pod::TensorView v = pod::make_tensor_2d( v_buf_.ptr<backend::half_t>() + r0 * kvw, pod::DType::FP16, m, kvw );
+		engine::modules::RoPE::forward( q, k, q_heads_, kv_heads_, hd, config_.rot_dim, d_rows_, m, config_.rope_theta, stream );
+		engine::modules::Attention::store_kv_cache( kv, k, v, kv_slot_stride, attn_idx, d_rows_, m, kv_heads_, hd, config_.max_seq, stream );
+		if ( sparse ) {
+			engine::modules::Attention::forward_sparse( kv, q, g, o, kv_slot_stride, attn_idx, d_rows_, m, q_heads_, kv_heads_, hd, config_.max_seq, qsa_idx_, qsa_nkeys_,
+				engine::modules::DSA::KPAD, stream );
+		}
+		else engine::modules::Attention::forward_prefill( kv, q, g, o, kv_slot_stride, attn_idx, d_rows_, m, q_heads_, kv_heads_, hd, config_.max_seq, stream, key_hint_, false );
+	}
+	engine::modules::Linear::forward( attn_out_, lw.o_proj, y_, stream );
+}
+
 void Qwen4ExpPipeline::window_select( int c ) {
 	if ( c < 0 || c >= win_n_ ) return;
-	streams_.data = c == 0 ? streams_base_ : win_streams_ + static_cast<size_t>( c - 1 ) * pod::MAX_ROWS * config_.hc_mult * config_.hidden_size;
+	streams_.data = win_streams_ + static_cast<size_t>( win_off_[c] ) * config_.hc_mult * config_.hidden_size;
 	set_rows( win_rows_[c] );
 }
 

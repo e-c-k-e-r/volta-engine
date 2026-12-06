@@ -248,16 +248,19 @@ private:
 	int logit_rows_ = 0;   // rows of logits_ (glm_logit_rows for a scoring tool's prefill windows)
 	// Row ownership of a prefill forward of m rows (row_own_, own_per_, own0_, own1_)
 	void own_rows( int m );
-	// Prefill window buffers: chunk c's streams (chunk 0 in streams_base_), the window's mixed rows and expert outputs, the gates and routes of its chunks
+	// Prefill window buffers: the window's streams, mixed rows, sublayer outputs, gates and routes (chunk c from row off[c])
 	int window_ = 1;
 	float* streams_base_ = nullptr;
-	float* win_streams_ = nullptr;         // [window - 1][R, hc, hidden]
+	float* win_streams_ = nullptr;         // [window * R, hc, hidden]
 	backend::half_t* win_mixed_ = nullptr;  // [window * R, hidden]
 	backend::half_t* win_y_ = nullptr;      // [window * R, hidden]
 	float* win_post_ = nullptr;             // [window][R, hc]
 	int* win_topk_idx_ = nullptr;           // [window * R, top_k]
 	backend::half_t* win_topk_w_ = nullptr;
-	int win_rows_[16] = {};                 // the last window's chunk sizes (window_select)
+	int win_rows_[16] = {}, win_off_[16] = {};   // the last window's chunk sizes and first rows (window_select)
+	int window_chunk( const pod::BatchRows& rows, backend::stream_t stream );
+	void gdn_window( const Qwen4ExpLayerWeights& lw, int linear_idx, const pod::BatchRows* chunks, int n, const int* off, backend::stream_t stream );
+	void attention_window( const Qwen4ExpLayerWeights& lw, int attn_idx, const pod::BatchRows* chunks, int n, const int* off, backend::stream_t stream );
 	int win_n_ = 0;
 	// Debug trace (trace_layers): the first position of the forward, rows of streams or of an fp16 matrix
 	size_t copy_kv_rows( int slot_id, int from, int tokens, char* host, bool to_host, backend::stream_t stream );   // returns the bytes moved
