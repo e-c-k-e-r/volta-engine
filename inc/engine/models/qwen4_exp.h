@@ -234,6 +234,8 @@ private:
 	int own_per_ = 0, own0_ = 0, own1_ = 0;
 	// N-gram embedding layer: host gather of the rows for the forward (called from forward()), device gate / conv (from forward_body)
 	void ple_prepare( const pod::BatchRows& rows, int m, backend::stream_t stream );
+	void ple_decode( const pod::BatchRows& rows, int m, backend::half_t* dst );
+	void ple_prepare_window( const int* tokens, const pod::BatchRows* chunks, int n, const int* off, backend::stream_t stream );
 	void ple_forward( int m, backend::stream_t stream );
 	// Full-attention sublayer (the QSA layers): mixed_ in, the rank's partial o_proj result in y_
 	void attention_forward( const Qwen4ExpLayerWeights& lw, int attn_idx, int m, backend::stream_t stream );

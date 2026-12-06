@@ -421,7 +421,7 @@ bool Qwen4ExpPipeline::init( int device_id, pod::MemoryArena& arena, engine::com
 	}
 	// N-gram embedding layer buffers and per-slot histories
 	{
-		int e_shape[2] = { R, config_.ple_embed_dim };
+		int e_shape[2] = { RW, config_.ple_embed_dim };
 		ple_emb_ = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, e_shape, 2 );
 		int k_shape[2] = { R, config_.hc_mult * H };
 		ple_key_ = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, k_shape, 2 );
@@ -1602,16 +1602,12 @@ PleHostShare& ple_share() {
 } // namespace
 
 
-void Qwen4ExpPipeline::ple_prepare( const pod::BatchRows& rows, int m, backend::stream_t stream ) {
-	static const bool timing = runtime::options().ple_log;
-	const bool timed = timing && rank_ == 0;
-	PleTimes::clock::time_point t[5];
-	if ( timed ) t[0] = PleTimes::clock::now();
+// The host part of the n-gram rows: the token history, then this rank's share of the rows (row r by rank r % tp) decoded into dst, D halves a row
+void Qwen4ExpPipeline::ple_decode( const pod::BatchRows& rows, int m, backend::half_t* dst ) {
 	auto& table = ngram_table();
 	ENGINE_ASSERT( table.is_open() && static_cast<int>( host_tokens_.size() ) >= m, "Qwen4ExpPipeline: n-gram table or token ids missing" );
 	const int eos = 248044;   // text_config eos_token_id: n-grams never span it
 	const int D = config_.ple_embed_dim;
-	std::vector<backend::half_t> emb( tp_ > 1 ? 0 : static_cast<size_t>( m ) * D );
 	for ( int r = 0; r < m; ++r ) {
 		const int slot = rows.slot[r], pos = rows.pos[r];
 		auto& H = hist_tok_[slot];
@@ -1619,13 +1615,6 @@ void Qwen4ExpPipeline::ple_prepare( const pod::BatchRows& rows, int m, backend::
 		H[pos] = host_tokens_[r];
 		S[pos] = ( pos > 0 ) ? ( H[pos - 1] == eos ? pos : S[pos - 1] ) : 0;
 	}
-	auto& share = ple_share();
-	if ( tp_ > 1 && share.emb.size() < static_cast<size_t>( pod::MAX_ROWS ) * D ) {
-		// Sized once, before any rank writes: the first barrier below also publishes the size
-		std::lock_guard<std::mutex> lk( share.mu );
-		if ( share.emb.size() < static_cast<size_t>( pod::MAX_ROWS ) * D ) share.emb.resize( static_cast<size_t>( pod::MAX_ROWS ) * D );
-	}
-	backend::half_t* shared_emb = tp_ > 1 ? share.emb.data() : emb.data();
 	const int RD = table.row_dim();
 	std::vector<float> row( RD );
 	const int NH = table.num_heads();
@@ -1645,11 +1634,26 @@ void Qwen4ExpPipeline::ple_prepare( const pod::BatchRows& rows, int m, backend::
 		const uint64_t* uids = all_uids.data() + static_cast<size_t>( r ) * NH;
 		for ( int h = 0; h < NH; ++h ) {
 			table.decode_row( uids[h], h, row.data() );
-			for ( int i = 0; i < RD; ++i ) {
-				shared_emb[static_cast<size_t>( r ) * D + static_cast<size_t>( h ) * RD + i] = backend::from_float_half( row[i] );
-			}
+			for ( int i = 0; i < RD; ++i ) dst[static_cast<size_t>( r ) * D + static_cast<size_t>( h ) * RD + i] = backend::from_float_half( row[i] );
 		}
 	}
+}
+
+void Qwen4ExpPipeline::ple_prepare( const pod::BatchRows& rows, int m, backend::stream_t stream ) {
+	static const bool timing = runtime::options().ple_log;
+	const bool timed = timing && rank_ == 0;
+	PleTimes::clock::time_point t[5];
+	if ( timed ) t[0] = PleTimes::clock::now();
+	const int D = config_.ple_embed_dim;
+	std::vector<backend::half_t> emb( tp_ > 1 ? 0 : static_cast<size_t>( m ) * D );
+	auto& share = ple_share();
+	if ( tp_ > 1 && share.emb.size() < static_cast<size_t>( pod::MAX_ROWS ) * D ) {
+		// Sized once, before any rank writes: the first barrier below also publishes the size
+		std::lock_guard<std::mutex> lk( share.mu );
+		if ( share.emb.size() < static_cast<size_t>( pod::MAX_ROWS ) * D ) share.emb.resize( static_cast<size_t>( pod::MAX_ROWS ) * D );
+	}
+	backend::half_t* shared_emb = tp_ > 1 ? share.emb.data() : emb.data();
+	ple_decode( rows, m, shared_emb );
 	if ( timed ) t[1] = PleTimes::clock::now();
 	if ( tp_ > 1 ) share.barrier( tp_ );   // every rank's rows are in
 	if ( timed ) t[2] = PleTimes::clock::now();
@@ -1663,6 +1667,27 @@ void Qwen4ExpPipeline::ple_prepare( const pod::BatchRows& rows, int m, backend::
 		t[4] = PleTimes::clock::now();
 		ple_times().add( m, t );
 	}
+}
+
+// A prefill window's n-gram rows: every chunk's host part back to back (while the device runs the layers before the PLE layer), then one upload
+void Qwen4ExpPipeline::ple_prepare_window( const int* tokens, const pod::BatchRows* chunks, int n, const int* off, backend::stream_t stream ) {
+	const int D = config_.ple_embed_dim, total = off[n];
+	auto& share = ple_share();
+	{
+		std::lock_guard<std::mutex> lk( share.mu );
+		if ( share.emb.size() < static_cast<size_t>( total ) * D ) share.emb.resize( static_cast<size_t>( total ) * D );
+	}
+	if ( tp_ > 1 ) share.barrier( tp_ );   // sized before any rank writes
+	for ( int c = 0; c < n; ++c ) {
+		host_tokens_.assign( tokens + off[c], tokens + off[c] + chunks[c].count );
+		ple_decode( chunks[c], chunks[c].count, share.emb.data() + static_cast<size_t>( off[c] ) * D );
+	}
+	if ( tp_ > 1 ) share.barrier( tp_ );   // every rank's rows are in
+	backend::memcpy_async( ple_emb_.data, share.emb.data(), static_cast<size_t>( total ) * D * sizeof( backend::half_t ), backend::Copy::H2D, stream );
+#if !ENGINE_HOST_COPY_AT_CALL
+	backend::stream_sync( stream );   // the host buffer is reused by the next call
+#endif
+	if ( tp_ > 1 ) share.barrier( tp_ );   // every rank has copied it
 }
 
 void Qwen4ExpPipeline::ple_forward( int m, backend::stream_t stream ) {
@@ -2220,14 +2245,16 @@ void Qwen4ExpPipeline::forward_window( const int* tokens, const pod::BatchRows* 
 			flush_apply( total, stream );
 			if ( row_own_ ) ring_->all_gather_rows( win_streams_, static_cast<size_t>( hc ) * H * sizeof( float ), total, own_per_, stream );
 			row_own_ = false;
+			ple_prepare_window( tokens, chunks, n, off, stream );
+			void* const emb0 = ple_emb_.data;
 			for ( int c = 0; c < n; ++c ) {
 				const int m = window_chunk( chunks[c], stream );
 				streams_.data = win_streams_ + static_cast<size_t>( off[c] ) * hc * H;
 				set_rows( m );
-				host_tokens_.assign( tokens + off[c], tokens + off[c] + m );
-				ple_prepare( chunks[c], m, stream );
+				ple_emb_.data = static_cast<backend::half_t*>( emb0 ) + static_cast<size_t>( off[c] ) * config_.ple_embed_dim;
 				ple_forward( m, stream );
 			}
+			ple_emb_.data = emb0;
 			wide();
 		}
 		const int idx = lw.is_full_attention ? attn_idx++ : linear_idx++;
