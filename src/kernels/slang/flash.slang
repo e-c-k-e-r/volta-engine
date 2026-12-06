@@ -95,6 +95,84 @@ void gr_gate(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uniform GrGat
 	}
 }
 
+struct GrGateSkParams { float* normed; half* down; half* inject; float* partials; int flat; int rank; int outputs; int rows; };
+
+// 3 to 16 rows (verify blocks): the gate's weight rows read once for every row of the call, split along K as CUDA's gr_gate_splitk_kernel.
+// Group b owns the K slice [128 b, 128 b + 128) of every output: the rows' activations of the slice in shared memory, 16 threads to an output
+// (8 consecutive k each, one 16-byte load), 16 outputs a pass, the 16 threads' per-row sums added in shared memory; partials[b][row][output]
+// holds the slice's sum, which gr_gate_reduce adds over the slices in order
+groupshared float s_gx[16][128];
+groupshared float s_gp[16][16][17];   // [output of the pass][row][thread of the output]
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void gr_gate_sk(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uniform GrGateSkParams p) {
+	let t = int(tid.x);
+	let b = int(gid.x);
+	let k0 = b * 128;
+	for (int i = t; i < p.rows * 128; i += 256) s_gx[i >> 7][i & 127] = p.normed[int64_t(i >> 7) * p.flat + k0 + (i & 127)];
+	GroupMemoryBarrierWithGroupSync();
+	let g = t >> 4;
+	let l = t & 15;
+	// this thread's 8 k positions of every row, in registers for all the outputs
+	float xv[16][8];
+	[ForceUnroll]
+	for (int r = 0; r < 16; ++r) {
+		[ForceUnroll]
+		for (int i = 0; i < 8; ++i) xv[r][i] = r < p.rows ? s_gx[r][8 * l + i] : 0.0f;
+	}
+	for (int jb = 0; jb < p.outputs; jb += 16) {
+		let j = jb + g;
+		float acc[16];
+		[ForceUnroll]
+		for (int r = 0; r < 16; ++r) acc[r] = 0.0f;
+		if (j < p.outputs) {
+			half* w = j < p.rank ? p.down + int64_t(j) * p.flat : p.inject + int64_t(j - p.rank) * p.flat;
+			let q = loadAligned<16>((uint4*)(w + k0 + 8 * l));
+			float wf[8];
+			[ForceUnroll]
+			for (int i = 0; i < 4; ++i) {
+				let h2 = bit_cast<half2>(q[i]);
+				wf[2 * i] = float(h2.x);
+				wf[2 * i + 1] = float(h2.y);
+			}
+			[ForceUnroll]
+			for (int r = 0; r < 16; ++r) {
+				float a = 0.0f;
+				[ForceUnroll]
+				for (int i = 0; i < 8; ++i) a = fma(xv[r][i], wf[i], a);
+				acc[r] = a;
+			}
+		}
+		[ForceUnroll]
+		for (int r = 0; r < 16; ++r) s_gp[g][r][l] = acc[r];
+		GroupMemoryBarrierWithGroupSync();
+		if (l < p.rows && j < p.outputs) {
+			float sum = 0.0f;
+			[ForceUnroll]
+			for (int q = 0; q < 16; ++q) sum += s_gp[g][l][q];
+			p.partials[(int64_t(b) * 16 + l) * p.outputs + j] = sum;
+		}
+		GroupMemoryBarrierWithGroupSync();
+	}
+}
+
+struct GrGateReduceParams { float* partials; float* t_out; float* post; int rank; int hc; int outputs; int rows; int slices; };
+
+// t / post from gr_gate_sk's partials: a thread per (row, output), the slices added in order
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void gr_gate_reduce(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uniform GrGateReduceParams p) {
+	let idx = int(gid.x) * 128 + int(tid.x);
+	if (idx >= p.rows * p.outputs) return;
+	let r = idx / p.outputs;
+	let j = idx % p.outputs;
+	float sum = 0.0f;
+	for (int b = 0; b < p.slices; ++b) sum += p.partials[(int64_t(b) * 16 + r) * p.outputs + j];
+	let z = sum / p.hc;
+	if (j < p.rank) p.t_out[int64_t(r) * p.rank + j] = z / (1.0f + exp(-z));
+	else p.post[int64_t(r) * p.hc + (j - p.rank)] = 2.0f * sigm(z);
+}
+
 struct GrUpMixParams { float* normed; half* up; float* t_in; half* mixed; int hidden; int hc; int rank; int rows; };
 
 // A warp per d: mixed[r][d] = mean_s( sigmoid( up[s * hidden + d] . t[r] ) * normed[r][s][d] ) for every row. The warp holds d's hc rows of up
@@ -451,6 +529,72 @@ void qsa_score(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uniform Qsa
 	p.scores[int64_t(r) * p.score_stride + pl] = half(total * p.scale);
 }
 
+struct QsaScoreRowsParams { half* q; half* pool_plane; half* scores; int* slots; int* pos; int score_stride; int layer; int max_pools; int rows; int pad0; int64_t pool_slot_stride; float scale; };
+
+// Several rows (verify blocks, prefill chunks): group (64 pools, 4 rows), a thread scores one pool for the group's rows, reading the pool's key
+// once for the rows of each slot among them (CUDA's multi-row scorer reads each key tile once per slot too). Every row's (head, dim) sums run
+// in qsa_score's order, so the scores are the same bits
+groupshared float s_q16[4][QSA_HEADS * QSA_DIM];
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void qsa_score_rows(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uniform QsaScoreRowsParams p) {
+	let t = int(tid.x);
+	let r0 = int(gid.y) * 4;
+	let nr = min(4, p.rows - r0);
+	for (int i = t; i < nr * QSA_HEADS * QSA_DIM; i += 64) {
+		let rr = i / (QSA_HEADS * QSA_DIM);
+		let e = i % (QSA_HEADS * QSA_DIM);
+		s_q16[rr][e] = float(p.q[int64_t(r0 + rr) * QSA_HEADS * QSA_DIM + e]);
+	}
+	GroupMemoryBarrierWithGroupSync();
+	let pl = int(gid.x) * 64 + t;
+	int done = 0;
+	for (int pass = 0; pass < nr; ++pass) {
+		int lead = -1;
+		for (int i = 0; i < nr; ++i) if (lead < 0 && ((done >> i) & 1) == 0) lead = i;
+		if (lead < 0) break;
+		let slot = p.slots[r0 + lead];
+		int mask = 0;
+		bool any = false;
+		for (int i = 0; i < nr; ++i) {
+			if (((done >> i) & 1) == 0 && p.slots[r0 + i] == slot) {
+				mask |= 1 << i;
+				let bound = (p.pos[r0 + i] + 1) / QSA_POOL;
+				any = any || (bound > SEL_POOLS && pl < bound);
+			}
+		}
+		done |= mask;
+		if (!any) continue;
+		half* key = p.pool_plane + int64_t(slot) * p.pool_slot_stride + (int64_t(p.layer) * p.max_pools + pl) * QSA_DIM;
+		float sc[4][QSA_HEADS];
+		[ForceUnroll]
+		for (int i = 0; i < 4; ++i) {
+			[ForceUnroll]
+			for (int h = 0; h < QSA_HEADS; ++h) sc[i][h] = 0.0f;
+		}
+		for (int d = 0; d < QSA_DIM; ++d) {
+			let kv = float(key[d]);
+			[ForceUnroll]
+			for (int i = 0; i < 4; ++i) {
+				if (((mask >> i) & 1) != 0) {
+					[ForceUnroll]
+					for (int h = 0; h < QSA_HEADS; ++h) sc[i][h] = fma(s_q16[i][h * QSA_DIM + d], kv, sc[i][h]);
+				}
+			}
+		}
+		[ForceUnroll]
+		for (int i = 0; i < 4; ++i) {
+			if (((mask >> i) & 1) == 0) continue;
+			let bound = (p.pos[r0 + i] + 1) / QSA_POOL;
+			if (bound <= SEL_POOLS || pl >= bound) continue;
+			float total = 0.0f;
+			[ForceUnroll]
+			for (int h = 0; h < QSA_HEADS; ++h) total += max(sc[i][h], 0.0f);
+			p.scores[int64_t(r0 + i) * p.score_stride + pl] = half(total * p.scale);
+		}
+	}
+}
+
 // ---------------------------------------------------------------- DSA selection
 
 struct SelectParams { uint16_t* scores; int* idx; int* nkeys; int* pos; int score_stride; int kpad; };
@@ -458,6 +602,7 @@ struct SelectParams { uint16_t* scores; int* idx; int* nkeys; int* pos; int scor
 groupshared int s_hist[256];
 groupshared int s_sel[SEL_POOLS];
 groupshared int s_misc[4];   // b1, above1, thr, need_eq
+groupshared int s_wcnt[2][8];   // the compaction: per subgroup of a 256-pool pass, its strictly-better count | its tie count << 16
 
 int score_key(uint16_t b) {
     let v = int(b);
@@ -515,17 +660,47 @@ void dsa_select(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uniform Se
 			if (cum + s_hist[b] >= rem) break;
 			cum += s_hist[b];
 		}
-		let thr = (b1 << 8) | b;
-		let need_eq = rem - cum;
-		let total_gt = SEL_POOLS - need_eq;
-		// compaction in pool order: strictly better pools into [0, total_gt), ties at the threshold into [total_gt, SEL_POOLS)
-		int ng = 0;
-		int ne = 0;
-		for (int i = 0; i < bound; ++i) {
-			let key = score_key(sc[i]);
-			if (key > thr) { if (ng < total_gt) s_sel[ng] = i; ng++; }
-			else if (key == thr) { if (ne < need_eq) s_sel[total_gt + ne] = i; ne++; }
+		s_misc[2] = (b1 << 8) | b;
+		s_misc[3] = rem - cum;
+	}
+	GroupMemoryBarrierWithGroupSync();
+	// compaction in pool order: strictly better pools into [0, total_gt), ties at the threshold into [total_gt, SEL_POOLS); every thread a pool of
+	// each 256-pool pass, its place from its subgroup's prefix count and the earlier subgroups' counts (the running counts kept per thread)
+	let thr = s_misc[2];
+	let need_eq = s_misc[3];
+	let total_gt = SEL_POOLS - need_eq;
+	let lanes = int(WaveGetLaneCount());
+	let wave = t / lanes;
+	let nwaves = 256 / lanes;
+	int carry_gt = 0;
+	int carry_eq = 0;
+	int pass = 0;
+	for (int base = 0; base < bound; base += 256) {
+		let i = base + t;
+		let key = i < bound ? score_key(sc[i]) : 0;
+		let gt = i < bound && key > thr;
+		let eq = i < bound && key == thr;
+		let pg = int(WavePrefixCountBits(gt));
+		let pe = int(WavePrefixCountBits(eq));
+		let cg = int(WaveActiveCountBits(gt));
+		let ce = int(WaveActiveCountBits(eq));
+		if (WaveIsFirstLane()) s_wcnt[pass][wave] = cg | (ce << 16);
+		GroupMemoryBarrierWithGroupSync();
+		int before = 0;
+		int all = 0;
+		for (int w = 0; w < nwaves; ++w) {
+			let x = s_wcnt[pass][w];
+			if (w < wave) before += x;
+			all += x;
 		}
+		let pos_gt = carry_gt + (before & 0xFFFF) + pg;
+		let pos_eq = carry_eq + (before >> 16) + pe;
+		if (gt && pos_gt < total_gt) s_sel[pos_gt] = i;
+		if (eq && pos_eq < need_eq) s_sel[total_gt + pos_eq] = i;
+		carry_gt += all & 0xFFFF;
+		carry_eq += all >> 16;
+		pass ^= 1;
+		if (carry_gt >= total_gt && carry_eq >= need_eq) break;   // every place filled (the same in every thread)
 	}
 	GroupMemoryBarrierWithGroupSync();
 	int* o = p.idx + int64_t(r) * p.kpad;

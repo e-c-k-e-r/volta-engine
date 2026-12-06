@@ -179,6 +179,8 @@ namespace engine::backend::impl {
 struct GrInitParams { uint64_t in_, x; int hidden, hc; };
 struct GrNormParams { uint64_t x, w, normed, prev_post, prev_y, hi, lo; int hidden, hc; float eps; int has_prev, has_hi; };
 struct GrGateParams { uint64_t normed, down, inject, t_out, post; int flat, rank, hc, has_inject; };
+struct GrGateSkParams { uint64_t normed, down, inject, partials; int flat, rank, outputs, rows; };
+struct GrGateReduceParams { uint64_t partials, t_out, post; int rank, hc, outputs, rows, slices; };
 struct GrUpMixParams { uint64_t normed, up, t_in, mixed; int hidden, hc, rank, rows; };
 struct GrApplyParams { uint64_t x, post, y; int hidden, hc; };
 struct GrSigGatedParams { uint64_t y, sh, x, w; int hidden; };
@@ -194,6 +196,7 @@ struct PleRingParams { uint64_t normed, ring, slots, pos; int channels, rows; };
 struct QsaPrepParams { uint64_t qk, qw, q_out, ring, slots, pos; int layer; int64_t ring_slot_stride; int rot_dim; float theta, eps; };
 struct QsaPoolParams { uint64_t ring, pool_plane, kw, slots, pos; int layer; int64_t ring_slot_stride, pool_slot_stride; int max_pools, rot_dim; float theta, eps; };
 struct QsaScoreParams { uint64_t q, pool_plane, scores, slots, pos; int score_stride, layer, max_pools; int64_t pool_slot_stride; float scale; };
+struct QsaScoreRowsParams { uint64_t q, pool_plane, scores, slots, pos; int score_stride, layer, max_pools, rows, pad0; int64_t pool_slot_stride; float scale; };
 struct SelectParams { uint64_t scores, idx, nkeys, pos; int score_stride, kpad; };
 struct SparseAttnParams { uint64_t q, k, v, gate, out_, slots, pos, idx, nkeys; int64_t slot_stride; int layer_idx, num_q_heads, num_kv_heads, head_dim, max_seq, idx_stride, has_gate; float scale; uint64_t ks, vs; int kq, vq; };
 struct RouterSmParams { uint64_t x, w, partials, topk_idx, topk_w; int hidden, experts, top_k, round_fp16, slices; };

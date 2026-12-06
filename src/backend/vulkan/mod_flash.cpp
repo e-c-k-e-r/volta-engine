@@ -1,6 +1,7 @@
 // Vulkan backend: the Qwen4Exp (Flash-Next) modules on the Slang kernels of src/kernels/slang/flash.slang: gated residual, the n-gram layer
-// (PLE), the QSA indexer, DSA selection, the sparse-list attention, the softmax router and the routed MoE. The MoE reads the routes back to the
-// host to batch the tokens per expert (the CPU form), so it cannot run inside a graph capture: use no_graphs=1 with it.
+// (PLE), the QSA indexer, DSA selection, the sparse-list attention, the softmax router and the routed MoE. NVFP4 and plain-trellis experts run
+// on the device (graph-capturable); FP16 and extended-trellis experts and trellis prefill chunks read the routes back to the host to batch the
+// tokens per expert (the CPU form), so those forwards run eagerly.
 #include "mod_common.h"
 #include "engine/backend/runtime.h"
 #include "engine/backend/tiers.h"
@@ -60,8 +61,22 @@ void GatedResidual::mix(
 	float* t = scratch + static_cast<size_t>( rows ) * flat;
 	norm( const_cast<float*>( x ), norm_w, normed, nullptr, nullptr, rows, hidden, hc, eps, prev_post, prev_y, stream );
 	const int has_inject = inject != nullptr ? 1 : 0;
-	vki::GrGateParams g{ vki::dp( normed ), vki::dp( down ), vki::dp( inject ), vki::dp( t ), vki::dp( post ), flat, rank, hc, has_inject };
-	vki::launch( "gr_gate", g, stream, rank + ( has_inject ? hc : 0 ), rows );
+	const int outputs = rank + ( has_inject ? hc : 0 ), slices = flat / 128;
+	// 3 to 16 rows: the gate split along K (the weights read once for all rows, CUDA's split-K gate); fewer rows a group per output and row
+	constexpr int kSkSlices = 80, kSkOutputs = 384;
+	const bool aligned = reinterpret_cast<uintptr_t>( down ) % 16 == 0 && ( inject == nullptr || reinterpret_cast<uintptr_t>( inject ) % 16 == 0 );
+	if ( rows >= 3 && rows <= 16 && flat % 128 == 0 && slices <= kSkSlices && outputs <= kSkOutputs && aligned ) {
+		// sized for the largest call once, so a captured graph never grows it
+		auto* partials = static_cast<float*>( vki::scratch( 53, static_cast<size_t>( kSkSlices ) * 16 * kSkOutputs * sizeof( float ), stream ) );
+		vki::GrGateSkParams g{ vki::dp( normed ), vki::dp( down ), vki::dp( inject ), vki::dp( partials ), flat, rank, outputs, rows };
+		vki::launch( "gr_gate_sk", g, stream, slices );
+		vki::GrGateReduceParams rd{ vki::dp( partials ), vki::dp( t ), vki::dp( post ), rank, hc, outputs, rows, slices };
+		vki::launch( "gr_gate_reduce", rd, stream, tiles( rows * outputs, 128 ) );
+	}
+	else {
+		vki::GrGateParams g{ vki::dp( normed ), vki::dp( down ), vki::dp( inject ), vki::dp( t ), vki::dp( post ), flat, rank, hc, has_inject };
+		vki::launch( "gr_gate", g, stream, outputs, rows );
+	}
 	ENGINE_ASSERT( rank % 8 == 0 && rank <= 512 && hc <= 4 && reinterpret_cast<uintptr_t>( up ) % 16 == 0, "GatedResidual::mix (Vulkan): rank a multiple of 8 up to 512, hc up to 4" );
 	vki::GrUpMixParams u{ vki::dp( normed ), vki::dp( up ), vki::dp( t ), vki::dp( mixed ), hidden, hc, rank, rows };
 	vki::launch( "gr_up_mix", u, stream, tiles( hidden, 4 ) );
@@ -164,6 +179,13 @@ void QSA::pool_update( const backend::half_t* ring, backend::half_t* pool_plane,
 
 void QSA::score( const backend::half_t* q, const backend::half_t* pool_plane, backend::half_t* scores, int score_stride, int layer, int max_pools, int rows,
 	const pod::BatchRows* d_rows, size_t pool_slot_stride, backend::stream_t stream ) {
+	if ( rows >= 2 ) {
+		// several rows: each pool's key read once for the rows of a slot among four (the same bits as one row at a time)
+		vki::QsaScoreRowsParams p{ vki::dp( q ), vki::dp( pool_plane ), vki::dp( scores ), vki::rows_slot( d_rows ), vki::rows_pos( d_rows ), score_stride, layer, max_pools, rows, 0,
+			static_cast<int64_t>( pool_slot_stride ), 1.0f / std::sqrt( static_cast<float>( DIM ) ) };
+		vki::launch( "qsa_score_rows", p, stream, tiles( max_pools, 64 ), tiles( rows, 4 ) );
+		return;
+	}
 	vki::QsaScoreParams p{ vki::dp( q ), vki::dp( pool_plane ), vki::dp( scores ), vki::rows_slot( d_rows ), vki::rows_pos( d_rows ), score_stride, layer, max_pools,
 		static_cast<int64_t>( pool_slot_stride ), 1.0f / std::sqrt( static_cast<float>( DIM ) ) };
 	vki::launch( "qsa_score", p, stream, tiles( max_pools, 64 ), rows );

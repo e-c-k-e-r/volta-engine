@@ -2131,7 +2131,7 @@ void Qwen4ExpPipeline::mtp_gather_hist( const int* src_rows, int count, backend:
 // mtp_chain_read. rows[0] is the catch-up (hidden mode 2 from the history at hist_row0), rows[k] the single row of step k (hidden mode 3). The head
 // steps themselves replay graphs (mtp_step_impl).
 bool Qwen4ExpPipeline::mtp_chain( const pod::BatchRows* rows, const int* catch_tokens, int hist_row0, int steps, backend::stream_t stream ) {
-#if ENGINE_BACKEND_CUDA
+#if ENGINE_BACKEND_CUDA || ENGINE_BACKEND_VULKAN
 	ENGINE_ASSERT( steps >= 1 && steps <= pod::MAX_BATCH && 3 * tp_ <= kChainRowWidth, "Qwen4ExpPipeline::mtp_chain: steps out of range" );
 	const int last = rows[0].count - 1, zero = 0;
 	auto pick = [&]( int step ) {

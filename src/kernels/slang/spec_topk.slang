@@ -131,3 +131,41 @@ void topk_merge(uint3 gid : SV_DispatchThreadID, uniform TopkMergeParams p) {
 		p.out_ix[row * p.k + i] = p.part_ix[(best / p.k) * p.rows * TK + row * TK + best % p.k];
 	}
 }
+
+// The MTP draft chain on the device (as CUDA's src/spec/dflash_kernels.cu): a rank's shard argmax packed into its three entries of a row of
+// width halves (its value, then its token id as two exact 11-bit halves), zeros elsewhere, for the all-reduce to gather; then the pick of the
+// ranks' best (the higher value, the lower id on a tie) as the next step's token and the chain's output at step
+struct ShardPackParams { int* idx; float* val; half* row; int rank; int width; };
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void shard_argmax_pack(uint3 tid : SV_GroupThreadID, uniform ShardPackParams p) {
+	let i = int(tid.x);
+	if (i >= p.width) return;
+	let id = p.idx[0];
+	float v = 0.0f;
+	if (i == 3 * p.rank) v = p.val[0];
+	else if (i == 3 * p.rank + 1) v = float(id >> 11);
+	else if (i == 3 * p.rank + 2) v = float(id & 2047);
+	p.row[i] = half(v);
+}
+
+struct ShardPickParams { half* row; int* tok; int* out_; int ranks; int step; };
+
+[shader("compute")]
+[numthreads(32, 1, 1)]
+void shard_argmax_pick(uint3 tid : SV_GroupThreadID, uniform ShardPickParams p) {
+	if (tid.x != 0) return;
+	int best = -1;
+	float best_val = 0.0f;
+	for (int r = 0; r < p.ranks; ++r) {
+		let v = float(p.row[3 * r]);
+		let id = (int(float(p.row[3 * r + 1])) << 11) | int(float(p.row[3 * r + 2]));
+		if (best < 0 || v > best_val || (v == best_val && id < best)) {
+			best = id;
+			best_val = v;
+		}
+	}
+	p.tok[0] = best;
+	p.out_[p.step] = best;
+}

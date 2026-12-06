@@ -37,8 +37,8 @@ if(ENGINE_BACKEND STREQUAL "VULKAN")
 
 	# Vulkan-only Slang kernels (src/kernels/slang/flash.slang: Flash-Next gated residual, PLE, QSA, selection, sparse attention, router, MoE combine);
 	# the CPU backend has plain C++ for these
-	set(VK_FLASH_ENTRIES gr_init gr_norm gr_gate gr_up_mix gr_apply gr_sigmoid_gated gr_stream_norm gr_add_broadcast gr_gemm_f32 gr_split_sum gr_gate_act gr_up_epilogue
-		ple_gate ple_conv ple_ring qsa_prep qsa_pool_update qsa_score dsa_select sparse_attn router_sm_partials router_sm_select moe_combine_routes moe_heat)
+	set(VK_FLASH_ENTRIES gr_init gr_norm gr_gate gr_gate_sk gr_gate_reduce gr_up_mix gr_apply gr_sigmoid_gated gr_stream_norm gr_add_broadcast gr_gemm_f32 gr_split_sum gr_gate_act gr_up_epilogue
+		ple_gate ple_conv ple_ring qsa_prep qsa_pool_update qsa_score qsa_score_rows dsa_select sparse_attn router_sm_partials router_sm_select moe_combine_routes moe_heat)
 	set(VK_FLASH_SPV "")
 	foreach(entry ${VK_FLASH_ENTRIES})
 		set(sout ${SLANG_OUT}/${entry}.spv)
@@ -196,7 +196,7 @@ if(ENGINE_BACKEND STREQUAL "VULKAN")
 		list(APPEND VK_FLASH_SPV ${sout})
 	endforeach()
 	# the head's top-k and log-sum-exp (src/kernels/slang/spec_topk.slang)
-	foreach(entry topk_shard lse_shard topk_merge)
+	foreach(entry topk_shard lse_shard topk_merge shard_argmax_pack shard_argmax_pick)
 		set(sout ${SLANG_OUT}/${entry}.spv)
 		add_custom_command(OUTPUT ${sout}
 			COMMAND ${SLANGC} ${PROJECT_SOURCE_DIR}/src/kernels/slang/spec_topk.slang -target spirv -stage compute -entry ${entry} -DENGINE_TARGET_CPU=0 -o ${sout}
