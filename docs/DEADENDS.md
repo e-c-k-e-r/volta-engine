@@ -133,6 +133,16 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
   64K tokens (15K pools a row) the tie group at the cut straddles it in 65% of rows, so 1.45 of the 512 selected pools are picked by index rather than
   score, among pools whose scores agree to FP16. A comparable near-tie change (Qwen4's tensor-core against its scalar scorer) moved KL by 0.0013,
   at the noise floor.
+* **Qwen4-35B-A3B / Flash-Next gated residual sharded over the ranks at decode rows** (1Cat-vLLM's HCX idea as two launches after the fused
+  all-reduce: a rank its 64 of t's 256 columns from its quarter of the down rows, LL exchange, then its quarter of mixed's columns from its
+  slices of the up rows, LL exchange): NVFP4 Qwen4 1 row 6.08 -> 6.55 ms, 8 rows 9.90 -> 11.07, 16 rows 13.34 -> 16.30. At decode rows the
+  site's kernels are latency-bound: the gate on a quarter of the bytes took 7.3 against 8.9 us at 1 row, and the up mix grew 10.1 -> 13.6 us
+  waiting on the exchanges. 1Cat's gain is the whole site in one kernel (all-reduce, norm, both projections and the exchanges, weights preloaded
+  under the waits), not the sharding; a graph node alone costs 1.5-2.1 us on the V100 (1026 of them in a 1-row Qwen4 step).
+* **Qwen4-35B-A3B / Flash-Next decode router in one launch** (1Cat-vLLM fuses router, top-k and route plan): logits in 64 blocks (16 slices of
+  the hidden size x 64-expert tiles, a row's sums independent of the other rows), each tile's last block its rows' top-k, the last tile's a
+  one-pass rank merge and the softmax. bench_router Q4=1: 9.9 against 12.3 us a layer at 1 row, 12.5 against 14.8 at 8, level at 4 and 16
+  (~0.1 ms a step); the three ticketed stages cost what the second launch did.
 * **Qwen4-35B-A3B's shared expert cut over the ranks** (as GLM's and DeepSeek's; NVFP4 slices of 128 columns): 1-row step 6.28 -> 6.42 ms,
   8 rows 10.09 -> 10.27. Rank 0's whole shared expert on its side stream is already hidden: skipping it outright leaves the step at 6.33 / 10.09.
   The other ranks' all-reduce wait in a profile is mostly the first all-reduce of a forward (rank 0 samples the previous token first).
