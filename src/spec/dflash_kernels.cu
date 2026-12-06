@@ -1544,8 +1544,10 @@ void engine::modules::LinearPlainGEMV::forward(
 	int k,
 	cudaStream_t stream
 ) {
-	if ( m >= 128 ) {
-		// Many rows (an unquantized vision tower, prefill chunks): the tensor-core GEMM; the skinny GEMV reads the whole weight once per few rows
+	static const int gemm_rows = engine::runtime::options().f16_gemm_rows;
+	if ( ( m >= gemm_rows && k % 8 == 0 ) || m >= 128 ) {
+		// From 9 rows on (verify blocks, prefill chunks, an unquantized vision tower): the tensor-core GEMM, which costs about what the skinny
+		// GEMV does at 8 rows (the 16-row skinny form about twice that; past 16 rows a warp per row and column reads the weight once a row)
 		engine::modules::Gemm::tn( x, k, w, k, out, n, false, m, n, k, 0.0f, stream );
 		return;
 	}

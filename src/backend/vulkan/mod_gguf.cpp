@@ -440,11 +440,17 @@ void LinearGguf::forward( const pod::TensorView& x, const void* w, GgmlType type
 		forward_q8r( x, w, n, k, m, out, tiling, stream );
 		return;
 	}
-	// Up to 8 rows of a Q4_0 or Q8_0 weight the block mat-vec (int8 dot products)
+	// Up to 16 rows of a Q4_0 or Q8_0 weight the block mat-vec (int8 dot products), at most 8 rows a dispatch over one quantization of the rows (as
+	// Q8_0R's; 9 to 16 rows in one pass of the integer GEMV below cost ~3.5x two dispatches on the V100)
 	static const bool block_on = engine::runtime::options == nullptr || engine::runtime::options().gguf_block_mmv;
-	backend::vk::Pipeline* block = block_on && m <= kMmvMaxRows && k % 128 == 0 && k <= kDotMaxK && block_type( type ) ? block_pipeline( type, m, block_rows( m, n ) ) : nullptr;
-	if ( block != nullptr ) {
-		block_dispatch( block, w, block_quantize( x, m, k, tiling, stream ), out.data, m, n, k, stream );
+	if ( block_on && m <= kDotMaxRows && k % 128 == 0 && k <= kDotMaxK && block_type( type ) && block_pipeline( type, std::min( m, kMmvMaxRows ), block_rows( std::min( m, kMmvMaxRows ), n ) ) ) {
+		const uint8_t* xq = static_cast<const uint8_t*>( block_quantize( x, m, k, tiling, stream ) );
+		for ( int r0 = 0; r0 < m; r0 += kMmvMaxRows ) {
+			const int rows = std::min( kMmvMaxRows, m - r0 );
+			backend::vk::Pipeline* block = block_pipeline( type, rows, block_rows( rows, n ) );
+			ENGINE_ASSERT( block != nullptr, "LinearGguf::forward (Vulkan): no block mat-vec for these rows" );
+			block_dispatch( block, w, xq + static_cast<size_t>( r0 ) * ( k / 128 ) * 144, out.ptr<backend::half_t>() + static_cast<size_t>( r0 ) * n, rows, n, k, stream );
+		}
 		return;
 	}
 	// Up to 8 rows llama.cpp's mat-vec; 9 to 16 on a device with int8 dot products the q8 rows against the integer weights (gguf.slang, a

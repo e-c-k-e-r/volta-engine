@@ -8,6 +8,7 @@
 #include "engine/modules/nvfp4_moe.h"
 #include "engine/modules/fp8_moe.h"
 #include "engine/modules/fp16_moe.h"
+#include "engine/modules/gemm.h"
 #include "engine/modules/fp4_moe.h"
 #include "engine/runtime/options.h"
 #include "trellis_context.h"
@@ -182,60 +183,19 @@ void router_logits_kernel(
 	*reinterpret_cast<float2*>( out ) = make_float2( logit, logit2 );
 }
 
-// Many rows (prefill): the same sums, but a block takes ROUTER_ROW_GROUP rows, so the weight slice it holds in registers is read once for
-// all of them instead of once per row (the per-row kernel above re-reads the weights 2048 times for a 2048-row chunk). Each row's
-// logit accumulates in the same order, so the results are bit-identical.
-constexpr int ROUTER_ROW_GROUP = 16;
-
-__global__ __launch_bounds__( 32 )
-void router_logits_rows_kernel(
-	const half* __restrict__ x,
-	const half* __restrict__ router_weights,
-	float* __restrict__ partials,
-	int hidden_size,
-	int num_experts,
-	int rows
-) {
-	__shared__ float s_x[ROUTER_ROW_GROUP][128];
-	const int m0 = blockIdx.y * ROUTER_ROW_GROUP;
-	const int nrows = min( ROUTER_ROW_GROUP, rows - m0 );
-	const int ks = blockIdx.z;
-	const int d0 = ks * 128;
-	for ( int i = threadIdx.x; i < nrows * 128; i += 32 ) {
-		const int r = i >> 7, d = i & 127;
-		s_x[r][d] = __half2float( x[static_cast<size_t>( m0 + r ) * hidden_size + d0 + d] );
-	}
-	__syncwarp();
-
-	const int expert = blockIdx.x * 32 + threadIdx.x;
-	if ( expert >= num_experts ) return;
-	const half* wcol = router_weights + static_cast<size_t>( d0 ) * num_experts + expert;
-	half w[128];
-	#pragma unroll
-	for ( int j = 0; j < 128; ++j ) {
-		w[j] = __ldg( wcol + static_cast<size_t>( j ) * num_experts );
-	}
-	for ( int r = 0; r < nrows; ++r ) {
-		float logit = 0.0f;
-		#pragma unroll
-		for ( int j = 0; j < 128; ++j ) {
-			logit = fmaf( s_x[r][j], __half2float( w[j] ), logit );
-		}
-		partials[( static_cast<size_t>( m0 + r ) * gridDim.z + ks ) * num_experts + expert] = logit;
-	}
-}
-
-// The partial logits for the selection kernels to sum
-static float* launch_router_logits( const half* x, const half* router_weights, int hidden_size, int num_experts, int rows, cudaStream_t stream ) {
+// The logits for the selection kernels to sum: decode-sized rows as k_slices partial sums (hidden / 128 slices of 128 dims, summed in slice order);
+// prefill chunks as one tensor-core GEMM (k_slices 1: the weight read once a chunk, not once a row). Its sums run in another order than the decode
+// kernel's, so a prompt row's routing can differ from a decode row's at a near-tie (as on DeepSeek's prefill router)
+static float* launch_router_logits( const half* x, const half* router_weights, int hidden_size, int num_experts, int rows, int* k_slices, cudaStream_t stream ) {
 	ENGINE_ASSERT( num_experts % 2 == 0, "MoERouter: the logits kernel takes the experts in pairs" );
 	float* partials = router_partials( hidden_size / 128, num_experts );
-	if ( rows > ROUTER_ROW_GROUP ) {
-		router_logits_rows_kernel<<<dim3( ( num_experts + 31 ) / 32, ( rows + ROUTER_ROW_GROUP - 1 ) / ROUTER_ROW_GROUP, hidden_size / 128 ), dim3( 32 ), 0, stream>>>(
-			x, router_weights, partials, hidden_size, num_experts, rows );
+	if ( rows > pod::MAX_BATCH && num_experts % 8 == 0 ) {
+		Gemm::nn( x, hidden_size, router_weights, num_experts, partials, num_experts, true, rows, num_experts, hidden_size, 0.0f, stream );
+		*k_slices = 1;
+		return partials;
 	}
-	else {
-		router_logits_kernel<<<dim3( ( num_experts + 63 ) / 64, rows, hidden_size / 128 ), dim3( 32 ), 0, stream>>>( x, router_weights, partials, hidden_size, num_experts );
-	}
+	router_logits_kernel<<<dim3( ( num_experts + 63 ) / 64, rows, hidden_size / 128 ), dim3( 32 ), 0, stream>>>( x, router_weights, partials, hidden_size, num_experts );
+	*k_slices = hidden_size / 128;
 	return partials;
 }
 
@@ -614,7 +574,8 @@ void MoERouter::route_topk(
 	ENGINE_ASSERT( slot_bias == nullptr || d_rows != nullptr, "MoERouter::route_topk: a slot bias needs the rows' slots" );
 	ENGINE_ASSERT( top_k <= 16 && num_experts <= ROUTER_MAX_EXPERTS && hidden_size % 128 == 0, "MoERouter::route_topk: top_k / num_experts / hidden_size out of range" );
 	ENGINE_ASSERT( hidden_size / 128 <= ROUTER_MAX_KSLICES, "MoERouter::route_topk: hidden_size exceeds the router k slices" );
-	const float* partials = launch_router_logits( x.ptr<const half>(), router_weights.ptr<const half>(), hidden_size, num_experts, rows, stream );
+	int k_slices = 0;
+	const float* partials = launch_router_logits( x.ptr<const half>(), router_weights.ptr<const half>(), hidden_size, num_experts, rows, &k_slices, stream );
 	router_select_kernel<<<dim3( rows ), dim3( ( num_experts + 31 ) / 32 * 32 ), 0, stream>>>(
 		partials,
 		e_score_bias.ptr<const float>(),
@@ -627,7 +588,7 @@ void MoERouter::route_topk(
 		num_experts,
 		top_k,
 		routed_scaling_factor,
-		hidden_size / 128
+		k_slices
 	);
 }
 
@@ -645,9 +606,10 @@ void MoERouter::route_softmax_topk(
 	ENGINE_ASSERT( rows >= 1 && rows <= pod::MAX_ROWS, "MoERouter::route_softmax_topk: rows out of range" );
 	ENGINE_ASSERT( top_k <= 16 && num_experts <= ROUTER_MAX_EXPERTS && hidden_size % 128 == 0 && hidden_size / 128 <= ROUTER_MAX_KSLICES,
 		"MoERouter::route_softmax_topk: top_k / num_experts / hidden_size out of range" );
-	const float* partials = launch_router_logits( x.ptr<const half>(), router_weights.ptr<const half>(), hidden_size, num_experts, rows, stream );
+	int k_slices = 0;
+	const float* partials = launch_router_logits( x.ptr<const half>(), router_weights.ptr<const half>(), hidden_size, num_experts, rows, &k_slices, stream );
 	static const int round_fp16 = engine::runtime::options().router_fp16 ? 1 : 0;
-	router_softmax_select_kernel<<<dim3( rows ), dim3( 512 ), 0, stream>>>( partials, d_topk_indices, d_topk_weights, num_experts, top_k, hidden_size / 128, round_fp16 );
+	router_softmax_select_kernel<<<dim3( rows ), dim3( 512 ), 0, stream>>>( partials, d_topk_indices, d_topk_weights, num_experts, top_k, k_slices, round_fp16 );
 }
 
 void MoERouter::combine(

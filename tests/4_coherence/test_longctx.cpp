@@ -2,11 +2,12 @@
 // (or speculative) decode, and a check that the answer carries the code. Context window set by ENGINE_MAX_SEQ (Qwen).
 //   test_longctx [--model qwen3_5 | qwen4_exp | glm5_next | DIR] [--tokens N] [--depth PCT] [--spec] [--decode N]
 //   --decode N: after the answer, N more greedy steps (past the end token) timed from the fifth on, so a graph variant's first eager step and
-//   capture are not in the rate (the answer's few tokens are)
+//   capture are not in the rate (the answer's few tokens are); a hash of the answer's and the extra steps' tokens follows, to compare A/B runs
 #include "engine/runtime/test_driver.h"
 #include "engine/loader/tokenizer.h"
 #include "engine/loader/chat_template.h"
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -89,14 +90,18 @@ int main( int argc, char** argv ) {
 	std::printf( "%s needle retrieval at %zu tokens\n", ok ? "[+] PASS" : "[-] FAIL", ids.size() );
 	if ( extra_decode > 4 && !spec ) {
 		int tok = st.tokens.back(), pos = static_cast<int>( ids.size() + st.tokens.size() ) - 1;
+		uint32_t hash = 2166136261u;   // FNV-1a over the answer and the extra steps' tokens: equal hashes, the same greedy tokens (A/B runs)
+		for ( int t : st.tokens ) hash = ( hash ^ static_cast<uint32_t>( t ) ) * 16777619u;
 		std::chrono::steady_clock::time_point t0;
 		for ( int i = 0; i < extra_decode && pos + 1 < mc.metadata().max_seq_len; ++i ) {
 			if ( i == 4 ) t0 = std::chrono::steady_clock::now();
 			mc.forward( &tok, 1, pos++, 0 );
 			tok = mc.sample_one();
+			hash = ( hash ^ static_cast<uint32_t>( tok ) ) * 16777619u;
 		}
 		const double ms = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - t0 ).count();
-		std::printf( "    steady decode %.1f tok/s (%d steps at %d+ tokens of context)\n", ( extra_decode - 4 ) * 1000.0 / ms, extra_decode - 4, static_cast<int>( ids.size() ) );
+		std::printf( "    steady decode %.1f tok/s (%d steps at %d+ tokens of context), tokens %08x\n", ( extra_decode - 4 ) * 1000.0 / ms, extra_decode - 4,
+			static_cast<int>( ids.size() ), hash );
 	}
 	mc.shutdown();
 	return ok ? 0 : 1;

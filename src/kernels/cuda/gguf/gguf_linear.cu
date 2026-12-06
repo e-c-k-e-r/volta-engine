@@ -1126,12 +1126,37 @@ bool mma_takes( GgmlType type, int m, int k ) {
 	}
 }
 
+// Rows up to which passes of kTileRows rows through the small-row kernels (the weight read once a pass) cost less than the dequantized weight's
+// GEMM (bench_kernels on the 27B, Flash-Next, GLM and DeepSeek shapes); Q8_0 dequantizes cheaply, so its narrow weights never pass
+static int pass_rows( GgmlType type, int n, int k ) {
+	static const int opt = engine::runtime::options().gguf_pass_rows;
+	if ( opt >= 0 ) return opt;
+	const int64_t elems = static_cast<int64_t>( n ) * k;
+	switch ( type ) {
+		case GgmlType::Q4_K: case GgmlType::IQ4_XS: return 48;
+		case GgmlType::Q5_K: return 32;
+		case GgmlType::Q6_K: case GgmlType::Q2_K: case GgmlType::Q3_K: return 20;
+		case GgmlType::IQ2_XXS: case GgmlType::IQ2_XS: case GgmlType::IQ2_S: case GgmlType::IQ1_S: case GgmlType::IQ1_M: return 32;
+		case GgmlType::Q8_0: case GgmlType::Q8_0R: return elems >= ( 8 << 20 ) ? 32 : elems >= ( 4 << 20 ) ? 24 : 0;
+		default: return 40;   // Q4_0 to Q5_1, IQ3_XXS, IQ3_S, IQ4_NL, Q2_0 (the tile kernel's)
+	}
+}
+
 void LinearGguf::forward( const pod::TensorView& x, const void* w, GgmlType type, int n, int k, pod::TensorView& out, cudaStream_t stream,
 	GgufColTiling tiling ) {
 	const int m = x.shape[0];
 	ENGINE_ASSERT( x.dtype == pod::DType::FP16 && out.dtype == pod::DType::FP16, "LinearGguf: FP16 activations and output" );
 	ENGINE_ASSERT( x.shape[1] == k && k % ggml_block( type ).elems == 0 && k % QK8_1 == 0, "LinearGguf: k does not match the weight's blocks" );
 	ENGINE_ASSERT( tiling.heads == 0 || ( tiling.dim > 0 && k % ( tiling.heads * tiling.dim ) == 0 ), "LinearGguf: tiling does not divide k" );
+	if ( m > kTileRows && m <= pass_rows( type, n, k ) ) {
+		for ( int r0 = 0; r0 < m; r0 += kTileRows ) {
+			const int r = std::min( kTileRows, m - r0 );
+			const pod::TensorView xs = pod::make_tensor_2d( const_cast<half*>( x.ptr<half>() ) + static_cast<size_t>( r0 ) * k, pod::DType::FP16, r, k );
+			pod::TensorView os = pod::make_tensor_2d( out.ptr<half>() + static_cast<size_t>( r0 ) * n, pod::DType::FP16, r, n );
+			forward( xs, w, type, n, k, os, stream, tiling );
+		}
+		return;
+	}
 	if ( m > kTileRows ) {
 		// the weight's FP16 copy in slices of output rows of at most kReconBytes, each slice's GEMM writing its columns of the output
 		const size_t row_bytes = static_cast<size_t>( k / ggml_block( type ).elems ) * ggml_block( type ).bytes;

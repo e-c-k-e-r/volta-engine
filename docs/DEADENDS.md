@@ -121,6 +121,10 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
   chunks; test_sparse_attn at 4, 6 and 8 heads a KV head): level at 32K context (1 row 9.38 / 9.37 ms), slower at verify rows (32K: 8 rows
   +0.8%, 16 rows +1.7%) and at short context (+1-2%). The per-head kernel's 33 us a layer at 32K in an nsys profile was the profiler's cost on
   small kernels, not the attention's.
+* **GLM's DSA selection over many blocks a row without `kv_shard`** (QSA's `select_wide`, the same list as the one-block selection, for decode
+  rows past 128K tokens): the 160K decode step 18.26 / 18.27 -> 19.06 / 19.02 ms (bench_decode with the wide variant's graph captured before
+  timing, `expert_cache=auto`, NVFP4 KV; greedy tokens identical). GLM selects on a side stream beside the kv and latent chain, where the
+  one-block selection hides behind them; the wide one's five dependent launches do not.
 * **Qwen4-35B-A3B's shared expert cut over the ranks** (as GLM's and DeepSeek's; NVFP4 slices of 128 columns): 1-row step 6.28 -> 6.42 ms,
   8 rows 10.09 -> 10.27. Rank 0's whole shared expert on its side stream is already hidden: skipping it outright leaves the step at 6.33 / 10.09.
   The other ranks' all-reduce wait in a profile is mostly the first all-reduce of a forward (rank 0 samples the previous token first).

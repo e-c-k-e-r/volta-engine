@@ -169,8 +169,8 @@ struct Linear {
 				);
 			} break;
 			case pod::QuantType::FP16: {
-				// Dense fallback. Only used by tests and by the drafter's own unquantized
-				// projections; every real target weight is Trellis.
+				// Dense FP16 weights: a checkpoint's BF16 / FP16 tensors (Flash-Next's dense groups without
+				// nvfp4_dense, unquantized vision towers), the drafter's own projections, tests.
 				ENGINE_ASSERT( x.shape[1] == weight.w0.shape[0], "Linear::forward FP16: K mismatch" );
 				const int rows = x.shape[0];
 				const int n = weight.w0.shape[1];

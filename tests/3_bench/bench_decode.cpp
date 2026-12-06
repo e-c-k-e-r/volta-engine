@@ -40,6 +40,11 @@ void bench_model( const char* type, const char* dir, int steps ) {
 		const int pos = static_cast<int>( ctx.size() );
 		int block[pod::MAX_BATCH], preds[pod::MAX_BATCH];
 		for ( int i = 0; i < L; ++i ) block[i] = prompt[i % 8] + i / 8;
+		// one untimed block first: a graph variant the context selects (QSA / DSA wide selection) is captured on its first forward
+		mc.checkpoint( 0 );
+		mc.forward( block, L, pos, 0 );
+		mc.sample( preds, L );
+		mc.rollback( 0 );
 		// nsys --capture-range=cudaProfilerApi records only these forwards (not the load, the graph warm-up or the prompt)
 		PROFILER_START();
 		auto t0 = std::chrono::steady_clock::now();

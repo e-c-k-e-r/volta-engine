@@ -1,9 +1,9 @@
 // Projection cost sweep: modules::Linear::forward on the models' real projection shapes, every weight format the engine multiplies
-// (EXL3 in both tile orders at the widths the checkpoints use, NVFP4, GGUF block types), and every row count a step can have (1 to 16 for
-// decode and speculative verify, 32 to 512 for prefill chunks). Random weights (timing only), each case rotating over enough weight copies
+// (EXL3 in both tile orders at the widths the checkpoints use, NVFP4, GGUF block types, plain FP16), and every row count a step can have (1 to
+// 16 for decode and speculative verify, 32 to 512 for joint verify rounds of several slots and prefill chunks). Random weights (timing only), each case rotating over enough weight copies
 // to stay out of L2, best of --reps. Writes CSV (shape,format,rows,us) to stdout; tests/tools/kernel_cliffs.py flags the cells that cost
 // more than the curve around them predicts.
-//   bench_kernels [--reps 3] [--only SUBSTRING] [--rows 1,2,...]
+//   bench_kernels [--reps 3] [--only SHAPE SUBSTRING] [--format FORMAT SUBSTRING] [--rows 1,2,...]
 #include "engine/config.h"
 #include "engine/core/arena.h"
 #include "engine/backend/runtime.h"
@@ -39,7 +39,7 @@ const Shape kShapes[] = {
 	{ "ds idx wq_b", 1280, 4096 }, { "ds shared gate/up", 5120, 512 }, { "ds shared down", 512, 5120 },
 };
 
-struct Format { std::string name; int kind; int bits; bool volta; modules::GgmlType gtype; };   // kind 0 EXL3, 1 NVFP4, 2 GGUF
+struct Format { std::string name; int kind; int bits; bool volta; modules::GgmlType gtype; };   // kind 0 EXL3, 1 NVFP4, 2 GGUF, 3 FP16
 
 pod::MemoryArena g_arena{};
 
@@ -89,28 +89,40 @@ bool make_weight( const Format& f, const Shape& sh, uint32_t seed, pod::LinearWe
 		*out = pod::LinearWeight::make_nvfp4( codes, scales, 0.0625f );
 		return true;
 	}
+	if ( f.kind == 3 ) {
+		auto wt = alloc( pod::DType::FP16, { k, n } );
+		fill_half( wt.data, static_cast<size_t>( k ) * n, 0.01f );
+		*out = pod::LinearWeight::make_fp16( wt );
+		return true;
+	}
 	const modules::GgmlBlock b = modules::ggml_block( f.gtype );
 	if ( b.elems == 0 || k % b.elems ) return false;
 	const size_t bytes = static_cast<size_t>( n ) * ( k / b.elems ) * b.bytes;
 	std::vector<uint8_t> h( bytes );
 	std::mt19937 rng( seed );
 	for ( auto& v : h ) v = static_cast<uint8_t>( rng() );
-	// the half scales small, so the products stay in FP16 range: Q6_K keeps its d at the end of the block, the others at the start (and dmin next)
+	// the half scales small, so the products stay in FP16 range: Q6_K and Q3_K keep their d at the end of the block, Q2_K its d and dmin, the
+	// others d at the start (and dmin next)
 	const half_t d = backend::from_float_half( 1e-4f );
-	const int d_at = f.gtype == modules::GgmlType::Q6_K ? b.bytes - 2 : 0;
+	const bool tail = f.gtype == modules::GgmlType::Q6_K || f.gtype == modules::GgmlType::Q3_K || f.gtype == modules::GgmlType::Q2_K;
+	const int d_at = f.gtype == modules::GgmlType::Q2_K ? b.bytes - 4 : tail ? b.bytes - 2 : 0;
 	for ( size_t o = 0; o < bytes; o += b.bytes ) {
 		std::memcpy( &h[o + d_at], &d, 2 );
-		if ( f.gtype == modules::GgmlType::Q4_K || f.gtype == modules::GgmlType::Q5_K ) std::memcpy( &h[o + 2], &d, 2 );
+		if ( f.gtype == modules::GgmlType::Q4_K || f.gtype == modules::GgmlType::Q5_K || f.gtype == modules::GgmlType::Q2_K ) std::memcpy( &h[o + d_at + 2], &d, 2 );
 	}
 	auto blocks = alloc( pod::DType::UINT8, { static_cast<int>( bytes ) } );
 	backend::memcpy_sync( blocks.data, h.data(), bytes, backend::Copy::H2D );
-	*out = pod::LinearWeight::make_gguf( blocks, static_cast<uint32_t>( f.gtype ), k, n );
+	// "q8_0r": Q8_0 repacked as the loader does by default (gguf_q8r)
+	const modules::GgmlType t = f.bits == 1 ? modules::LinearGguf::repack( blocks.data, f.gtype, n, k ) : f.gtype;
+	if ( f.bits == 1 && t != modules::GgmlType::Q8_0R ) return false;
+	*out = pod::LinearWeight::make_gguf( blocks, static_cast<uint32_t>( t ), k, n );
 	return true;
 }
 
 size_t weight_bytes( const Format& f, const Shape& sh ) {
 	if ( f.kind == 0 ) return static_cast<size_t>( sh.k ) * sh.n * f.bits / 8;
 	if ( f.kind == 1 ) return static_cast<size_t>( sh.k ) * sh.n / 2 + static_cast<size_t>( sh.k ) * sh.n / 16;
+	if ( f.kind == 3 ) return static_cast<size_t>( sh.k ) * sh.n * 2;
 	const modules::GgmlBlock b = modules::ggml_block( f.gtype );
 	return b.elems ? static_cast<size_t>( sh.n ) * ( sh.k / b.elems ) * b.bytes : 0;
 }
@@ -119,11 +131,12 @@ size_t weight_bytes( const Format& f, const Shape& sh ) {
 
 int main( int argc, char** argv ) {
 	int reps = 3;
-	std::string only;
+	std::string only, only_format;
 	std::vector<int> rows = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 32, 64, 128, 256, 512 };
 	for ( int a = 1; a < argc; ++a ) {
 		if ( !std::strcmp( argv[a], "--reps" ) && a + 1 < argc ) reps = std::atoi( argv[++a] );
 		else if ( !std::strcmp( argv[a], "--only" ) && a + 1 < argc ) only = argv[++a];
+		else if ( !std::strcmp( argv[a], "--format" ) && a + 1 < argc ) only_format = argv[++a];
 		else if ( !std::strcmp( argv[a], "--rows" ) && a + 1 < argc ) {
 			rows.clear();
 			for ( const char* q = argv[++a]; *q; ) { rows.push_back( std::atoi( q ) ); while ( *q && *q != ',' ) ++q; if ( *q ) ++q; }
@@ -144,6 +157,16 @@ int main( int argc, char** argv ) {
 	formats.push_back( { "gguf q4_k", 2, 0, false, modules::GgmlType::Q4_K } );
 	formats.push_back( { "gguf q6_k", 2, 0, false, modules::GgmlType::Q6_K } );
 	formats.push_back( { "gguf iq3_s", 2, 0, false, modules::GgmlType::IQ3_S } );
+	formats.push_back( { "gguf q5_k", 2, 0, false, modules::GgmlType::Q5_K } );
+	formats.push_back( { "gguf q3_k", 2, 0, false, modules::GgmlType::Q3_K } );
+	formats.push_back( { "gguf q2_k", 2, 0, false, modules::GgmlType::Q2_K } );
+	formats.push_back( { "gguf iq2_xxs", 2, 0, false, modules::GgmlType::IQ2_XXS } );
+	formats.push_back( { "gguf iq2_s", 2, 0, false, modules::GgmlType::IQ2_S } );
+	formats.push_back( { "gguf q8_0", 2, 0, false, modules::GgmlType::Q8_0 } );
+	formats.push_back( { "gguf q8_0r", 2, 1, false, modules::GgmlType::Q8_0 } );
+	formats.push_back( { "gguf q4_0", 2, 0, false, modules::GgmlType::Q4_0 } );
+	formats.push_back( { "gguf iq4_xs", 2, 0, false, modules::GgmlType::IQ4_XS } );
+	formats.push_back( { "fp16", 3, 16, false, modules::GgmlType::F32 } );
 
 	const int mmax = *std::max_element( rows.begin(), rows.end() );
 	std::printf( "shape,format,rows,us\n" );
@@ -153,6 +176,7 @@ int main( int argc, char** argv ) {
 		auto y = alloc( pod::DType::FP16, { mmax, sh.n } );
 		fill_half( x.data, static_cast<size_t>( mmax ) * sh.k, 0.01f );
 		for ( const Format& f : formats ) {
+			if ( !only_format.empty() && f.name.find( only_format ) == std::string::npos ) continue;
 			const size_t wb = weight_bytes( f, sh );
 			if ( !wb ) continue;
 			const int copies = static_cast<int>( std::max<size_t>( 2, std::min<size_t>( 16, ( 48ull << 20 ) / wb + 1 ) ) );
