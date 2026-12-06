@@ -75,9 +75,17 @@ uint64_t stage_key( const int64_t* idx, size_t n, uint64_t h = 14695981039346656
 	return h;
 }
 
+// A found stage becomes the most recent one: the stages its caller adds next (the hint's) evict older ones, never the one its window then waits on
+// (a prompt prefilled again finds its first window's stage from before, and four stages later it was gone: the wait never ended)
 std::shared_ptr<EngramStage> stage_find( int slot, int from, uint64_t key ) {
 	std::lock_guard<std::mutex> lk( g_stage_mu );
-	for ( auto& s : g_stages ) if ( s->slot == slot && s->from == from && s->key == key ) return s;
+	for ( size_t i = 0; i < g_stages.size(); ++i ) {
+		if ( g_stages[i]->slot != slot || g_stages[i]->from != from || g_stages[i]->key != key ) continue;
+		std::shared_ptr<EngramStage> s = g_stages[i];
+		g_stages.erase( g_stages.begin() + static_cast<std::ptrdiff_t>( i ) );
+		g_stages.push_back( s );
+		return s;
+	}
 	return nullptr;
 }
 
@@ -1901,8 +1909,10 @@ void DeepseekV41Pipeline::engram_stage_start( const pod::BatchRows* chunks, int 
 			engram_hash( toks, s->idx.data() + static_cast<size_t>( r ) * L * per );
 		}
 		s->key = stage_key( s->idx.data(), s->idx.size() );
-		stage_add( s );
-		todo.push_back( s );
+		if ( !stage_find( slot2, pos0, s->key ) ) {   // (the same rows already staged, or being read)
+			stage_add( s );
+			todo.push_back( s );
+		}
 	}
 	if ( todo.empty() ) return;
 	const int fds[2] = { eg_.fd[0], eg_.fd[1] };
