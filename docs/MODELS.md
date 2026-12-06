@@ -216,7 +216,8 @@ BF16 experts, a BF16 n-gram table and the tokenizer / chat template under `token
   (`tests/tools/gen_chat_goldens.py` checks it against the encoder). The reasoning efforts are `xhigh`, `high`, `low` and `off`; the server maps the OpenAI names onto them
   (`minimal` / `low` to low, `medium` / `high` to high, `off` / `none` to off, the rest xhigh) and the prompt without a setting says `high`.
 * **Quantized checkpoints.** NVFP4 (`volta_nvfp4 --experts` for the stacked experts, `--model flash` for the dense groups) and EXL3 (`volta_quantize` without a template),
-  see [QUANTIZATION.md](QUANTIZATION.md#qwen4-35b-a3b).
+  see [QUANTIZATION.md](QUANTIZATION.md#qwen4-35b-a3b). A ModelOpt NVFP4 checkpoint (`RadixArk/Qwen4-35B-A3B-NVFP4`) loads as the model directory: its NVFP4
+  routed experts, its BF16 tensors as FP16, its FP8 n-gram table (one FP32 scale) and its MTP block's stacked BF16 experts as dense FP16.
 * **Images and video** run on the Flash-Next tower code: the same vision config apart from the merger's output width (2048, read from `vision_config`).
 * **Speculation.** `speculator=mtp` with the checkpoint's own MTP block. Rounds can flip near-ties against plain greedy decoding (`test_mtp --max-gap 0.5`):
   verify blocks of 5 rows and more sum the gated residual's gate in split-K order (Flash-Next does from 3), and an EXL3 checkpoint's one-row projections run

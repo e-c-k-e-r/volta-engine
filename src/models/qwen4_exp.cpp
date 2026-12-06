@@ -753,7 +753,11 @@ bool Qwen4ExpPipeline::load_weights( const char* model_dir, backend::stream_t st
 		lw.router = load_router_transposed( *src, nm, *arena_, runtime::options().router_dump.empty() ? nullptr : &lw.router_rows );
 		if ( !lw.router.data ) { LOG_ERROR( "[RANK %d] MISSING %s\n", rank_, nm ); ++missing; }
 		auto& mw = lw.experts;
-		const bool nv_experts = nv_repo && ( !in_mtp || mtp_nv );
+		// An NVFP4 checkpoint's MTP block holds per-expert FP8 experts (Flash-Next), quantized to NVFP4 at load, or the stacked BF16 ones left
+		// unquantized (Qwen4-35B-A3B), which run as dense FP16 like the original's
+		std::snprintf( nm, sizeof( nm ), "%s.mlp.experts.gate_up_proj", pre );
+		const bool mtp_stacked = in_mtp && mtp_nv && nv_model_ && repo.find( nm ) != nullptr;
+		const bool nv_experts = nv_repo && ( !in_mtp || ( mtp_nv && !mtp_stacked ) );
 		// GGUF conversions hold the experts as block-quantized weights (the stacked tensors, read expert by expert)
 		std::snprintf( nm, sizeof( nm ), "%s.mlp.experts.0.gate_proj.weight", pre );
 		const pod::SafeTensorMeta* em = nv_experts ? nullptr : repo.find( nm );
@@ -890,8 +894,8 @@ bool Qwen4ExpPipeline::load_weights( const char* model_dir, backend::stream_t st
 		if ( head_repo ) nv_repo = std::move( head_repo );   // from here on only the head reads the NVFP4 checkpoint (the experts of the main layers are loaded)
 		if ( mtp_nv ) {
 			src = nv_repo.get();
-			LOG_INFO( "[RANK %d] MTP head from the NVFP4 checkpoint (FP8 experts quantized to NVFP4, its BF16 dense tensors %s)\n", rank_,
-				nv_model_ ? "as the trunk's: FP16 unless nvfp4_dense quantizes their group" : "quantized too" );
+			LOG_INFO( "[RANK %d] MTP head from the NVFP4 checkpoint (FP8 experts quantized to NVFP4, or stacked BF16 ones as FP16; its BF16 dense tensors %s)\n",
+				rank_, nv_model_ ? "as the trunk's: FP16 unless nvfp4_dense quantizes their group" : "quantized too" );
 		}
 		load_block( mtp_layer_, "mtp.layers.0" );
 		mtp_pre_norm_hidden_ = dense( "mtp.pre_fc_norm_hidden.weight" );

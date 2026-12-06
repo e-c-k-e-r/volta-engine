@@ -144,7 +144,15 @@ bool NgramTable::open_fp8( const SafeTensorsRepo& repo, const std::string& prefi
 	}
 	head_bias_.assign( static_cast<size_t>( num_heads_ ) * row_dim_, 0.0f );
 	const std::string sc = prefix + ".ngram_embedding.weight_scale";
-	if ( const void* s = repo.cpu_data( sc.c_str() ) ) fp8_scale_ = bf16_bits_to_float( *static_cast<const uint16_t*>( s ) );
+	// the table's one scale, in the dtype the checkpoint stores it (BF16 in Flash-Next's, FP32 in Qwen4-35B-A3B's)
+	if ( const void* s = repo.cpu_data( sc.c_str() ) ) {
+		const auto* m = repo.find( sc.c_str() );
+		const pod::DType dt = m != nullptr ? m->dtype : pod::DType::BF16;
+		if ( dt == pod::DType::FP32 ) std::memcpy( &fp8_scale_, s, sizeof( float ) );
+		else if ( dt == pod::DType::FP16 ) fp8_scale_ = half_bits_to_float( *static_cast<const uint16_t*>( s ) );
+		else fp8_scale_ = bf16_bits_to_float( *static_cast<const uint16_t*>( s ) );
+		ENGINE_ASSERT( std::isfinite( fp8_scale_ ) && fp8_scale_ > 0.0f, "NgramTable: the FP8 table's weight_scale is not a positive number" );
+	}
 	for ( int s = 0;; ++s ) {
 		char suffix[64];
 		std::snprintf( suffix, sizeof( suffix ), ".ngram_embedding.shard_%d.weight", s );
