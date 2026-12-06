@@ -4,6 +4,7 @@
 #include "engine/modules/rope.h"
 #include "engine/backend/cuda/activation.cuh"
 #include "engine/backend/cuda/reduce.cuh"
+#include "engine/backend/cuda/rope_math.cuh"
 #include "kv_quant.cuh"
 #include "../../../kernels/cuda/mma_sm80.cuh"
 #include <cuda_fp16.h>
@@ -1241,6 +1242,61 @@ void kv_store_dispatch( KVQ q, void* data, void* scales, const half* src, size_t
 	else if ( kv.kq == KVQ::FP4 && kv.vq == KVQ::FP4 ) { constexpr KVQ KQV = KVQ::FP4; constexpr KVQ VQV = KVQ::FP4; CALL; } \
 	else { ENGINE_ASSERT( false, "Attention: unsupported KV format pair" ); }
 
+// Attention::norm_rope_store in one launch: a block per (head, row) of the queries, then of the KV heads, with the arithmetic and FP16 rounding
+// points of the head norm (rms_norm_heads_kernel), rotary (rope_kernel, halves) and store (kv_store_kernel) kernels it replaces. A KV block
+// normalizes its K head (k_norm) and V head (unweighted), rotates K, writes both back and stores them into the cache.
+template <KVQ KQ, KVQ VQ>
+__global__ __launch_bounds__( 512 )
+void norm_rope_store_kernel( half* __restrict__ q, half* __restrict__ k, half* __restrict__ v, const half* __restrict__ q_norm, const half* __restrict__ k_norm,
+	float eps, int num_q_heads, int num_kv_heads, int head_dim, int rot_dim, int rot_pairs, float freq_base, const pod::KVRef kv, size_t slot_stride,
+	int layer_idx, const pod::BatchRows* __restrict__ rows, int max_seq ) {
+	__shared__ __align__( 16 ) half s_a[512];
+	__shared__ __align__( 16 ) half s_b[512];
+	const int hb = blockIdx.x, m = blockIdx.y, tid = threadIdx.x;
+	const bool is_q = hb < num_q_heads;
+	const int h = is_q ? hb : hb - num_q_heads;
+	half* a_ptr = is_q ? q + ( static_cast<size_t>( m ) * num_q_heads + h ) * head_dim : k + ( static_cast<size_t>( m ) * num_kv_heads + h ) * head_dim;
+	half* v_ptr = is_q ? nullptr : v + ( static_cast<size_t>( m ) * num_kv_heads + h ) * head_dim;
+	const float val = __half2float( a_ptr[tid] );
+	const float inv = rsqrtf( engine::math::block_sum<16>( val * val ) / static_cast<float>( head_dim ) + eps );
+	const half* w = is_q ? q_norm : k_norm;
+	const float wv = w != nullptr ? __half2float( w[tid] ) : 1.0f;
+	s_a[tid] = __float2half_rn( val * wv * inv );
+	if ( !is_q ) {
+		const float raw = __half2float( v_ptr[tid] );
+		__syncthreads();   // block_sum's warp totals are reused
+		const float inv_v = rsqrtf( engine::math::block_sum<16>( raw * raw ) / static_cast<float>( head_dim ) + eps );
+		s_b[tid] = __float2half_rn( raw * 1.0f * inv_v );
+	}
+	__syncthreads();
+	// rotary over the first rot_pairs pairs (i, i + rot_dim / 2), or all rot_dim / 2
+	const int pairs = rot_pairs > 0 ? rot_pairs : rot_dim / 2, half_rot = rot_dim / 2;
+	const int i = tid < half_rot ? tid : tid - half_rot;
+	half outv = s_a[tid];
+	if ( tid < rot_dim && i < pairs ) {
+		int pos = rows->pos[m];
+		if ( rows->mrope ) {
+			const int comp = ( i % 3 == 1 && i < 33 ) ? 1 : ( ( i % 3 == 2 && i < 30 ) ? 2 : 0 );
+			pos = rows->rope_pos[comp][m];
+		}
+		float cos_val, sin_val;
+		engine::math::rope_cos_sin<true>( pos, i, rot_dim, freq_base, cos_val, sin_val );
+		const float a = __half2float( s_a[i] ), b = __half2float( s_a[i + half_rot] );
+		outv = tid < half_rot ? __float2half_rn( a * cos_val - b * sin_val ) : __float2half_rn( a * sin_val + b * cos_val );
+	}
+	a_ptr[tid] = outv;
+	if ( is_q ) return;
+	v_ptr[tid] = s_b[tid];
+	__syncthreads();   // the rotary reads of s_a are done
+	s_a[tid] = outv;
+	__syncthreads();
+	const int total_elems = num_kv_heads * head_dim, pos = rows->pos[m];
+	const size_t row0 = static_cast<size_t>( rows->slot[m] ) * slot_stride + ( static_cast<size_t>( layer_idx ) * max_seq + ( kv.ring > 0 ? pos % kv.ring : pos ) ) * total_elems +
+		static_cast<size_t>( h ) * head_dim;
+	if ( tid < head_dim / kv_unit<KQ>() ) kv_store_unit<KQ>( kv.k, kv.ks, row0 + static_cast<size_t>( tid ) * kv_unit<KQ>(), s_a + tid * kv_unit<KQ>() );
+	if ( tid < head_dim / kv_unit<VQ>() ) kv_store_unit<VQ>( kv.v, kv.vs, row0 + static_cast<size_t>( tid ) * kv_unit<VQ>(), s_b + tid * kv_unit<VQ>() );
+}
+
 } // namespace
 
 void Attention::store_kv_cache(
@@ -1548,6 +1604,18 @@ void Attention::forward_sparse(
 void Attention::norm_rope_store( const pod::KVRef& kv, pod::TensorView& q, pod::TensorView& k, pod::TensorView& v, const pod::TensorView& q_norm,
 	const pod::TensorView& k_norm, float eps, int num_q_heads, int num_kv_heads, int head_dim, int rot_dim, int rot_pairs, float freq_base,
 	size_t slot_stride, int layer_idx, const pod::BatchRows* d_rows, int count, int max_seq, backend::stream_t stream ) {
+	// one launch (norm_rope_store_kernel, bit-identical) where its block holds a head
+	if ( head_dim <= 512 && head_dim % 64 == 0 && rot_dim <= head_dim && ( kv.ring == 0 || kv.ring == max_seq ) &&
+		( num_kv_heads == 0 || k.data != v.data ) ) {
+		const int count_rows = ( q.ndim >= 2 && q.shape[0] > 0 ) ? q.shape[0] : 1;
+		(void) count;
+		#define LAUNCH_NRS() norm_rope_store_kernel<KQV_, VQV_><<<dim3( num_q_heads + num_kv_heads, count_rows ), dim3( head_dim ), 0, stream>>>( \
+			q.ptr<half>(), num_kv_heads > 0 ? k.ptr<half>() : nullptr, num_kv_heads > 0 ? v.ptr<half>() : nullptr, q_norm.ptr<const half>(), k_norm.ptr<const half>(), eps, num_q_heads, \
+			num_kv_heads, head_dim, rot_dim, rot_pairs, freq_base, kv, slot_stride, layer_idx, d_rows, max_seq )
+		KV_DISPATCH( KQV_, VQV_, LAUNCH_NRS() )
+		#undef LAUNCH_NRS
+		return;
+	}
 	RMSNorm::forward_heads( q, q_norm, num_q_heads, head_dim, eps, 0.0f, stream );
 	if ( num_kv_heads > 0 ) {
 		RMSNorm::forward_heads( k, k_norm, num_kv_heads, head_dim, eps, 0.0f, stream );
