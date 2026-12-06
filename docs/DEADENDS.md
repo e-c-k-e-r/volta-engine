@@ -108,6 +108,18 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
 * **DeepSeek-V4.1's shared expert on a side stream at verify rows:** the 1-row step gains 3.3% (16.56 -> 16.02 ms), but from 2 rows on the
   routed experts fill the GPU and the side stream only competes (2 rows +1.2%, 4 rows +2.4%, 8 rows +1.5%, 16 rows level); it runs beside them
   only in one-row steps.
+* **Flash-Next decode attention one block a KV head** (the 6 query heads of a rank reading each selected key row once, the list in up to 64
+  chunks; test_sparse_attn at 4, 6 and 8 heads a KV head): level at 32K context (1 row 9.38 / 9.37 ms), slower at verify rows (32K: 8 rows
+  +0.8%, 16 rows +1.7%) and at short context (+1-2%). The per-head kernel's 33 us a layer at 32K in an nsys profile was the profiler's cost on
+  small kernels, not the attention's.
+* **Qwen4-35B-A3B's shared expert cut over the ranks** (as GLM's and DeepSeek's; NVFP4 slices of 128 columns): 1-row step 6.28 -> 6.42 ms,
+  8 rows 10.09 -> 10.27. Rank 0's whole shared expert on its side stream is already hidden: skipping it outright leaves the step at 6.33 / 10.09.
+  The other ranks' all-reduce wait in a profile is mostly the first all-reduce of a forward (rank 0 samples the previous token first).
+* **INT8 gated-residual weights for Flash-Next and Qwen4-35B-A3B decode** (down and up matrices with a scale per 128 values, the decode kernels
+  converting them; test_gr_decode): a 1-row mix 30.1 -> 23.6 us at Flash-Next's width (about 6% of the step), 8 rows -11%, 16 rows +5%; but KL
+  against the FP16 weights 0.019 on Flash-Next and 0.015 on Qwen4-35B-A3B (16K tokens), 3.5-5x the 0.0043 of a summation-order change (a scale
+  per row: 0.024 / 0.015). The BF16 originals repacked losslessly (sign and mantissa bytes, a 4-bit exponent offset from a per-16 base: 12.5
+  bits) would save 22% of the bytes, about 2% of a step.
 * **Qwen4-35B-A3B verify blocks (2-16 rows), 2026-12-05.** After the gated residual's split-K gate was opened to its width (d5dd1c1):
   - The router's 16-rows-a-block logits kernel for 2-16 rows: level or slower (bench_router Q4=1: 16 rows 19.1 against 17.2 us a layer; Flash-Next
     21.2 against 19.5). The router weights (1-2 MB a layer) stay in L2, so the per-row re-reads cost little.

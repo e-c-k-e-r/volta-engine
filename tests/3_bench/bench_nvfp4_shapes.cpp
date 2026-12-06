@@ -1,5 +1,5 @@
 // NVFP4 skinny GEMV at expert / dense decode shapes: time per call over distinct weight sets (cold L2) in graph replay, and the GB/s of packed weights + scales.
-//   BENCH_FP16=1 also times the plain FP16 GEMV (LinearPlainGEMV) on the same shapes, M = 1 / 4 / 8 / 256
+//   BENCH_FP16=1 also times the plain FP16 GEMV (LinearPlainGEMV) on the same shapes, M = 1 / 4 / 8 / 256; BENCH_M=1,4,8,16 sets the NVFP4 row counts
 //   bench_nvfp4_shapes [K N ...]   default: the Flash-Next expert shapes (gate / up 2560 -> 640, down 640 -> 2560) and two dense ones
 #include "engine/config.h"
 #include "engine/core/tensor.h"
@@ -36,7 +36,16 @@ int main( int argc, char** argv ) {
 			CUDA_CHECK( cudaMemsetAsync( codes[s].data, 0x44, static_cast<size_t>( N ) * K / 2, stream ) );
 			CUDA_CHECK( cudaMemsetAsync( scales[s].data, 0x38, static_cast<size_t>( N ) * K / 16, stream ) );
 		}
-		for ( int m : { 1, 4, 8 } ) {
+		std::vector<int> rows_list = { 1, 4, 8 };   // BENCH_M=1,4,8,16: the row counts to time
+		if ( const char* e = std::getenv( "BENCH_M" ) ) {
+			rows_list.clear();
+			for ( const char* c = e; *c; ) {
+				rows_list.push_back( std::atoi( c ) );
+				while ( *c && *c != ',' ) ++c;
+				if ( *c == ',' ) ++c;
+			}
+		}
+		for ( int m : rows_list ) {
 			int xs[2] = { m, K }, os[2] = { m, N };
 			pod::TensorView x = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, xs, 2 );
 			pod::TensorView o = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, os, 2 );
@@ -61,7 +70,7 @@ int main( int argc, char** argv ) {
 			CUDA_CHECK( cudaEventElapsedTime( &ms, e0, e1 ) );
 			const double us = 1000.0 * ms / iters / SETS;
 			const double bytes = static_cast<double>( N ) * K / 2 + static_cast<double>( N ) * K / 16;
-			std::printf( "K %5d N %5d M %d: %6.2f us per call, %6.1f GB/s (packed %.2f MB)\n", K, N, m, us, bytes / ( us * 1e-6 ) / 1e9, bytes / 1e6 );
+			std::printf( "K %5d N %5d M %2d: %6.2f us per call, %6.1f GB/s (packed %.2f MB)\n", K, N, m, us, bytes / ( us * 1e-6 ) / 1e9, bytes / 1e6 );
 		}
 		if ( std::getenv( "BENCH_FP16" ) ) {
 			// Plain FP16 GEMV on the same shape: weights as dense [N, K] halves, 2 GB budget of distinct copies

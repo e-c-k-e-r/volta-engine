@@ -271,66 +271,96 @@ __device__ __forceinline__ unsigned score_key( half s ) {
 // Block of 1024 threads: radix select of the K best of n entries by key (two 8-bit passes), ties at the threshold taken in entry order.
 // get( i ) gives entry i's (key, id). s_sel[0 .. K): the ids, strictly better entries first, then the ties, each in entry order; s_key
 // (when set) their keys. n > K
+// The largest bin b >= 1 whose count, added to the counts of the bins above it, reaches need (else b = 0), and the count above it: warp 0,
+// eight bins a lane from the top (the serial scan's result)
+__device__ __forceinline__ void hist_cut( const int* hist, int need, int* s_b, int* s_above ) {
+	const int lane = threadIdx.x & 31;
+	int c[8], sum = 0;
+	#pragma unroll
+	for ( int j = 0; j < 8; ++j ) { c[j] = hist[255 - lane * 8 - j]; sum += c[j]; }
+	int above = sum;   // exclusive prefix over the lanes before (higher bins)
+	#pragma unroll
+	for ( int o = 1; o < 32; o <<= 1 ) {
+		const int v = __shfl_up_sync( 0xffffffffu, above, o );
+		if ( lane >= o ) above += v;
+	}
+	above -= sum;
+	int hit = -1, hit_above = 0, cum = above;
+	#pragma unroll
+	for ( int j = 0; j < 8; ++j ) {
+		const int b = 255 - lane * 8 - j;
+		if ( hit < 0 && b > 0 && cum + c[j] >= need ) { hit = b; hit_above = cum; }
+		cum += c[j];
+	}
+	const unsigned any = __ballot_sync( 0xffffffffu, hit >= 0 );
+	if ( any == 0u ) {
+		if ( lane == 31 ) { *s_b = 0; *s_above = cum - c[7]; }   // every bin from 255 down to 1
+	}
+	else if ( lane == __ffs( any ) - 1 ) { *s_b = hit; *s_above = hit_above; }
+}
+
+// Block of 1024 threads: radix select of the K best of n entries by key (two 8-bit passes), ties at the threshold taken in entry order.
+// get( i ) gives entry i's (key, id). s_sel[0 .. K): the ids, strictly better entries first, then the ties, each in entry order; s_key
+// (when set) their keys. n > K. The histograms add one atomic per distinct bin of a warp (scores cluster in a few bins), the cuts are a warp
+// scan, and the compaction carries its running counts in registers
 template <typename Get>
 __device__ void select_top( int n, int K, Get get, int* s_sel, unsigned short* s_key ) {
 	__shared__ int hist[256];
-	__shared__ int s_b1, s_above1, s_thr, s_need_eq, s_wsum[32], s_carry_gt, s_carry_eq;
-	const int t = threadIdx.x;
+	__shared__ int s_b1, s_above1, s_b2, s_above2, s_wsum[2][32];
+	const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
 	if ( t < 256 ) hist[t] = 0;
 	__syncthreads();
-	for ( int i = t; i < n; i += 1024 ) atomicAdd( &hist[get( i ).x >> 8], 1 );
-	__syncthreads();
-	if ( t == 0 ) {
-		int cum = 0, b = 255;
-		for ( ; b > 0; --b ) {
-			if ( cum + hist[b] >= K ) break;
-			cum += hist[b];
-		}
-		s_b1 = b;
-		s_above1 = cum;
+	for ( int i = t; i < n; i += 1024 ) {
+		const unsigned b = get( i ).x >> 8;
+		const unsigned peers = __match_any_sync( __activemask(), b );
+		if ( lane == __ffs( peers ) - 1 ) atomicAdd( &hist[b], __popc( peers ) );
 	}
+	__syncthreads();
+	if ( warp == 0 ) hist_cut( hist, K, &s_b1, &s_above1 );
+	__syncthreads();
+	const unsigned b1 = static_cast<unsigned>( s_b1 );
+	const int above1 = s_above1;
 	__syncthreads();
 	if ( t < 256 ) hist[t] = 0;
 	__syncthreads();
 	for ( int i = t; i < n; i += 1024 ) {
 		const unsigned key = get( i ).x;
-		if ( ( key >> 8 ) == static_cast<unsigned>( s_b1 ) ) atomicAdd( &hist[key & 255u], 1 );
-	}
-	__syncthreads();
-	if ( t == 0 ) {
-		const int rem = K - s_above1;
-		int cum = 0, b = 255;
-		for ( ; b > 0; --b ) {
-			if ( cum + hist[b] >= rem ) break;
-			cum += hist[b];
+		const bool in = ( key >> 8 ) == b1;
+		const unsigned m_in = __ballot_sync( __activemask(), in );
+		if ( in ) {
+			const unsigned peers = __match_any_sync( m_in, key & 255u );
+			if ( lane == __ffs( peers ) - 1 ) atomicAdd( &hist[key & 255u], __popc( peers ) );
 		}
-		s_thr = ( s_b1 << 8 ) | b;
-		s_need_eq = rem - cum; // pools tied at the threshold that still fit
-		s_carry_gt = 0;
-		s_carry_eq = 0;
 	}
 	__syncthreads();
-	const unsigned thr = static_cast<unsigned>( s_thr );
-	const int need_eq = s_need_eq;
+	const int rem = K - above1;
+	if ( warp == 0 ) hist_cut( hist, rem, &s_b2, &s_above2 );
+	__syncthreads();
+	const unsigned thr = ( b1 << 8 ) | static_cast<unsigned>( s_b2 );
+	const int need_eq = rem - s_above2;   // entries tied at the threshold that still fit
 	const int total_gt = K - need_eq;
-	// Compaction in entry order: strictly better entries first-come into [0, total_gt), ties into [total_gt, K)
-	for ( int base = 0; base < n; base += 1024 ) {
+	// Compaction in entry order: strictly better entries first-come into [0, total_gt), ties into [total_gt, K). A warp's count of each is
+	// packed as gt | eq << 16 (at most 1024 a pass)
+	int carry_gt = 0, carry_eq = 0;
+	for ( int base = 0, pass = 0; base < n; base += 1024, pass ^= 1 ) {
 		const int i = base + t;
 		uint2 e = make_uint2( 0u, 0u );
 		if ( i < n ) e = get( i );
 		const unsigned key = e.x;
 		const bool gt = i < n && key > thr, eq = i < n && key == thr;
-		const unsigned lane_mask = ( 1u << ( t & 31 ) ) - 1u;
+		const unsigned lane_mask = ( 1u << lane ) - 1u;
 		const unsigned bg = __ballot_sync( 0xffffffff, gt ), be = __ballot_sync( 0xffffffff, eq );
-		if ( ( t & 31 ) == 0 ) s_wsum[t >> 5] = __popc( bg ) | ( __popc( be ) << 16 );
+		if ( lane == 0 ) s_wsum[pass][warp] = __popc( bg ) | ( __popc( be ) << 16 );
 		__syncthreads();
-		int wg = 0, we = 0;
-		for ( int w2 = 0; w2 < ( t >> 5 ); ++w2 ) {
-			wg += s_wsum[w2] & 0xFFFF;
-			we += s_wsum[w2] >> 16;
+		const int w = s_wsum[pass][lane];
+		int before = lane < warp ? w : 0, all = w;
+		#pragma unroll
+		for ( int o = 16; o > 0; o >>= 1 ) {
+			before += __shfl_xor_sync( 0xffffffffu, before, o );
+			all += __shfl_xor_sync( 0xffffffffu, all, o );
 		}
-		const int pos_gt = s_carry_gt + wg + __popc( bg & lane_mask );
-		const int pos_eq = s_carry_eq + we + __popc( be & lane_mask );
+		const int pos_gt = carry_gt + ( before & 0xFFFF ) + __popc( bg & lane_mask );
+		const int pos_eq = carry_eq + ( before >> 16 ) + __popc( be & lane_mask );
 		if ( gt && pos_gt < total_gt ) {
 			s_sel[pos_gt] = static_cast<int>( e.y );
 			if ( s_key ) s_key[pos_gt] = static_cast<unsigned short>( key );
@@ -339,17 +369,9 @@ __device__ void select_top( int n, int K, Get get, int* s_sel, unsigned short* s
 			s_sel[total_gt + pos_eq] = static_cast<int>( e.y );
 			if ( s_key ) s_key[total_gt + pos_eq] = static_cast<unsigned short>( key );
 		}
-		__syncthreads();
-		if ( t == 0 ) {
-			int tg = 0, te = 0;
-			for ( int w2 = 0; w2 < 32; ++w2 ) {
-				tg += s_wsum[w2] & 0xFFFF;
-				te += s_wsum[w2] >> 16;
-			}
-			s_carry_gt += tg;
-			s_carry_eq += te;
-		}
-		__syncthreads();
+		carry_gt += all & 0xFFFF;
+		carry_eq += all >> 16;
+		if ( carry_gt >= total_gt && carry_eq >= need_eq ) break;   // every slot filled (the same for every thread)
 	}
 }
 
