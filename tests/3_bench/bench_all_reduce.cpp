@@ -28,10 +28,13 @@ int main( int argc, char** argv ) {
 	engine::comm::init_4gpu_mesh( rings, staging_ptrs, flag_ptrs, engine::comm::kMeshStagingBytes );
 
 	// BENCH_AR: rms (the default: all_reduce_rms_norm, hidden 5120), plain (all_reduce, 5120), hc (all_reduce_hc_apply, 4096 x 4 streams),
-	// gated (all_reduce_gated_norm, 2560 x 4 streams), normed (all_reduce_normed_add, 5376); BENCH_ROWS rows (1)
+	// gated (all_reduce_gated_norm, 2560 x 4 streams), normed (all_reduce_normed_add, 5376); rs / ag / rsag (reduce_scatter_rows, all_gather_rows of
+	// the rows' FP16, both one after the other: the row-owned prefill sites, hidden 2048, a quarter of the rows a rank); BENCH_ROWS rows (1)
 	const std::string mode = std::getenv( "BENCH_AR" ) ? std::getenv( "BENCH_AR" ) : "rms";
 	const int rows = std::getenv( "BENCH_ROWS" ) ? std::atoi( std::getenv( "BENCH_ROWS" ) ) : 1;
-	const int hidden_size = mode == "hc" ? 4096 : mode == "gated" ? 2560 : mode == "normed" ? 5376 : 5120;
+	const bool rows_mode = mode == "rs" || mode == "ag" || mode == "rsag";
+	const int hidden_size = mode == "hc" ? 4096 : mode == "gated" ? 2560 : mode == "normed" ? 5376 : rows_mode ? 2048 : 5120;
+	const int per = ( rows + 3 ) / 4;
 	const size_t numel = static_cast<size_t>( rows ) * hidden_size;
 	const size_t bytes = numel * sizeof( half );
 
@@ -84,6 +87,10 @@ int main( int argc, char** argv ) {
 	const int iters = 500;
 	auto op = [&]( int d, cudaStream_t s ) {
 		if ( mode == "plain" ) rings[d].all_reduce( tv_x[d], s );
+		else if ( rows_mode ) {
+			if ( mode != "ag" ) rings[d].reduce_scatter_rows( tv_x[d], per, s );
+			if ( mode != "rs" ) rings[d].all_gather_rows( tv_x[d].data, static_cast<size_t>( hidden_size ) * sizeof( half ), rows, per, s );
+		}
 		else if ( mode == "hc" ) rings[d].all_reduce_hc_apply( tv_x[d], d_streams[d], d_mix[d], d_mix[d] + 4 * rows, s );
 		else if ( mode == "gated" ) rings[d].all_reduce_gated_norm( tv_x[d], d_streams[d], d_mix[d], static_cast<const engine::backend::half_t*>( d_w[d] ),
 			d_streams[d] + static_cast<size_t>( rows ) * 4 * hidden_size, 4, 1e-6f, s );

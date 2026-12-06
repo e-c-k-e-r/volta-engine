@@ -201,7 +201,7 @@ profiled with ncu; the model benches run all ranks.
 | `bench_sparse_head [model dir]` | one rank's real Flash-Next head shard (EXL3, 6 bits) through `Linear::forward` for 1 to 4 draft rows against an FP16 GEMV over a 4K to 32K column vocabulary subset (what the sparse drafter head saves per draft step; one GPU) |
 | `bench_shapes` | GEMV against GEMM time per Qwen TP4 per-rank shape (GPU 0, random trellis data) |
 | `bench_expert_heat` | GLM routed-expert skew: the share of a prompt's routes a resident subset of each layer's experts would serve, from its own or the other prompts' counts |
-| `bench_all_reduce` | the engine's own all-reduce kernels, time per call: `BENCH_AR=rms` (the default, with the residual and RMSNorm), `plain`, `hc` (the hyper-connection post-step), `gated` (Flash-Next's gated add and norm), `normed` (Gemma 4's normed add); `BENCH_ROWS` rows |
+| `bench_all_reduce` | the engine's own all-reduce kernels, time per call: `BENCH_AR=rms` (the default, with the residual and RMSNorm), `plain`, `hc` (the hyper-connection post-step), `gated` (Flash-Next's gated add and norm), `normed` (Gemma 4's normed add), `rs` / `ag` / `rsag` (the row-owned prefill's reduce-scatter and all-gather by row, hidden 2048); `BENCH_ROWS` rows |
 | `bench_allreduce` (NCCL builds) | NCCL all-reduce of an activation-sized FP16 tensor next to the sequence-parallel alternative (the H3 transformer) |
 | `bench_hop [src gpu] [dst gpu] [repeats]` | the hop between two GPUs by message size: a direct peer copy and a bounce through pinned host memory, as the latency of one synchronized copy and as pipelined bandwidth |
 | `p2p_check [MB] [repeats]` | peer-to-peer copy integrity and bandwidth between every GPU pair |

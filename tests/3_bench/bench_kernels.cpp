@@ -33,6 +33,7 @@ const Shape kShapes[] = {
 	{ "27B q+gate", 5120, 3072 }, { "27B gdn qkv", 5120, 2560 }, { "27B o", 1536, 5120 }, { "27B mlp gate/up", 5120, 4352 }, { "27B mlp down", 4352, 5120 },
 	{ "27B lm_head/4", 5120, 62080 },
 	{ "flash attn/gdn in", 2560, 4096 }, { "flash out", 4096, 2560 }, { "flash shared gate/up", 2560, 1024 }, { "flash lm_head/4", 2560, 62080 },
+	{ "qwen4 qkv/q", 2048, 2048 }, { "qwen4 z", 2048, 1024 }, { "qwen4 out/o", 1024, 2048 }, { "qwen4 shared gate/up", 2048, 512 }, { "qwen4 shared down", 512, 2048 },
 	{ "glm kda in", 4096, 6144 }, { "glm k4096 n4096", 4096, 4096 }, { "glm k4096 n2048", 4096, 2048 }, { "glm k2048 n4096", 2048, 4096 },
 	{ "drafter gate/up", 5120, 17408 }, { "drafter down", 17408, 5120 },
 	{ "ds wq_a", 5120, 1280 }, { "ds wkv", 5120, 512 }, { "ds wq_b", 1280, 8192 }, { "ds wo_a group", 4096, 1024 }, { "ds wo_b", 2048, 5120 },
