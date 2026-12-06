@@ -407,7 +407,6 @@ void index_score_tc_kernel( const half* __restrict__ q, const half* __restrict__
 		if ( live[i] ) nmax = max( nmax, n[i] );
 	}
 	if ( !live[0] && !live[1] ) return;
-	const int span_end = min( span0 + IDX_TC_SPAN, nmax );
 	__shared__ __align__( 32 ) half sq[2][NH * IDX_TC_LD];
 	__shared__ __align__( 32 ) half kt[IDX_TC_KEYS * IDX_TC_LD];
 	__shared__ __align__( 32 ) float sl[8][16 * 16];
@@ -440,9 +439,19 @@ void index_score_tc_kernel( const half* __restrict__ q, const half* __restrict__
 		const int i = tid / NH, h = tid % NH;
 		ws[i][h] = live[i] ? __half2float( w[static_cast<size_t>( row0 + lr0 + i ) * NH + h] ) * rsqrtf( static_cast<float>( D ) * NH ) : 0.0f;
 	}
-	const int kslot = rows->slot[row0 + lr0];   // both rows are of one slot
 	const int ri = warp >> 2, nt = ( warp >> 1 ) & 1, slab = warp & 1;
-	for ( int t0 = span0; t0 < span_end; t0 += IDX_TC_KEYS ) {
+	// a decode block can pair rows of two slots: then each row walks its own slot's keys in turn (one group a row), the other row dead
+	const bool split = live[0] && live[1] && rows->slot[row0 + lr0] != rows->slot[row0 + lr0 + 1];
+	const bool live_all[2] = { live[0], live[1] };
+	for ( int g = 0; g < ( split ? 2 : 1 ); ++g ) {
+	if ( split ) {
+		live[0] = g == 0 && live_all[0];
+		live[1] = g == 1 && live_all[1];
+	}
+	const int kslot = rows->slot[row0 + lr0 + ( split ? g : ( live[0] ? 0 : 1 ) )];
+	const int gmax = split ? n[g] : nmax;
+	const int gend = min( span0 + IDX_TC_SPAN, gmax );
+	for ( int t0 = span0; t0 < gend; t0 += IDX_TC_KEYS ) {
 		if ( cand != nullptr ) {   // after the candidate source: a tile whose blocks were all dropped is never read
 			bool any = false;
 			#pragma unroll
@@ -457,7 +466,7 @@ void index_score_tc_kernel( const half* __restrict__ q, const half* __restrict__
 		for ( int i = tid; i < IDX_TC_KEYS * D / 8; i += 256 ) {
 			const int k = i / ( D / 8 ), c = i % ( D / 8 );
 			const int t = t0 + k;
-			*reinterpret_cast<uint4*>( kt + k * IDX_TC_LD + 8 * c ) = t < nmax ? idx_dims8( idx_k + idx_pool.row( kslot, t ) * DSV4::IDX_ROW, c ) : make_uint4( 0, 0, 0, 0 );
+			*reinterpret_cast<uint4*>( kt + k * IDX_TC_LD + 8 * c ) = t < gmax ? idx_dims8( idx_k + idx_pool.row( kslot, t ) * DSV4::IDX_ROW, c ) : make_uint4( 0, 0, 0, 0 );
 		}
 		__syncthreads();
 		wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
@@ -485,6 +494,7 @@ void index_score_tc_kernel( const half* __restrict__ q, const half* __restrict__
 			if ( live[i] && t < n[i] ) scores[static_cast<size_t>( lr0 + i ) * cap + t] = v;
 		}
 	}
+	}
 }
 
 __device__ __forceinline__ uint32_t f2key( float f ) {
@@ -492,12 +502,14 @@ __device__ __forceinline__ uint32_t f2key( float f ) {
 	return ( u & 0x80000000u ) ? ~u : ( u | 0x80000000u );
 }
 
-// The k-th largest key among keys(i), i < n, by an 8-bit MSB-first radix select (1024 threads). Returns the key and, in *above, how many keys exceed it
+// The k-th largest key among keys(i), i < n, by an 8-bit MSB-first radix select (1024 threads). Returns the key and, in *above, how many keys exceed it.
+// The histograms add one atomic per distinct bin of a warp (the keys' high bytes cluster), and warp 0 finds each pass's bin with a scan
 template <typename KeyFn>
 __device__ uint32_t radix_kth( int n, int k, KeyFn key, int* above ) {
 	__shared__ int hist[256];
 	__shared__ uint32_t s_prefix;
 	__shared__ int s_need;
+	const int lane = threadIdx.x & 31;
 	if ( threadIdx.x == 0 ) { s_prefix = 0; s_need = k; }
 	uint32_t mask = 0;
 	for ( int shift = 24; shift >= 0; shift -= 8 ) {
@@ -506,16 +518,38 @@ __device__ uint32_t radix_kth( int n, int k, KeyFn key, int* above ) {
 		const uint32_t prefix = s_prefix;
 		for ( int i = threadIdx.x; i < n; i += blockDim.x ) {
 			const uint32_t kv = key( i );
-			if ( ( kv & mask ) == prefix ) atomicAdd( &hist[( kv >> shift ) & 0xff], 1 );
+			const bool in = ( kv & mask ) == prefix;
+			const unsigned m_in = __ballot_sync( __activemask(), in );
+			if ( in ) {
+				const unsigned b = ( kv >> shift ) & 0xffu;
+				const unsigned peers = __match_any_sync( m_in, b );
+				if ( lane == __ffs( peers ) - 1 ) atomicAdd( &hist[b], __popc( peers ) );
+			}
 		}
 		__syncthreads();
-		if ( threadIdx.x == 0 ) {
-			int need = s_need;
-			for ( int b = 255; b >= 0; --b ) {
-				if ( hist[b] >= need ) { s_prefix = prefix | ( static_cast<uint32_t>( b ) << shift ); break; }
-				need -= hist[b];
+		if ( threadIdx.x < 32 ) {
+			// the largest bin b whose count, with the counts of the bins above it, reaches need (the serial scan from 255 down)
+			const int need = s_need;
+			int c[8], sum = 0;
+			#pragma unroll
+			for ( int j = 0; j < 8; ++j ) { c[j] = hist[255 - lane * 8 - j]; sum += c[j]; }
+			int incl = sum;
+			#pragma unroll
+			for ( int o = 1; o < 32; o <<= 1 ) {
+				const int y = __shfl_up_sync( 0xffffffffu, incl, o );
+				if ( lane >= o ) incl += y;
 			}
-			s_need = need;
+			int cum = incl - sum, hit = -1, hit_cum = 0;
+			#pragma unroll
+			for ( int j = 0; j < 8; ++j ) {
+				if ( hit < 0 && cum + c[j] >= need ) { hit = 255 - lane * 8 - j; hit_cum = cum; }
+				cum += c[j];
+			}
+			const unsigned any = __ballot_sync( 0xffffffffu, hit >= 0 );
+			if ( lane == __ffs( any ) - 1 ) {
+				s_prefix = prefix | ( static_cast<uint32_t>( hit ) << shift );
+				s_need = need - hit_cum;
+			}
 		}
 		__syncthreads();
 		mask |= 0xffu << shift;
@@ -605,21 +639,23 @@ void index_select_kernel( float* __restrict__ scores, uint8_t* __restrict__ cand
 	int above = 0;
 	const uint32_t th = radix_kth( n, DSV4::TOPK, ekey, &above );
 	// the selection in ascending entry order, ties at the threshold to the lowest entries: the same list every run, so the attention sums
-	// over it in the same order
-	int cnt = 0, ties_seen = 0;
+	// over it in the same order. One scan a pass of the packed counts (better | tie << 16): an entry's place is the better entries before it
+	// plus its ties before it up to the ties' quota
+	const int quota = DSV4::TOPK - above;
+	int gt_seen = 0, ties_seen = 0;
 	for ( int i0 = 0; i0 < n; i0 += blockDim.x ) {
 		const int i = i0 + threadIdx.x;
 		const uint32_t k = i < n ? ekey( i ) : 0u;
-		const int tie = k != 0u && k == th;
-		int tie_total, keep_total;
-		const int rank = ties_seen + block_excl_scan( tie, &tie_total );
-		const int keep = k != 0u && ( k > th || ( tie && rank < DSV4::TOPK - above ) );
-		const int at = cnt + block_excl_scan( keep, &keep_total );
-		if ( keep ) out[at] = i;
-		cnt += keep_total;
-		ties_seen += tie_total;
+		const int gt = k != 0u && k > th, tie = k != 0u && k == th;
+		int total;
+		const int before = block_excl_scan( gt | ( tie << 16 ), &total );
+		const int gt_before = gt_seen + ( before & 0xffff ), tie_before = ties_seen + ( before >> 16 );
+		if ( gt || ( tie && tie_before < quota ) ) out[gt_before + min( tie_before, quota )] = i;
+		gt_seen += total & 0xffff;
+		ties_seen += total >> 16;
+		if ( gt_seen >= above && ties_seen >= quota ) break;   // every place filled (the same in every thread)
 	}
-	if ( threadIdx.x == 0 ) nsel[r] = cnt;
+	if ( threadIdx.x == 0 ) nsel[r] = above + min( ties_seen, quota );
 }
 
 // ---- attention ----------------------------------------------------------------------------------------------------------------------------
@@ -1627,8 +1663,9 @@ void DSV4::index_key_store( const half* kraw, const half* knorm_w, uint8_t* idx_
 
 void DSV4::indexer( const half* q, const half* w, const uint8_t* idx_k, float* scores, uint8_t* cand, int* sel, int* nsel, const float* rope_f, int ratio, int cap,
 	int cand_mode, int cand_blocks, int cand_block, int rows, const pod::BatchRows* d_rows, DSPool idx_pool, bool tensor_cores, cudaStream_t stream ) {
-	// the tensor-core scorer pairs consecutive rows of one slot: prefill chunks (decode blocks may mix slots and are a few rows anyway)
-	const bool tc = tensor_cores && rows > pod::MAX_BATCH;
+	// the tensor-core scorer pairs consecutive rows (two rows of different slots take turns in their block): every row count, so decode, verify
+	// and prefill rows sum their scores in one order
+	const bool tc = tensor_cores;
 	// blocks of SCORE_ROWS rows share the score buffer
 	for ( int row0 = 0; row0 < rows; row0 += SCORE_ROWS ) {
 		const int nr = rows - row0 < SCORE_ROWS ? rows - row0 : SCORE_ROWS;

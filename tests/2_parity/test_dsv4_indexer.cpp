@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <set>
+#include <cstring>
 #include <vector>
 
 using engine::modules::DSV4;
@@ -19,7 +20,7 @@ using engine::modules::DSPool;
 static uint32_t g_seed = 12345u;
 static float rnd() { g_seed = g_seed * 1664525u + 1013904223u; return ( ( g_seed >> 8 ) / 16777216.0f ) * 2.0f - 1.0f; }
 
-struct Case { int ratio, p0, R, mode; };
+struct Case { int ratio, p0, R, mode, mixed = 0; };   // mixed: rows alternate over two slots (each 32768 keys of its own)
 
 int main() {
 	setvbuf( stdout, nullptr, _IOLBF, 0 );
@@ -64,15 +65,24 @@ int main() {
 	cudaEventCreate( &e0 );
 	cudaEventCreate( &e1 );
 
-	const Case cases[] = { { 1, 5000, 200, 1 }, { 1, 5000, 200, 2 }, { 2, 9000, 200, 1 }, { 1, 400, 250, 1 }, { 1, 7001, 129, 2 }, { 2, 1100, 300, 2 }, { 1, 60000, 64, 1 }, { 1, 60000, 64, 2 }, { 2, 60000, 128, 1 } };
+	// decode and verify sizes too (1, 2, 6 rows: the tensor-core scorer at every row count), and blocks whose rows alternate over two slots
+	const Case cases[] = { { 1, 5000, 200, 1 }, { 1, 5000, 200, 2 }, { 2, 9000, 200, 1 }, { 1, 400, 250, 1 }, { 1, 7001, 129, 2 }, { 2, 1100, 300, 2 }, { 1, 60000, 64, 1 }, { 1, 60000, 64, 2 }, { 2, 60000, 128, 1 },
+		{ 1, 60000, 1, 1 }, { 1, 60000, 2, 2 }, { 2, 60000, 6, 1 }, { 1, 20000, 6, 1, 1 }, { 1, 20000, 5, 2, 1 } };
 	int failures = 0;
 	for ( const Case& c : cases ) {
 		pod::BatchRows rows = pod::BatchRows::causal( c.R, c.p0, 0 );
+		DSPool pool{};
+		if ( c.mixed ) {
+			int sl[pod::MAX_BATCH], ps[pod::MAX_BATCH];
+			for ( int r = 0; r < c.R; ++r ) { sl[r] = ( r * 5 / 3 ) & 1; ps[r] = c.p0 + r; }
+			rows = pod::BatchRows::batched( c.R, sl, ps );
+			pool.slot_rows = 32768;
+		}
 		CUDA_CHECK( cudaMemcpy( d_rows, &rows, rows.upload_bytes(), cudaMemcpyHostToDevice ) );
 		const size_t cand_bytes = static_cast<size_t>( RMAX ) * ( cap / cand_block );
 		// the candidate mask for mode 2: from a scalar mode-1 pass (both variants then use the same one)
 		CUDA_CHECK( cudaMemset( d_cand[0], 0, cand_bytes ) );
-		DSV4::indexer( d_q, d_w, d_k, d_scores[0], d_cand[0], d_sel[0], d_nsel[0], d_rope, c.ratio, cap, 1, cand_blocks, cand_block, c.R, d_rows, DSPool{}, false, nullptr );
+		DSV4::indexer( d_q, d_w, d_k, d_scores[0], d_cand[0], d_sel[0], d_nsel[0], d_rope, c.ratio, cap, 1, cand_blocks, cand_block, c.R, d_rows, pool, false, nullptr );
 		CUDA_CHECK( cudaDeviceSynchronize() );
 		std::vector<uint8_t> h_cand( cand_bytes );
 		CUDA_CHECK( cudaMemcpy( h_cand.data(), d_cand[0], cand_bytes, cudaMemcpyDeviceToHost ) );
@@ -85,7 +95,7 @@ int main() {
 			else CUDA_CHECK( cudaMemset( d_cand[v], 0, cand_bytes ) );
 			for ( int rep = 0; rep < 4; ++rep ) {   // rep 0 warms up (and leaves the results), the rest are timed
 				if ( rep == 1 ) cudaEventRecord( e0 );
-				DSV4::indexer( d_q, d_w, d_k, d_scores[v], d_cand[v], d_sel[v], d_nsel[v], d_rope, c.ratio, cap, c.mode, cand_blocks, cand_block, c.R, d_rows, DSPool{}, v == 1, nullptr );
+				DSV4::indexer( d_q, d_w, d_k, d_scores[v], d_cand[v], d_sel[v], d_nsel[v], d_rope, c.ratio, cap, c.mode, cand_blocks, cand_block, c.R, d_rows, pool, v == 1, nullptr );
 			}
 			cudaEventRecord( e1 );
 			CUDA_CHECK( cudaEventSynchronize( e1 ) );
@@ -133,10 +143,35 @@ int main() {
 				++compared;
 			}
 		}
-		const bool ok = count_bad == 0 && worst <= 3 && max_rel < 1e-3;
+		// the selection itself, exactly, against a host top-k over the same scores (rows of the last score block): the TOPK largest keys, ties at
+		// the cut to the lowest entries, in ascending entry order; in mode 2 only the candidate blocks' entries
+		int sel_exact_bad = 0;
+		for ( int v = 0; v < 2; ++v ) {
+			const std::vector<float>& sv = v == 0 ? s0 : s1;
+			for ( int lr = 0; lr < c.R - last0; ++lr ) {
+				const int r = last0 + lr, n = ( c.p0 + r + 1 ) / c.ratio;
+				if ( n <= DSV4::TOPK ) continue;
+				std::vector<std::pair<uint32_t, int>> keys;
+				for ( int t = 0; t < n; ++t ) {
+					if ( c.mode == 2 && !h_cand[static_cast<size_t>( r ) * ( cap / cand_block ) + t / cand_block] ) continue;
+					uint32_t u;
+					std::memcpy( &u, &sv[static_cast<size_t>( lr ) * cap + t], 4 );
+					u = ( u & 0x80000000u ) ? ~u : ( u | 0x80000000u );
+					keys.push_back( { u, t } );
+				}
+				std::stable_sort( keys.begin(), keys.end(), []( const auto& x, const auto& y ) { return x.first > y.first; } );
+				std::vector<int> want;
+				for ( size_t i = 0; i < keys.size() && static_cast<int>( i ) < DSV4::TOPK; ++i ) want.push_back( keys[i].second );
+				std::sort( want.begin(), want.end() );
+				const std::vector<int> got( sel[v].begin() + static_cast<size_t>( r ) * DSV4::TOPK, sel[v].begin() + static_cast<size_t>( r ) * DSV4::TOPK + nsel[v][r] );
+				sel_exact_bad += got == want ? 0 : 1;
+			}
+		}
+		const bool ok = count_bad == 0 && worst <= 3 && max_rel < 1e-3 && sel_exact_bad == 0;
+		if ( sel_exact_bad ) std::printf( "  %d rows select other entries than the host top-k over their own scores\n", sel_exact_bad );
 		failures += ok ? 0 : 1;
-		std::printf( "[%c] ratio %d, rows %d at %d, mode %d: scalar %.2f ms, tensor cores %.2f ms (%.1fx); nsel differs on %d rows, worst set mismatch %d (mean %.2f), cand blocks differing %d, scores: %ld compared, max rel diff %.2e\n",
-			ok ? '+' : '-', c.ratio, c.R, c.p0, c.mode, ms[0], ms[1], ms[0] / ms[1], count_bad, worst, mean_diff / c.R, cand_diff, compared, max_rel );
+		std::printf( "[%c] ratio %d, rows %d at %d%s, mode %d: scalar %.2f ms, tensor cores %.2f ms (%.1fx); nsel differs on %d rows, worst set mismatch %d (mean %.2f), cand blocks differing %d, scores: %ld compared, max rel diff %.2e\n",
+			ok ? '+' : '-', c.ratio, c.R, c.p0, c.mixed ? " over two slots" : "", c.mode, ms[0], ms[1], ms[0] / ms[1], count_bad, worst, mean_diff / c.R, cand_diff, compared, max_rel );
 	}
 	std::printf( "%s\n", failures ? "FAILED" : "all cases match" );
 	return failures ? 1 : 0;
