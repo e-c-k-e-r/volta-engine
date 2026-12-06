@@ -196,7 +196,7 @@ profiled with ncu; the model benches run all ranks.
 | `bench_tts_ops` (`[L] [reps]`) | (CUDA and Vulkan builds) the TTS operators at the v2.0 export's shapes: the backbone's GEMMs over a pass of L positions, one row's attention, the codec's convolutions; time per call and TFLOP/s |
 | `bench_vk_matmul M N K`, `bench_vk_matmul --gguf TYPE N K M[,M...]` | (Vulkan build) the FP16 matmul `out [M, N] = x [M, K] W^T` on the device's matmul path (cooperative matrices where it has them): time per call and TFLOP/s; `--gguf`: `LinearGguf::forward` on random blocks of a type (q4_0, q4_k, q6_k, q8_0, q8_0r, iq3_s, iq4_xs) at each row count, best of 3 over weight copies past the L2, CSV `rows,us` |
 | `bench_nvfp4_shapes` (`K N ...`) | NVFP4 skinny GEMV at decode shapes: time per call and GB/s of the packed weights |
-| `bench_nvfp4_moe` | the fused NVFP4 routed-expert path on Flash-Next's expert shapes (synthetic weights): parity with the chained calls, then time per layer |
+| `bench_nvfp4_moe` | the fused NVFP4 routed-expert path on Flash-Next's expert shapes (synthetic weights; `BENCH_QWEN4=1`: Qwen4-35B-A3B's): parity with the chained calls, the tiled path against the row kernels at 64 to 4096 rows, then time per layer |
 | `bench_nvfp4`, `bench_trellis` | NVFP4 and trellis linear kernels |
 | `bench_sparse_head [model dir]` | one rank's real Flash-Next head shard (EXL3, 6 bits) through `Linear::forward` for 1 to 4 draft rows against an FP16 GEMV over a 4K to 32K column vocabulary subset (what the sparse drafter head saves per draft step; one GPU) |
 | `bench_shapes` | GEMV against GEMM time per Qwen TP4 per-rank shape (GPU 0, random trellis data) |

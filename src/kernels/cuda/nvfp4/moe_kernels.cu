@@ -355,6 +355,235 @@ void nvfp4_moe_down( NVFP4ExpertTable t, const half* __restrict__ h, const int* 
 	}
 }
 
+#if !defined(USE_ROCM)
+// ---- Tiled prefill path (prefill windows: tens of rows an expert) --------------------------------------------------------------------------
+// The routes are sorted by local expert into tiles of up to 64 (nvfp4_moe_tile_sort). A gate / up block multiplies one tile by 128 columns of both
+// matrices: 8 warps, 2 row halves x 4 column tiles of 32, every warp over all of K, so an expert's weight fragment is decoded once per 32 of its rows
+// (once per 8 or 16 in the row kernels) and gate and up meet in the same lane for the epilogue. A down block multiplies a tile by 128 columns of
+// the down matrix into partial[route][col] (FP16, as the row kernels round it), and nvfp4_moe_finalize sums each row's routes in route order.
+// The tile's input rows are staged in K slices of TL_KS halves, padded by 8 so the four rows a quarter-warp reads for an A fragment sit in
+// different banks. A route's sums do not depend on its tile or position, so the results do not depend on the chunking; they are not
+// bit-identical with forward_rows (whose warps split K).
+#define TL_ROWS 64
+#define TL_KS 128
+#define TL_LD ( TL_KS + 8 )
+
+__global__ __launch_bounds__( 1024 )
+void nvfp4_moe_tile_sort( const int* __restrict__ route_idx, int n_routes, int min_expert, int num_local, uint32_t* __restrict__ heat,
+	int* __restrict__ sorted, int4* __restrict__ tiles, int* __restrict__ hdr ) {
+	__shared__ int cnt[MOE_MAX_EXPERTS], base[MOE_MAX_EXPERTS], tb[MOE_MAX_EXPERTS];
+	for ( int e = threadIdx.x; e < num_local; e += blockDim.x ) cnt[e] = 0;
+	__syncthreads();
+	for ( int r = threadIdx.x; r < n_routes; r += blockDim.x ) {
+		const int e = route_idx[r] - min_expert;
+		if ( ( unsigned ) e < ( unsigned ) num_local ) atomicAdd( &cnt[e], 1 );
+	}
+	__syncthreads();
+	if ( threadIdx.x == 0 ) {
+		int b = 0, nt = 0;
+		for ( int e = 0; e < num_local; ++e ) {
+			base[e] = b;
+			tb[e] = nt;
+			b += cnt[e];
+			nt += ( cnt[e] + TL_ROWS - 1 ) / TL_ROWS;
+		}
+		hdr[0] = nt;
+	}
+	__syncthreads();
+	for ( int e = threadIdx.x; e < num_local; e += blockDim.x ) {
+		const int c = cnt[e];
+		for ( int i = 0; i * TL_ROWS < c; ++i ) tiles[tb[e] + i] = make_int4( e, base[e] + i * TL_ROWS, min( TL_ROWS, c - i * TL_ROWS ), 0 );
+		if ( heat != nullptr && c > 0 ) atomicAdd( heat + e, ( uint32_t ) c );
+		cnt[e] = 0;   // the fill position below
+	}
+	__syncthreads();
+	for ( int r = threadIdx.x; r < n_routes; r += blockDim.x ) {
+		const int e = route_idx[r] - min_expert;
+		if ( ( unsigned ) e < ( unsigned ) num_local ) sorted[base[e] + atomicAdd( &cnt[e], 1 )] = r;
+	}
+}
+
+// Stages K slice s of the tile's rows (src row of tile row j: rows_of[j] * row_stride, or zeros past the tile): 64 rows x 16 uint4, 4 a thread
+DEV_INLINE void tl_stage( half* sa, const half* __restrict__ src, const int* rows_of, size_t row_stride, int s ) {
+	#pragma unroll
+	for ( int j = 0; j < 4; ++j ) {
+		const int idx = threadIdx.x + j * 256, row = idx >> 4, c = idx & 15;
+		const int sr = rows_of[row];
+		uint4 v = make_uint4( 0, 0, 0, 0 );
+		if ( sr >= 0 ) v = __ldg( reinterpret_cast<const uint4*>( src + ( size_t ) sr * row_stride + s * TL_KS ) + c );
+		*reinterpret_cast<uint4*>( sa + row * TL_LD + c * 8 ) = v;
+	}
+}
+
+__global__ __launch_bounds__( 256, 2 )
+void nvfp4_moe_gate_up_tiled( NVFP4ExpertTable t, const half* __restrict__ x, const int* __restrict__ sorted, const int4* __restrict__ tiles,
+	const int* __restrict__ hdr, int topk, float act_limit, half* __restrict__ h ) {
+#if !NVFP4_MMA_SM80
+	if ( ( int ) blockIdx.y >= hdr[0] ) return;
+	const int4 tl = tiles[blockIdx.y];
+	const int e = tl.x, start = tl.y, n = tl.z;
+	__shared__ __align__( 16 ) half sa[TL_ROWS * TL_LD];
+	__shared__ int srow[TL_ROWS];
+	const int K = t.hidden, I = t.inter, G = K >> 4;
+	const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, rh = warp & 1;
+	const int ct = blockIdx.x * 4 + ( warp >> 1 );   // this warp's 32-column tile
+	if ( threadIdx.x < TL_ROWS ) srow[threadIdx.x] = ( int ) threadIdx.x < n ? sorted[start + threadIdx.x] / topk : -1;
+	const int r = nvfp4_x_row( lane );
+	const int nq = min( 4, max( 0, ( n - rh * 32 + 7 ) >> 3 ) );   // groups of 8 rows this warp has rows in (uniform over the warp)
+	const size_t off = ( size_t ) ct * G * 32 + lane;
+	const uint2* gc = reinterpret_cast<const uint2*>( t.gate_c[e] ) + off;
+	const uint2* uc = reinterpret_cast<const uint2*>( t.up_c[e] ) + off;
+	const uint8_t* gs = t.gate_s[e] + off;
+	const uint8_t* us = t.up_s[e] + off;
+	const half2 gmg = __float2half2_rn( t.gate_g[e] * 16384.f ), gmu = __float2half2_rn( t.up_g[e] * 16384.f );
+	float cg[4][8], cu[4][8];
+	#pragma unroll
+	for ( int q = 0; q < 4; q++ ) {
+		#pragma unroll
+		for ( int i = 0; i < 8; i++ ) { cg[q][i] = 0.f; cu[q][i] = 0.f; }
+	}
+	__syncthreads();
+	for ( int s = 0; s < K / TL_KS; ++s ) {
+		tl_stage( sa, x, srow, K, s );
+		__syncthreads();
+		if ( nq > 0 ) {
+			#pragma unroll 2
+			for ( int gg = 0; gg < TL_KS / 16; ++gg ) {
+				const int g = s * ( TL_KS / 16 ) + gg;
+				const uint2 qg = __ldcs( gc + ( size_t ) g * 32 ), qu = __ldcs( uc + ( size_t ) g * 32 );
+				const half2 scg = __hmul2( fp8e4m3_to_half2( __ldcs( gs + ( size_t ) g * 32 ) ), gmg );
+				const half2 scu = __hmul2( fp8e4m3_to_half2( __ldcs( us + ( size_t ) g * 32 ) ), gmu );
+				half2 bg[8], bu[8];
+				dequant8_tm( qg.x, scg, bg + 0 );
+				dequant8_tm( qg.y, scg, bg + 4 );
+				dequant8_tm( qu.x, scu, bu + 0 );
+				dequant8_tm( qu.y, scu, bu + 4 );
+				const unsigned* BG = reinterpret_cast<const unsigned*>( bg );
+				const unsigned* BU = reinterpret_cast<const unsigned*>( bu );
+				#pragma unroll
+				for ( int q = 0; q < 4; q++ ) {
+					if ( q >= nq ) break;
+					const half* ar = sa + ( rh * 32 + q * 8 + r ) * TL_LD + gg * 16;
+					const uint4 a01 = *reinterpret_cast<const uint4*>( ar ), a23 = *reinterpret_cast<const uint4*>( ar + 8 );
+					const unsigned* A0 = reinterpret_cast<const unsigned*>( &a01 );
+					const unsigned* A1 = reinterpret_cast<const unsigned*>( &a23 );
+					MMA_8N8K4( cg[q], A0[0], A0[1], BG[0], BG[1] );
+					MMA_8N8K4( cg[q], A0[2], A0[3], BG[2], BG[3] );
+					MMA_8N8K4( cg[q], A1[0], A1[1], BG[4], BG[5] );
+					MMA_8N8K4( cg[q], A1[2], A1[3], BG[6], BG[7] );
+					MMA_8N8K4( cu[q], A0[0], A0[1], BU[0], BU[1] );
+					MMA_8N8K4( cu[q], A0[2], A0[3], BU[2], BU[3] );
+					MMA_8N8K4( cu[q], A1[0], A1[1], BU[4], BU[5] );
+					MMA_8N8K4( cu[q], A1[2], A1[3], BU[6], BU[7] );
+				}
+			}
+		}
+		__syncthreads();
+	}
+	// silu(gate) * up as the row kernels: both sums rounded to FP16 first
+	#pragma unroll
+	for ( int q = 0; q < 4; q++ ) {
+		if ( q >= nq ) break;
+		#pragma unroll
+		for ( int i = 0; i < 8; i++ ) {
+			const int row = rh * 32 + q * 8 + acc_row( i, lane );
+			if ( row >= n ) continue;
+			const float gh = __half2float( __float2half( cg[q][i] ) ), uh = __half2float( __float2half( cu[q][i] ) );
+			float act = engine::math::silu( gh ), up = uh;
+			if ( act_limit > 0.0f ) { up = fminf( fmaxf( up, -act_limit ), act_limit ); act = fminf( act, act_limit ); }
+			h[( size_t ) sorted[start + row] * I + ct * 32 + acc_col( i, lane )] = __float2half( act * up );
+		}
+	}
+#endif
+}
+
+__global__ __launch_bounds__( 256, 2 )
+void nvfp4_moe_down_tiled( NVFP4ExpertTable t, const half* __restrict__ h, const int* __restrict__ sorted, const int4* __restrict__ tiles,
+	const int* __restrict__ hdr, half* __restrict__ partial ) {
+#if !NVFP4_MMA_SM80
+	if ( ( int ) blockIdx.y >= hdr[0] ) return;
+	const int4 tl = tiles[blockIdx.y];
+	const int e = tl.x, start = tl.y, n = tl.z;
+	__shared__ __align__( 16 ) half sa[TL_ROWS * TL_LD];
+	__shared__ int srow[TL_ROWS];
+	const int K = t.inter, H = t.hidden, G = K >> 4;
+	const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, rh = warp & 1;
+	const int ct = blockIdx.x * 4 + ( warp >> 1 );
+	if ( threadIdx.x < TL_ROWS ) srow[threadIdx.x] = ( int ) threadIdx.x < n ? sorted[start + threadIdx.x] : -1;
+	const int r = nvfp4_x_row( lane );
+	const int nq = min( 4, max( 0, ( n - rh * 32 + 7 ) >> 3 ) );
+	const size_t off = ( size_t ) ct * G * 32 + lane;
+	const uint2* dc = reinterpret_cast<const uint2*>( t.down_c[e] ) + off;
+	const uint8_t* ds = t.down_s[e] + off;
+	const half2 gm = __float2half2_rn( t.down_g[e] * 16384.f );
+	float c[4][8];
+	#pragma unroll
+	for ( int q = 0; q < 4; q++ ) {
+		#pragma unroll
+		for ( int i = 0; i < 8; i++ ) c[q][i] = 0.f;
+	}
+	__syncthreads();
+	for ( int s = 0; s < K / TL_KS; ++s ) {
+		tl_stage( sa, h, srow, K, s );
+		__syncthreads();
+		if ( nq > 0 ) {
+			#pragma unroll 4
+			for ( int gg = 0; gg < TL_KS / 16; ++gg ) {
+				const int g = s * ( TL_KS / 16 ) + gg;
+				const uint2 qd = __ldcs( dc + ( size_t ) g * 32 );
+				const half2 sc = __hmul2( fp8e4m3_to_half2( __ldcs( ds + ( size_t ) g * 32 ) ), gm );
+				half2 b[8];
+				dequant8_tm( qd.x, sc, b + 0 );
+				dequant8_tm( qd.y, sc, b + 4 );
+				const unsigned* B = reinterpret_cast<const unsigned*>( b );
+				#pragma unroll
+				for ( int q = 0; q < 4; q++ ) {
+					if ( q >= nq ) break;
+					const half* ar = sa + ( rh * 32 + q * 8 + r ) * TL_LD + gg * 16;
+					const uint4 a01 = *reinterpret_cast<const uint4*>( ar ), a23 = *reinterpret_cast<const uint4*>( ar + 8 );
+					const unsigned* A0 = reinterpret_cast<const unsigned*>( &a01 );
+					const unsigned* A1 = reinterpret_cast<const unsigned*>( &a23 );
+					MMA_8N8K4( c[q], A0[0], A0[1], B[0], B[1] );
+					MMA_8N8K4( c[q], A0[2], A0[3], B[2], B[3] );
+					MMA_8N8K4( c[q], A1[0], A1[1], B[4], B[5] );
+					MMA_8N8K4( c[q], A1[2], A1[3], B[6], B[7] );
+				}
+			}
+		}
+		__syncthreads();
+	}
+	#pragma unroll
+	for ( int q = 0; q < 4; q++ ) {
+		if ( q >= nq ) break;
+		#pragma unroll
+		for ( int i = 0; i < 8; i++ ) {
+			const int row = rh * 32 + q * 8 + acc_row( i, lane );
+			if ( row < n ) partial[( size_t ) sorted[start + row] * H + ct * 32 + acc_col( i, lane )] = __float2half( c[q][i] );
+		}
+	}
+#endif
+}
+
+// out[row] = sum over the row's local routes, in route order, of w * partial[route] (the row kernels' completion sum)
+__global__ __launch_bounds__( 256 )
+void nvfp4_moe_finalize( const half* __restrict__ partial, const int* __restrict__ route_idx, const half* __restrict__ route_w, int min_expert, int num_local,
+	int topk, int H, half* __restrict__ out ) {
+	const int row = blockIdx.x;
+	for ( int c = threadIdx.x * 2; c < H; c += blockDim.x * 2 ) {
+		float a0 = 0.f, a1 = 0.f;
+		for ( int k = 0; k < topk; k++ ) {
+			const int rt = row * topk + k;
+			if ( ( unsigned ) ( route_idx[rt] - min_expert ) >= ( unsigned ) num_local ) continue;
+			const float w = __half2float( route_w[rt] );
+			const float2 p = __half22float2( *reinterpret_cast<const half2*>( partial + ( size_t ) rt * H + c ) );
+			a0 += w * p.x;
+			a1 += w * p.y;
+		}
+		*reinterpret_cast<half2*>( out + ( size_t ) row * H + c ) = __floats2half2_rn( a0, a1 );
+	}
+}
+#endif
+
 namespace engine::modules {
 
 void NVFP4MoE::forward_rows( const NVFP4ExpertTable& t, const half* x, const int* route_idx, const half* route_w, int rows, int topk,
@@ -405,6 +634,23 @@ void NVFP4MoE::forward_rows( const NVFP4ExpertTable& t, const half* x, const int
 		nvfp4_moe_down<8, true, 2><<<dn_grid, 256, MAX( MIN( rows, 16 ) * t.inter * 2, 8 * 2 * 8 * 32 * 4 ), stream>>>( t, h, disp, route_idx, route_w, rows, topk, partial, counters, out );
 	else
 		nvfp4_moe_down<8, true><<<dn_grid, 256, MAX( MIN( rows, dn_rows ) * t.inter * 2, 8 * 8 * 32 * 4 ), stream>>>( t, h, disp, route_idx, route_w, rows, topk, partial, counters, out );
+}
+
+void NVFP4MoE::forward_tiled( const NVFP4ExpertTable& t, const half* x, const int* route_idx, const half* route_w, int rows, int topk,
+	half* h, half* partial, int* sorted, int* tiles_i, int* hdr, uint32_t* heat, float act_limit, half* out, backend::stream_t stream ) {
+#if defined(USE_ROCM)
+	( void ) t; ( void ) x; ( void ) route_idx; ( void ) route_w; ( void ) rows; ( void ) topk; ( void ) h; ( void ) partial; ( void ) sorted; ( void ) tiles_i;
+	( void ) hdr; ( void ) heat; ( void ) act_limit; ( void ) out; ( void ) stream;
+	ENGINE_ASSERT( false, "NVFP4MoE::forward_tiled: CUDA only" );
+#else
+	ENGINE_ASSERT( t.hidden % 128 == 0 && t.inter % 128 == 0 && t.num_local <= MOE_MAX_EXPERTS && rows >= 1, "NVFP4MoE::forward_tiled: dims" );
+	const int n_routes = rows * topk, max_tiles = nvfp4_tiles_max( rows, topk, t.num_local );
+	int4* tiles = reinterpret_cast<int4*>( tiles_i );
+	nvfp4_moe_tile_sort<<<1, 1024, 0, stream>>>( route_idx, n_routes, t.min_expert, t.num_local, heat, sorted, tiles, hdr );
+	nvfp4_moe_gate_up_tiled<<<dim3( t.inter / 128, max_tiles ), 256, 0, stream>>>( t, x, sorted, tiles, hdr, topk, act_limit, h );
+	nvfp4_moe_down_tiled<<<dim3( t.hidden / 128, max_tiles ), 256, 0, stream>>>( t, h, sorted, tiles, hdr, partial );
+	nvfp4_moe_finalize<<<rows, 256, 0, stream>>>( partial, route_idx, route_w, t.min_expert, t.num_local, topk, t.hidden, out );
+#endif
 }
 
 } // namespace engine::modules

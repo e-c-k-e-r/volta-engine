@@ -61,6 +61,13 @@ struct MoEScratch {
 	float*   nv_partial = nullptr;     // [rows * top_k, hidden]
 	int*     nv_disp = nullptr;        // route grouping by expert (nvfp4_disp_ints)
 	int*     nv_ctr = nullptr;         // [hidden / 32], zero between calls
+	// NVFP4 tiled path (NVFP4MoE::forward_tiled, chunks with many routes an expert): up to nv_tile_rows rows a call
+	int      nv_tile_rows = 0;
+	engine::backend::half_t*    nv_th = nullptr;          // [rows * top_k, intermediate]
+	engine::backend::half_t*    nv_tp = nullptr;          // [rows * top_k, hidden]
+	int*     nv_sorted = nullptr;      // [rows * top_k]
+	int*     nv_tiles = nullptr;       // 4 * nvfp4_tiles_max
+	int*     nv_hdr = nullptr;         // 4
 	// GGUF experts (MoEGguf::scratch_bytes; the owner allocates it once it knows the experts are GGUF)
 	void*    gguf_ws = nullptr;
 	// FP8 experts (FP8MoE::scratch_bytes; allocated by the owner the same way)
@@ -173,6 +180,8 @@ struct MoE {
 		int max_rows = 1,
 		bool nvfp4 = false              // also allocate the NVFP4 expert kernels' scratch
 	);
+	// NVFP4 experts: the tiled path's buffers for up to max_rows rows a call (alloc_scratch sizes them for one 512-row chunk; a prefill window more)
+	static void alloc_tiled( pod::MemoryArena& arena, pod::MoEScratch& s, int max_rows, int top_k, int num_local_experts, int hidden_size, int intermediate_size );
 
 	// True when forward() takes the fused decode kernels for this many rows: they use none of the trellis GEMM workspace (locks, int8 counters),
 	// so a dense trellis Linear may run beside them on another stream

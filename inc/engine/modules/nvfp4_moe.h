@@ -31,6 +31,8 @@ struct NVFP4ExpertTable {
 };
 
 inline int nvfp4_disp_ints( int num_local ) { return 4 + 2 * num_local + num_local * MOE_NVFP4_ROWS; }
+// forward_tiled: the most 64-route tiles a call of rows x topk routes sorts into
+inline int nvfp4_tiles_max( int rows, int topk, int num_local ) { return rows * topk / 64 + ( num_local < rows * topk ? num_local : rows * topk ); }
 
 struct NVFP4MoE {
 	// rows x topk routes: h[r][k] = silu(x[r] @ gate[e]^T) * (x[r] @ up[e]^T), then out[r] = sum_k w[r][k] * (h[r][k] @ down[e]^T) in fixed route order.
@@ -40,6 +42,14 @@ struct NVFP4MoE {
 	static void forward_rows(
 		const NVFP4ExpertTable& t, const backend::half_t* x, const int* route_idx, const backend::half_t* route_w, int rows, int topk,
 		backend::half_t* h, float* partial, int* disp, int* counters, uint32_t* heat, float act_limit, backend::half_t* out, backend::stream_t stream
+	);
+	// The same for many rows an expert (prefill windows; CUDA): the routes sorted by expert into tiles of 64, each expert's weights decoded once
+	// per 32 of its rows. Any rows. h: rows * topk * inter halves; partial: rows * topk * hidden halves; sorted: rows * topk ints; tiles:
+	// 4 * nvfp4_tiles_max ints; hdr: 4 ints. A route's result does not depend on the chunking; it is not bit-identical with forward_rows.
+	static void forward_tiled(
+		const NVFP4ExpertTable& t, const backend::half_t* x, const int* route_idx, const backend::half_t* route_w, int rows, int topk,
+		backend::half_t* h, backend::half_t* partial, int* sorted, int* tiles, int* hdr, uint32_t* heat, float act_limit, backend::half_t* out,
+		backend::stream_t stream
 	);
 };
 

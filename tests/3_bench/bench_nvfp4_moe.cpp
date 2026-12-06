@@ -1,7 +1,7 @@
 // Fused NVFP4 routed-expert path (gate/up/SiLU + down + weighted sum, one row, 2 launches) on Flash-Next's expert shapes with synthetic weights:
 // parity against the chained LinearNVFP4 calls, then time per layer (graph replay over 32 distinct route sets) as the number of local routes varies.
 // Compare with bench_moe_routes (EXL3 trellis experts: ~141 us per layer at 10 local routes).
-//   bench_nvfp4_moe
+//   bench_nvfp4_moe            (BENCH_QWEN4=1: Qwen4-35B-A3B's shapes, hidden 2048, inter 512, 64 of 256 experts, top 8)
 #include "engine/config.h"
 #include "engine/core/tensor.h"
 #include "engine/core/arena.h"
@@ -23,7 +23,8 @@ int main() {
 	CUDA_CHECK( cudaStreamCreate( &stream ) );
 	pod::MemoryArena arena;
 	ENGINE_ASSERT( engine::core::arena_create( arena, 0, 2ULL * 1024 * 1024 * 1024 ), "arena" );
-	const int H = 2560, I = 640, E = 128, K = 10, SETS = 32;
+	const bool q4 = std::getenv( "BENCH_QWEN4" ) != nullptr && std::atoi( std::getenv( "BENCH_QWEN4" ) ) != 0;
+	const int H = q4 ? 2048 : 2560, I = q4 ? 512 : 640, E = q4 ? 64 : 128, K = q4 ? 8 : 10, SETS = 32, TOT = 4 * E;
 	auto alloc_matrix = [&]( int k, int n, pod::TensorView& c, pod::TensorView& s ) {
 		int cs[2] = { n, k / 2 }, ss[2] = { n, k / 16 };
 		c = engine::core::arena_alloc_tensor( arena, pod::DType::UINT8, cs, 2 );
@@ -120,7 +121,7 @@ int main() {
 		std::printf( "[parity] cosine %.6f  max |diff| %.4g  (ref rms %.4g)\n", dot / std::sqrt( na * nb ), maxabs, std::sqrt( na / H ) );
 	}
 
-	// Multi-row: routes drawn from 512 experts (rank 0 owns 0..127, the rest are skipped); rows > 1 against single-row calls, then time per layer
+	// Multi-row: routes drawn from 4 ranks' experts (rank 0 owns the first E, the rest are skipped); rows > 1 against single-row calls, then time per layer
 	for ( int R : { 2, 4, 8, 16, 64, 128, 256, 512 } ) {
 		std::vector<half> hxr( static_cast<size_t>( R ) * H ), hwr( static_cast<size_t>( R ) * K );
 		for ( auto& v : hxr ) v = __float2half( ( rnd() / 16777216.0f ) * 2.0f - 1.0f );
@@ -128,10 +129,10 @@ int main() {
 		std::vector<int> hir( static_cast<size_t>( R ) * K );
 		int local = 0;
 		for ( int r = 0; r < R; ++r ) {
-			bool used[512] = {};
+			bool used[1024] = {};
 			for ( int k = 0; k < K; ++k ) {
 				int e;
-				do { e = rnd() % 512; } while ( used[e] );
+				do { e = rnd() % TOT; } while ( used[e] );
 				used[e] = true;
 				hir[r * K + k] = e;
 				local += e < E ? 1 : 0;
@@ -172,8 +173,93 @@ int main() {
 		float ms = 0.f;
 		CUDA_CHECK( cudaEventElapsedTime( &ms, a0, a1 ) );
 		std::printf( "  rows %2d: %d local routes, %7.1f us per layer, mismatching halves vs single-row calls: %zu\n", R, local, 1000.0 * ms / 20 / 16, bad );
+		std::fflush( stdout );
 		CUDA_CHECK( cudaGraphExecDestroy( ex ) );
 		CUDA_CHECK( cudaGraphDestroy( g ) );
+	}
+
+	// Tiled path (prefill windows): R rows against forward_rows over 512-row slices, then both timed per layer
+	{
+		const int RMAX = 4096;
+		half* xr = static_cast<half*>( engine::core::arena_alloc( arena, static_cast<size_t>( RMAX ) * H * sizeof( half ) ) );
+		half* wr = static_cast<half*>( engine::core::arena_alloc( arena, static_cast<size_t>( RMAX ) * K * sizeof( half ) ) );
+		int* ir = static_cast<int*>( engine::core::arena_alloc( arena, static_cast<size_t>( RMAX ) * K * sizeof( int ) ) );
+		half* o_ref = static_cast<half*>( engine::core::arena_alloc( arena, static_cast<size_t>( RMAX ) * H * sizeof( half ) ) );
+		half* o_t = static_cast<half*>( engine::core::arena_alloc( arena, static_cast<size_t>( RMAX ) * H * sizeof( half ) ) );
+		half* hb = static_cast<half*>( engine::core::arena_alloc( arena, static_cast<size_t>( 512 ) * K * I * sizeof( half ) ) );
+		float* pb = static_cast<float*>( engine::core::arena_alloc( arena, static_cast<size_t>( 512 ) * K * H * sizeof( float ) ) );
+		half* hb_t = static_cast<half*>( engine::core::arena_alloc( arena, static_cast<size_t>( RMAX ) * K * I * sizeof( half ) ) );
+		half* p16 = static_cast<half*>( engine::core::arena_alloc( arena, static_cast<size_t>( RMAX ) * K * H * sizeof( half ) ) );
+		int* sorted = static_cast<int*>( engine::core::arena_alloc( arena, static_cast<size_t>( RMAX ) * K * sizeof( int ) ) );
+		int* tiles = static_cast<int*>( engine::core::arena_alloc( arena, 4 * static_cast<size_t>( engine::modules::nvfp4_tiles_max( RMAX, K, E ) ) * sizeof( int ) ) );
+		int* hdr = static_cast<int*>( engine::core::arena_alloc( arena, 4 * sizeof( int ) ) );
+		std::vector<half> hxr( static_cast<size_t>( RMAX ) * H ), hwr( static_cast<size_t>( RMAX ) * K );
+		for ( auto& v : hxr ) v = __float2half( ( rnd() / 16777216.0f ) * 2.0f - 1.0f );
+		for ( auto& v : hwr ) v = __float2half( 0.05f + 0.01f * ( rnd() % 10 ) );
+		CUDA_CHECK( cudaMemcpy( xr, hxr.data(), hxr.size() * sizeof( half ), cudaMemcpyHostToDevice ) );
+		CUDA_CHECK( cudaMemcpy( wr, hwr.data(), hwr.size() * sizeof( half ), cudaMemcpyHostToDevice ) );
+		std::vector<int> hir( static_cast<size_t>( RMAX ) * K );
+		for ( int r = 0; r < RMAX; ++r ) {
+			bool used[1024] = {};
+			for ( int k = 0; k < K; ++k ) {
+				int e;
+				do { e = rnd() % TOT; } while ( used[e] );
+				used[e] = true;
+				hir[static_cast<size_t>( r ) * K + k] = e;
+			}
+		}
+		CUDA_CHECK( cudaMemcpy( ir, hir.data(), hir.size() * sizeof( int ), cudaMemcpyHostToDevice ) );
+		auto rows_path = [&]( int R ) {
+			for ( int s0 = 0; s0 < R; s0 += 512 )
+				engine::modules::NVFP4MoE::forward_rows( t, xr + static_cast<size_t>( s0 ) * H, ir + static_cast<size_t>( s0 ) * K, wr + static_cast<size_t>( s0 ) * K,
+					MIN( 512, R - s0 ), K, hb, pb, disp, counters, nullptr, 0.0f, o_ref + static_cast<size_t>( s0 ) * H, stream );
+		};
+		auto tiled_path = [&]( int R ) {
+			engine::modules::NVFP4MoE::forward_tiled( t, xr, ir, wr, R, K, hb_t, p16, sorted, tiles, hdr, nullptr, 0.0f, o_t, stream );
+		};
+		auto time_it = [&]( auto&& body, int reps ) {
+			cudaGraph_t g;
+			cudaGraphExec_t ex;
+			CUDA_CHECK( cudaStreamBeginCapture( stream, cudaStreamCaptureModeGlobal ) );
+			for ( int i = 0; i < reps; ++i ) body();
+			CUDA_CHECK( cudaStreamEndCapture( stream, &g ) );
+			CUDA_CHECK( cudaGraphInstantiate( &ex, g, nullptr, nullptr, 0 ) );
+			CUDA_CHECK( cudaGraphLaunch( ex, stream ) );
+			CUDA_CHECK( cudaStreamSynchronize( stream ) );
+			cudaEvent_t a0, a1;
+			CUDA_CHECK( cudaEventCreate( &a0 ) );
+			CUDA_CHECK( cudaEventCreate( &a1 ) );
+			CUDA_CHECK( cudaEventRecord( a0, stream ) );
+			for ( int i = 0; i < 5; ++i ) CUDA_CHECK( cudaGraphLaunch( ex, stream ) );
+			CUDA_CHECK( cudaEventRecord( a1, stream ) );
+			CUDA_CHECK( cudaEventSynchronize( a1 ) );
+			float ms = 0.f;
+			CUDA_CHECK( cudaEventElapsedTime( &ms, a0, a1 ) );
+			CUDA_CHECK( cudaGraphExecDestroy( ex ) );
+			CUDA_CHECK( cudaGraphDestroy( g ) );
+			return 1000.0 * ms / 5 / reps;
+		};
+		for ( int R : { 64, 512, 1024, 2048, 4096 } ) {
+			rows_path( R );
+			tiled_path( R );
+			CUDA_CHECK( cudaStreamSynchronize( stream ) );
+			std::vector<half> a( static_cast<size_t>( R ) * H ), b( static_cast<size_t>( R ) * H );
+			CUDA_CHECK( cudaMemcpy( a.data(), o_ref, a.size() * sizeof( half ), cudaMemcpyDeviceToHost ) );
+			CUDA_CHECK( cudaMemcpy( b.data(), o_t, b.size() * sizeof( half ), cudaMemcpyDeviceToHost ) );
+			double dot = 0, na = 0, nb = 0, maxabs = 0;
+			size_t differ = 0;
+			for ( size_t i = 0; i < a.size(); ++i ) {
+				const double u = __half2float( a[i] ), v = __half2float( b[i] );
+				dot += u * v; na += u * u; nb += v * v; maxabs = std::fmax( maxabs, std::fabs( u - v ) );
+				differ += __half_as_ushort( a[i] ) != __half_as_ushort( b[i] );
+			}
+			int local = 0;
+			for ( int i = 0; i < R * K; ++i ) local += hir[i] < E ? 1 : 0;
+			const double us_rows = time_it( [&]() { rows_path( R ); }, 4 ), us_tiled = time_it( [&]() { tiled_path( R ); }, 4 );
+			std::printf( "  tiled rows %4d: %5d local routes, rows path %8.1f us, tiled %8.1f us (%.2fx); vs rows: cosine %.7f, max |diff| %.3g (rms %.3g), %.1f%% of halves differ\n",
+				R, local, us_rows, us_tiled, us_rows / us_tiled, dot / std::sqrt( na * nb ), maxabs, std::sqrt( na / a.size() ), 100.0 * differ / a.size() );
+			std::fflush( stdout );
+		}
 	}
 
 	cudaEvent_t e0, e1;

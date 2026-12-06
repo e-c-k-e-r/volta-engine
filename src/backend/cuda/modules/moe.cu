@@ -914,8 +914,29 @@ pod::MoEScratch MoE::alloc_scratch(
 		const size_t cb = static_cast<size_t>( hidden_size / 32 ) * sizeof( int );
 		s.nv_ctr = static_cast<int*>( engine::core::arena_alloc( arena, cb ) );
 		CUDA_CHECK( cudaMemset( s.nv_ctr, 0, cb ) );
+#if !defined(USE_ROCM)
+		// The tiled path for prefill chunks of up to MOE_NVFP4_ROWS rows, in the row path's buffers (the FP32 partials hold the FP16 ones twice over);
+		// a model that hands it more rows a call (a prefill window) sizes its own with alloc_tiled
+		if ( max_rows > pod::MAX_BATCH && runtime::options().moe_tiled_routes > 0 && hidden_size % 128 == 0 && intermediate_size % 128 == 0 )
+			alloc_tiled( arena, s, MIN( max_rows, MOE_NVFP4_ROWS ), top_k, num_local_experts, hidden_size, intermediate_size );
+#endif
 	}
 	return s;
+}
+
+void MoE::alloc_tiled( pod::MemoryArena& arena, pod::MoEScratch& s, int max_rows, int top_k, int num_local_experts, int hidden_size, int intermediate_size ) {
+#if defined(USE_ROCM)
+	( void ) arena; ( void ) s; ( void ) max_rows; ( void ) top_k; ( void ) num_local_experts; ( void ) hidden_size; ( void ) intermediate_size;
+#else
+	ENGINE_ASSERT( s.nv_h != nullptr && s.nv_partial != nullptr, "MoE::alloc_tiled: NVFP4 scratch first" );
+	const size_t routes = static_cast<size_t>( max_rows ) * top_k;
+	s.nv_tile_rows = max_rows;
+	s.nv_th = max_rows <= MOE_NVFP4_ROWS ? s.nv_h : static_cast<half*>( engine::core::arena_alloc( arena, routes * intermediate_size * sizeof( half ) ) );
+	s.nv_tp = max_rows <= 2 * MOE_NVFP4_ROWS ? reinterpret_cast<half*>( s.nv_partial ) : static_cast<half*>( engine::core::arena_alloc( arena, routes * hidden_size * sizeof( half ) ) );
+	s.nv_sorted = static_cast<int*>( engine::core::arena_alloc( arena, routes * sizeof( int ) ) );
+	s.nv_tiles = static_cast<int*>( engine::core::arena_alloc( arena, 4 * static_cast<size_t>( nvfp4_tiles_max( max_rows, top_k, num_local_experts ) ) * sizeof( int ) ) );
+	s.nv_hdr = static_cast<int*>( engine::core::arena_alloc( arena, 4 * sizeof( int ) ) );
+#endif
 }
 
 bool MoE::fused_decode( const pod::MoELayerWeights& weights, const pod::MoEScratch& scratch, int rows ) {
@@ -1047,6 +1068,15 @@ void MoE::forward(
 		t.min_expert = start_expert;
 		t.hidden = x.shape[x.ndim - 1];
 		t.inter = weights.up[0].w0.shape[0];   // up's packed codes are [inter, hidden / 2] bytes
+		// Chunks with moe_tiled_routes routes an expert or more (over all ranks' experts) take the tiled path: the routes sorted by expert into tiles of
+		// 64, an expert's weights decoded once per 32 of its rows (bench_nvfp4_moe, Qwen4-35B-A3B's shapes: 512 rows 1.1x, 2048 2.3x, 4096 2.9x)
+		static const int tiled_routes = runtime::options().moe_tiled_routes;
+		if ( tiled_routes > 0 && scratch.nv_sorted != nullptr && rows <= scratch.nv_tile_rows && rows > pod::MAX_BATCH &&
+			static_cast<long long>( rows ) * weights.top_k >= static_cast<long long>( tiled_routes ) * ( weights.num_experts > 0 ? weights.num_experts : 4 * E ) ) {
+			NVFP4MoE::forward_tiled( t, x.ptr<const half>(), d_topk_indices, d_topk_weights, rows, weights.top_k, scratch.nv_th, scratch.nv_tp, scratch.nv_sorted,
+				scratch.nv_tiles, scratch.nv_hdr, weights.heat, act_limit, out.ptr<half>(), stream );
+			return;
+		}
 		for ( int r0 = 0; r0 < rows; r0 += MOE_NVFP4_ROWS ) {
 			const int rn = MIN( MOE_NVFP4_ROWS, rows - r0 );
 			NVFP4MoE::forward_rows( t, x.ptr<const half>() + static_cast<size_t>( r0 ) * t.hidden, d_topk_indices + static_cast<size_t>( r0 ) * weights.top_k,
