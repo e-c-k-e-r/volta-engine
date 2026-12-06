@@ -300,9 +300,9 @@ bool Qwen4ExpPipeline::init( int device_id, pod::MemoryArena& arena, engine::com
 	d_token_ids_ = static_cast<int*>( engine::core::arena_alloc( arena, R * sizeof( int ) ) );
 	d_rows_ = static_cast<pod::BatchRows*>( engine::core::arena_alloc( arena, sizeof( pod::BatchRows ) ) );
 	steer_.init( arena, config_.hidden_size, config_.num_layers, S, rank_, R );
-	// Prefill window: with NVFP4 routed experts all resident, consecutive chunks of a prompt run layer by layer, everything but the sequence's
-	// own kernels (GDN, the QSA indexer and attention, PLE) once over all their rows (the experts on the tiled kernels: 8 chunks give
-	// Qwen4-35B-A3B 128 routes an expert). Not with readers of every chunk's rows between layers (a
+	// Prefill window: with the routed experts all resident, consecutive chunks of a prompt run layer by layer, everything but the sequence's
+	// own kernels (GDN, the QSA indexer and attention, PLE) once over all their rows (NVFP4 experts on the tiled kernels: 8 chunks give
+	// Qwen4-35B-A3B 128 routes an expert; EXL3, GGUF and FP16 experts on their prefill kernels in passes over the window). Not with readers of every chunk's rows between layers (a
 	// looped core, steering, Hessians, traces, the route / QSA dumps and replays, training-input dumps)
 	{
 		const auto& o = runtime::options();
@@ -315,8 +315,8 @@ bool Qwen4ExpPipeline::init( int device_id, pod::MemoryArena& arena, engine::com
 #else
 		const bool cuda = false;
 #endif
-		window_ = ( cuda && pw > 1 && nv_experts && !readers && o.moe_tiled_routes > 0 && o.expert_cache >= 1.0 && o.cpu_experts <= 0.0 && H % 128 == 0 &&
-			config_.moe_intermediate % 128 == 0 ) ? MIN( pw, 16 ) : 1;
+		window_ = ( cuda && pw > 1 && !readers && o.expert_cache >= 1.0 && o.cpu_experts <= 0.0 ) ? MIN( pw, 16 ) : 1;
+		win_tiled_ = window_ > 1 && nv_experts && o.moe_tiled_routes > 0 && H % 128 == 0 && config_.moe_intermediate % 128 == 0;
 	}
 	// A window's rows run through the row-independent kernels at once: their buffers hold window_ chunks
 	const int RW = R * window_;
@@ -449,7 +449,7 @@ bool Qwen4ExpPipeline::init( int device_id, pod::MemoryArena& arena, engine::com
 		win_topk_idx_ = static_cast<int*>( engine::core::arena_alloc( arena, W * R * K * sizeof( int ) ) );
 		win_topk_w_ = static_cast<backend::half_t*>( engine::core::arena_alloc( arena, W * R * K * sizeof( backend::half_t ) ) );
 #if defined(ENGINE_BACKEND_CUDA) && ENGINE_BACKEND_CUDA == 1
-		engine::modules::MoE::alloc_tiled( arena, moe_scratch_, window_ * R, config_.top_k, config_.num_experts / tp_, H, config_.moe_intermediate );
+		if ( win_tiled_ ) engine::modules::MoE::alloc_tiled( arena, moe_scratch_, window_ * R, config_.top_k, config_.num_experts / tp_, H, config_.moe_intermediate );
 #endif
 	}
 	int sh_shape[2] = { RW, config_.shared_intermediate };
@@ -918,6 +918,17 @@ bool Qwen4ExpPipeline::load_weights( const char* model_dir, backend::stream_t st
 			rank_, total / kGiB, wb_experts / kGiB, wb_shared / kGiB, ( total - wb_experts - wb_shared ) / kGiB );
 	}
 	if ( loop_.on ) loop_upload( stream );
+	// A prefill window hands the trellis experts all its rows at once: their scratch holds them (NVFP4 has its tiled buffers, GGUF and FP16 experts
+	// run passes of a fixed size)
+	if ( window_ > 1 && !layers_.empty() && layers_[0].experts.type == pod::QuantType::TRELLIS ) {
+		const pod::MoEScratch loaded = moe_scratch_;   // keeps the workspaces the load attached (the MTP head's FP16, FP8, MXFP4 or GGUF experts)
+		moe_scratch_ = engine::modules::MoE::alloc_scratch( *arena_, config_.num_experts / tp_, config_.top_k, config_.hidden_size, config_.moe_intermediate,
+			pod::MAX_ROWS * window_, !runtime::options().mtp_head_dir.empty() );
+		moe_scratch_.gguf_ws = loaded.gguf_ws;
+		moe_scratch_.fp8_ws = loaded.fp8_ws;
+		moe_scratch_.fp16_ws = loaded.fp16_ws;
+		moe_scratch_.fp4_ws = loaded.fp4_ws;
+	}
 	weights_loaded_ = true;
 	return true;
 }

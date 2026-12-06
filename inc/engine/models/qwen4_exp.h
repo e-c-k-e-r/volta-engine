@@ -252,6 +252,7 @@ private:
 	void own_rows( int m );
 	// Prefill window buffers: the window's streams, mixed rows, sublayer outputs, gates and routes (chunk c from row off[c])
 	int window_ = 1;
+	bool win_tiled_ = false;   // the window's NVFP4 experts run the tiled kernels (their buffers sized for the window)
 	float* streams_base_ = nullptr;
 	float* win_streams_ = nullptr;         // [window * R, hc, hidden]
 	backend::half_t* win_mixed_ = nullptr;  // [window * R, hidden]
