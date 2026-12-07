@@ -4,6 +4,10 @@
 
 #include <algorithm>
 #include <cctype>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <thread>
 
 #include <cstdio>
 #include <map>
@@ -21,6 +25,61 @@ struct ChatState {
 	std::shared_ptr<Responder> responder;
 	ConnPtr conn;
 	ChatState( OutputParser p, std::shared_ptr<Responder> r, ConnPtr c ) : parser( std::move( p ) ), responder( std::move( r ) ), conn( std::move( c ) ) {}
+};
+
+// The output of every request (parsing, JSON, socket writes) runs on one thread of its own, in the order the scheduler hands it over: the
+// scheduler's callbacks only queue it, so a decode step does not wait for them (a streamed token costs tens of microseconds there)
+class OutputPump {
+public:
+	static OutputPump& get() {
+		static OutputPump pump;
+		return pump;
+	}
+	void post( std::function<void()> fn ) {
+		{
+			std::lock_guard<std::mutex> lock( mtx_ );
+			queue_.push_back( std::move( fn ) );
+		}
+		cv_.notify_one();
+	}
+	void flush() {
+		if ( std::this_thread::get_id() == thread_.get_id() ) return;
+		std::unique_lock<std::mutex> lock( mtx_ );
+		idle_cv_.wait( lock, [&] { return queue_.empty() && !busy_; } );
+	}
+	bool on_thread() const { return std::this_thread::get_id() == thread_.get_id(); }
+	~OutputPump() {
+		{
+			std::lock_guard<std::mutex> lock( mtx_ );
+			stop_ = true;
+		}
+		cv_.notify_one();
+		if ( thread_.joinable() ) thread_.join();
+	}
+
+private:
+	OutputPump() : thread_( [this] { loop(); } ) {}
+	void loop() {
+		std::deque<std::function<void()>> run;
+		for ( ;; ) {
+			{
+				std::unique_lock<std::mutex> lock( mtx_ );
+				busy_ = false;
+				idle_cv_.notify_all();
+				cv_.wait( lock, [&] { return stop_ || !queue_.empty(); } );
+				if ( queue_.empty() ) return;   // stopping, everything written
+				run.swap( queue_ );
+				busy_ = true;
+			}
+			for ( auto& fn : run ) fn();
+			run.clear();
+		}
+	}
+	std::mutex mtx_;
+	std::condition_variable cv_, idle_cv_;
+	std::deque<std::function<void()>> queue_;
+	bool stop_ = false, busy_ = false;
+	std::thread thread_;
 };
 
 bool ends_with( const std::string& s, const char* suffix ) {
@@ -689,6 +748,9 @@ bool render_request_tokens( engine::runtime::Generator& gen, const ServerConfig&
 	return render_prompt( prompt_model( gen ), cfg, req, &prompt, tokens, images, &media, err );
 }
 
+void flush_output() { OutputPump::get().flush(); }
+bool on_output_thread() { return OutputPump::get().on_thread(); }
+
 bool start_chat( engine::runtime::Generator& gen, const ServerConfig& cfg, ChatRequest req, uint64_t request_id,
 	std::shared_ptr<Responder> responder, const ConnPtr& conn, ApiError* err ) {
 	const auto family = gen.chat_template().model_family();
@@ -820,34 +882,45 @@ bool start_chat( engine::runtime::Generator& gen, const ServerConfig& cfg, ChatR
 		add( prompt.rfind( ds ? "<｜Assistant｜>" : glm ? "<|assistant|>" : gemma ? "<|turn>model" : "<|im_start|>assistant" ), false, 512 );
 	}
 	const bool raw = req.raw;
-	g.on_text = [state, raw]( const std::string& delta ) {
-		if ( state->conn && state->conn->closed() ) return false;
-		if ( raw ) return state->responder->on_event( { OutputEvent::Type::Content, delta, {} } );   // plain text: nothing to parse out
-		std::vector<OutputEvent> events;
-		state->parser.feed( delta, events );
-		for ( const OutputEvent& ev : events ) {
-			if ( !state->responder->on_event( ev ) ) return false;
-		}
+	// The callbacks run on the scheduler thread: they queue the output work on the pump (in order) and only check for a closed connection
+	// themselves (a failed write closes it, so the next callback sees it)
+	auto gone = [state]() { return state->conn && state->conn->closed(); };
+	g.on_text = [state, raw, gone]( const std::string& delta ) {
+		if ( gone() ) return false;
+		OutputPump::get().post( [state, raw, delta]() {
+			if ( raw ) {
+				state->responder->on_event( { OutputEvent::Type::Content, delta, {} } );   // plain text: nothing to parse out
+				return;
+			}
+			std::vector<OutputEvent> events;
+			state->parser.feed( delta, events );
+			for ( const OutputEvent& ev : events ) {
+				if ( !state->responder->on_event( ev ) ) return;
+			}
+		} );
 		return true;
 	};
-	g.on_wait = [state]() { return !( state->conn && state->conn->closed() ) && state->responder->on_wait(); };
-	g.on_admit = [state]( int cached ) { state->responder->on_admit( cached ); };
+	g.on_wait = [state, gone]() {
+		if ( gone() ) return false;
+		OutputPump::get().post( [state]() { state->responder->on_wait(); } );
+		return true;
+	};
+	g.on_admit = [state]( int cached ) { OutputPump::get().post( [state, cached]() { state->responder->on_admit( cached ); } ); };
 	if ( req.logprobs >= 0 ) {
 		const engine::loader::Tokenizer* tk = &gen.tokenizer();
 		g.on_logprobs = [state, tk]( const std::vector<engine::runtime::TokenLogprob>& entries ) {
-			std::vector<LogprobOut> out( entries.size() );
-			for ( size_t i = 0; i < entries.size(); ++i ) {
-				out[i].token = tk->decode_token( entries[i].id );
-				out[i].logprob = entries[i].logprob;
-				for ( int k = 0; k < entries[i].n; ++k ) out[i].top.emplace_back( tk->decode_token( entries[i].ids[k] ), entries[i].logprobs[k] );
-			}
-			state->responder->on_logprobs( out );
+			OutputPump::get().post( [state, tk, entries]() {
+				std::vector<LogprobOut> out( entries.size() );
+				for ( size_t i = 0; i < entries.size(); ++i ) {
+					out[i].token = tk->decode_token( entries[i].id );
+					out[i].logprob = entries[i].logprob;
+					for ( int k = 0; k < entries[i].n; ++k ) out[i].top.emplace_back( tk->decode_token( entries[i].ids[k] ), entries[i].logprobs[k] );
+				}
+				state->responder->on_logprobs( out );
+			} );
 		};
 	}
 	g.on_finish = [state]( engine::runtime::FinishReason reason, const std::string& matched, const engine::runtime::SlotMetrics& m ) {
-		std::vector<OutputEvent> events;
-		state->parser.finish( events );
-		for ( const OutputEvent& ev : events ) state->responder->on_event( ev );
 		Usage u;
 		u.prompt_tokens = m.prompt_tokens;
 		u.cached_tokens = m.cached_tokens;
@@ -857,7 +930,12 @@ bool start_chat( engine::runtime::Generator& gen, const ServerConfig& cfg, ChatR
 		u.gate_score = m.gate_score;
 		u.probes = m.probes;
 		u.gate_fired = m.gate_fired;
-		state->responder->on_finish( reason, matched, state->parser.saw_tool_call(), u );
+		OutputPump::get().post( [state, reason, matched, u]() {
+			std::vector<OutputEvent> events;
+			state->parser.finish( events );
+			for ( const OutputEvent& ev : events ) state->responder->on_event( ev );
+			state->responder->on_finish( reason, matched, state->parser.saw_tool_call(), u );
+		} );
 	};
 	if ( !gen.submit_request( std::move( g ) ) ) {
 		err->status = 503;

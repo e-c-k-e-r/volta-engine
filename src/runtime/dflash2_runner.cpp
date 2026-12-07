@@ -474,7 +474,11 @@ SpecResult DFlash2Runner::speculate( int slot, int anchor, int pos, float depth_
 		int block[pod::MAX_BATCH];
 		block[0] = anchor;
 		for ( int i = 0; i < active; ++i ) block[1 + i] = cands[i];
-		mc.forward( block, active + 1, pos, slot );
+		if ( sampled ) mc.forward( block, active + 1, pos, slot );
+		else {
+			mc.forward_sample( block, pod::BatchRows::causal( active + 1, pos, slot ), preds );
+			have_preds = true;
+		}
 	}
 	mark( SpecProfile::SAMPLE );
 	Candidates cs[pod::MAX_BATCH];

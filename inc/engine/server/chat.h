@@ -132,9 +132,15 @@ public:
 };
 
 // Renders the prompt, applies server defaults and starts the generation. On failure fills err and sends nothing. conn may be null (the library:
-// the responder alone decides when to stop)
+// the responder alone decides when to stop). The responder's calls run in order on the output thread (one for every reply, beside the
+// generator's scheduler thread, which only queues them)
 bool start_chat( engine::runtime::Generator& gen, const ServerConfig& cfg, ChatRequest req, uint64_t request_id,
 	std::shared_ptr<Responder> responder, const ConnPtr& conn, ApiError* err );
+
+// Waits until the output thread has run every responder call queued so far (after the generator's shutdown, before what the responders
+// reference goes away); on_output_thread: the caller is that thread (a responder callback)
+void flush_output();
+bool on_output_thread();
 
 // Prompt length of a request without generating (count_tokens); with dump_requests its rendered prompt is written as a generation's is
 bool count_chat_tokens( engine::runtime::Generator& gen, const ServerConfig& cfg, const ChatRequest& req, uint64_t request_id, int* tokens,

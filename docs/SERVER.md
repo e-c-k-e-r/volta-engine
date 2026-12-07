@@ -24,7 +24,7 @@ Start it with a launch config or flags, see [GETTING_STARTED.md](GETTING_STARTED
 A small HTTP/1.1 server on one epoll thread.
 * a `Connection` is one client socket
   * writes never block the caller: what the socket does not take is queued and flushed on `EPOLLOUT`, and a peer that lets the queue grow past a limit is dropped
-  * this is what lets the scheduler thread stream tokens without a slow client stalling generation
+  * this is what lets the output thread (which runs the responders, `chat.cpp`) stream tokens without a slow client stalling it, and so generation
 * `Router` is a method + path table: exact paths win over prefixes, and a method of `*` matches any (the handler answers 405 itself)
   * handlers run on the epoll thread, unless the route is added with `blocking = true`, which hands the request to a short-lived thread (decoding a large upload, serving a file)
 * helpers for JSON and SSE responses, error bodies shaped like OpenAI's and Anthropic's, and files with single-range `Range` support (used for the generated videos)

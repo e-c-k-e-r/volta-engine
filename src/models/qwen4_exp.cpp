@@ -408,6 +408,7 @@ bool Qwen4ExpPipeline::init( int device_id, pod::MemoryArena& arena, engine::com
 		d_argmax_val_ = static_cast<float*>( engine::core::arena_alloc( arena, R * sizeof( float ) ) );
 		h_argmax_idx_ = static_cast<int*>( engine::core::host_alloc_pinned( R * sizeof( int ) ) );
 		std::memset( h_argmax_idx_, 0, R * sizeof( int ) );
+		h_argmax_val_ = static_cast<float*>( engine::core::host_alloc_pinned( R * sizeof( float ) ) );
 		// the MTP draft chain: the token each step feeds the next, the drafted tokens, the cross-rank argmax row
 		chain_tok_ = static_cast<int*>( engine::core::arena_alloc( arena, sizeof( int ) ) );
 		chain_out_ = static_cast<int*>( engine::core::arena_alloc( arena, pod::MAX_BATCH * sizeof( int ) ) );
@@ -2835,14 +2836,10 @@ bool Qwen4ExpPipeline::sample_local( int* out_tokens, float* out_vals, int count
 	logits_.shape[0] = count;
 	engine::modules::Elementwise::batched_argmax_range( logits_, d_argmax_idx_, d_argmax_val_, lm_shard_real_cols_, count, rank_ * lm_shard_real_cols_, stream );
 	backend::memcpy_async( h_argmax_idx_, d_argmax_idx_, count * sizeof( int ), backend::Copy::D2H, stream );
+	if ( out_vals != nullptr ) backend::memcpy_async( h_argmax_val_, d_argmax_val_, count * sizeof( float ), backend::Copy::D2H, stream );
 	backend::stream_sync( stream );
 	std::memcpy( out_tokens, h_argmax_idx_, count * sizeof( int ) );
-	if ( out_vals != nullptr ) {
-		std::vector<float> h_vals( count );
-		backend::memcpy_async( h_vals.data(), d_argmax_val_, count * sizeof( float ), backend::Copy::D2H, stream );
-		backend::stream_sync( stream );
-		std::memcpy( out_vals, h_vals.data(), count * sizeof( float ) );
-	}
+	if ( out_vals != nullptr ) std::memcpy( out_vals, h_argmax_val_, count * sizeof( float ) );
 	return true;
 }
 

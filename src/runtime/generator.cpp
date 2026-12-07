@@ -1241,9 +1241,8 @@ void Generator::step_batch() {
 		tokens[i] = slots_[ids[i]].last_token;
 		positions[i] = slots_[ids[i]].current_pos;
 	}
-	cluster_.forward( tokens, pod::BatchRows::batched( n, ids, positions ) );
 	int preds[MAX_SLOTS];
-	cluster_.sample( preds, n );
+	cluster_.forward_sample( tokens, pod::BatchRows::batched( n, ids, positions ), preds );
 	bool any_sampled = false;
 	for ( int i = 0; i < n; ++i ) any_sampled = any_sampled || slots_[ids[i]].sp.host();
 	Candidates raw[MAX_SLOTS];

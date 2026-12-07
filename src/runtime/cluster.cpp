@@ -399,6 +399,31 @@ void ModelCluster::forward( const int* tokens, int count, int pos, int slot ) {
 	forward( tokens, pod::BatchRows::causal( count, pos, slot ) );
 }
 
+void ModelCluster::forward_sample( const int* tokens, const pod::BatchRows& rows, int* preds ) {
+	if ( mm_slots_ != 0 ) {
+		forward( tokens, rows );
+		sample( preds, rows.count );
+		return;
+	}
+	ForwardTimer timer{ rows.count };
+	int toks[ENGINE_NUM_GPUS][pod::MAX_VERIFY];
+	float vals[ENGINE_NUM_GPUS][pod::MAX_VERIFY];
+	int sharded[ENGINE_NUM_GPUS] = {};
+	pool_.run( [&]( int d ) {
+		models_[d]->embed_tokens( tokens, rows.count, streams_[d] );
+		models_[d]->forward( rows, streams_[d] );
+		sharded[d] = models_[d]->sample_local( toks[d], vals[d], rows.count, streams_[d] ) ? 1 : 0;
+		if ( !sharded[d] ) backend::stream_sync( streams_[d] );
+	} );
+	backend::set_device( 0 );
+	if ( !sharded[0] ) {
+		models_[0]->sample_tokens( preds, rows.count, streams_[0] );
+		return;
+	}
+	for ( int d = 1; d < tp_; ++d ) ENGINE_ASSERT( sharded[d] != 0, "ModelCluster::forward_sample: vocabulary sharding must be uniform across ranks" );
+	merge_shard_argmax( toks, vals, rows.count, preds );
+}
+
 bool ModelCluster::forward_device( const int* d_tokens, const pod::BatchRows& rows, int* preds ) {
 	if ( mm_slots_ != 0 || !models_[0]->embeds_device_tokens() ) return false;
 	ForwardTimer timer{ rows.count };

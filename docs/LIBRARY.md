@@ -36,7 +36,7 @@ auto engine = volta::Engine::create( config_json, &error );   // or ( config_jso
   library `tp_size` defaults to 1 and the `pin_threads` option to false (the scheduler thread is left to the OS); the config overrides both.
   One Engine per process: a second `create` while one exists fails.
 - Text: `chat( request_json, on_event, error )` takes an OpenAI chat-completions body (messages, tools, tool_choice, max_tokens, sampling,
-  stop, reasoning_effort, ...) and returns the request's id. `on_event` receives `ChatEvent`s in order on the engine's scheduler thread:
+  stop, reasoning_effort, ...) and returns the request's id. `on_event` receives `ChatEvent`s in order on the engine's output thread (one for every reply):
   Content and Reasoning deltas, ToolCall (name and a JSON object of arguments), and a final Finish with `finish_reason` (`stop`, `length`,
   `tool_calls`, `cancelled`) and the usage (prompt / cached / completion tokens, time to first token, decode rate). Returning false from
   `on_event` cancels the reply; so does `cancel( id )`. `count_tokens( request_json, error )` is the prompt length a body renders to.
@@ -82,7 +82,8 @@ engine->release_context( ctx.tokens, /*drop*/ false, &error );   // evictable ag
   line) is prefilled again, so a prompt that keeps its unchanging parts first gets the most from the cache.
 - A system block of at least 1024 tokens is pinned when it is first prefilled, for every later conversation that shares it
   (`prefix_pin_system`); a host with many distinct system prompts (one per character) can set it false so they age out like any prefix.
-- These calls are not for an `on_event` callback: `prefill` waits for the scheduler thread that runs the callbacks, and the others run on it.
+- These calls are not for an `on_event` callback: `prefill` waits for its reply's finish, which the thread running the callbacks delivers, and the
+  others wait for the scheduler thread.
 
 ## The Vulkan device
 

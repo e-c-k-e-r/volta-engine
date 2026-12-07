@@ -410,6 +410,7 @@ private:
 	pod::TensorView chain_row_;
 	float* d_argmax_val_ = nullptr;
 	int* h_argmax_idx_ = nullptr;
+	float* h_argmax_val_ = nullptr;
 	float* samp_part_v_ = nullptr;
 	int* samp_part_i_ = nullptr;
 	int* samp_counters_ = nullptr;

@@ -249,6 +249,7 @@ struct Engine::Impl {
 		if ( speech_thread.joinable() ) speech_thread.join();
 		if ( gen ) gen->shutdown();
 		gen.reset();
+		engine::server::flush_output();   // the replies' last callbacks reference this
 	}
 };
 
@@ -439,8 +440,8 @@ int Engine::prefill( const std::string& request_json, const Media& media, std::s
 		*error = "the prefix cache is off (prefix_cache_gib 0, or a model that cannot snapshot)";
 		return -1;
 	}
-	if ( P.gen->on_scheduler_thread() ) {
-		*error = "prefill waits for the scheduler thread: not from an on_event callback";
+	if ( P.gen->on_scheduler_thread() || engine::server::on_output_thread() ) {
+		*error = "prefill waits for its reply's finish, which the thread running the callbacks delivers: not from an on_event callback";
 		return -1;
 	}
 	engine::server::ChatRequest req;

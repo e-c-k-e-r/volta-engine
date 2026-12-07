@@ -67,8 +67,9 @@ backend.
   after an image continues from the image's largest grid extent; Gemma 4's image rows attend to their whole image, so a forward holds whole images.
   Prefix-cache keys use the image content, not the placeholder ids.
 - **Serving**: the scheduler thread owns the slots; the server thread parses requests, renders the chat template, and each
-  response streams through a responder that parses reasoning and tool calls out of the text as it is generated. Connections
-  have a non-blocking outbound queue, so a slow client cannot stall generation.
+  response streams through a responder that parses reasoning and tool calls out of the text as it is generated. The responders run
+  on one output thread (the scheduler only queues the text), and connections have a non-blocking outbound queue, so neither the
+  formatting nor a slow client stalls generation.
 - **Prefix cache**: sequence snapshots (recurrent state, KV rows, drafter taps) in pinned host RAM, stored as a tree of
   segments keyed by exact token prefixes; a request resumes from the deepest cached prefix of its prompt that holds a state.
   Making room drops the least recently used leaf or strips a node with descendants to its KV rows (its state and taps go), so

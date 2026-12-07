@@ -203,11 +203,13 @@ SpecResult MtpRunner::speculate( int slot, int anchor, int pos, float depth_thre
 	block[0] = anchor;
 	for ( int i = 0; i < active; ++i ) block[1 + i] = cands[i];
 	mc.set_spec_snapshot( true );
-	mc.forward( block, active + 1, pos, slot );
 	int preds[pod::MAX_BATCH];
 	Candidates cs[pod::MAX_BATCH];
-	if ( sampled ) mc.sample_topk( active + 1, cs );
-	else mc.sample( preds, active + 1 );
+	if ( sampled ) {
+		mc.forward( block, active + 1, pos, slot );
+		mc.sample_topk( active + 1, cs );
+	}
+	else mc.forward_sample( block, pod::BatchRows::causal( active + 1, pos, slot ), preds );
 	if ( sampled && sp->logprobs >= 0 ) {
 		std::copy( cs, cs + active + 1, res.rows );
 		res.has_rows = true;

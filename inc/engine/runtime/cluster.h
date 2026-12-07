@@ -46,6 +46,8 @@ public:
 	// Embed + forward on all ranks (Mode A causal block or Mode B batched rows), synchronized.
 	void forward( const int* tokens, const pod::BatchRows& rows );
 	void forward( const int* tokens, int count, int pos, int slot );
+	// forward then sample( preds, rows.count ) in one pass of the rank threads (the argmax queued behind the forward, one wait)
+	void forward_sample( const int* tokens, const pod::BatchRows& rows, int* preds );
 	// The same with the ids in device 0's memory, written by work already queued on rank 0's stream (a drafter's tokens): every rank's stream
 	// waits for that work on the device, so the forward is queued before the host has the ids. With preds, the greedy argmax of every row
 	// follows in the same queue (as sample). False (nothing run) when the model embeds host ids only or a slot has images
