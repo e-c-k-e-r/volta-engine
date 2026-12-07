@@ -166,7 +166,10 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
 
 * **Qwen4-35B-A3B experts sliced over the ranks** (GLM's `expert_shard` layout: every rank a quarter of every expert's width, NVFP4):
   bench_nvfp4_moe at 8 rows 85 us a layer against 50-80 for the expert-parallel layout's ranks (a slice route costs ~1.2 us against ~2.7
-  for a whole expert); 16 rows 131 against 121. The balance gain goes to the per-expert cost of the narrow slices.
+  for a whole expert); 16 rows 131 against 121. The balance gain goes to the per-expert cost of the narrow slices. Also with a down projection
+  that sums one output tile's routes of every expert in one block (no partial buffer or completion count): 8 rows 90 us, 16 rows 124. The
+  imbalance it would remove is measurable (the HC site after the experts waits ~10 us a layer at 8 rows), but a rank's ~57 expert slices
+  cost more than its ~16 whole experts of the same bytes.
 * **Qwen4-35B-A3B's shared expert sliced over the ranks** (`shared_slice`, as GLM / DeepSeek): every rank's side stream then carries the
   latency-bound chain of four small projections beside the router and the experts. bench_decode 1 / 8 / 16 rows 5.89 / 8.67 / 11.55 ->
   6.00 / 8.86 / 11.71 ms. Without the shared expert at all (timing only) the forward is 0.21-0.24 ms shorter, the bound for fusing it into
