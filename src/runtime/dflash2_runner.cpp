@@ -583,9 +583,9 @@ SpecResult DFlash2Runner::speculate( int slot, int anchor, int pos, float depth_
 }
 
 int DFlash2Runner::joint_max() const {
-	// by default as many whole blocks as the model's verify forward holds
+	// by default four slots (their blocks cut to fit a 16-row forward), or as many whole blocks as a larger verify forward holds
 	const int opt = runtime::options().spec_joint_max, whole = ( mc_ != nullptr ? mc_->verify_rows() : pod::MAX_BATCH ) / models::kDraftM;
-	return MIN( MAX( opt > 0 ? opt : whole, 1 ), pod::MAX_VERIFY / 2 );
+	return MIN( MAX( opt > 0 ? opt : MAX( 4, whole ), 1 ), pod::MAX_VERIFY / 2 );
 }
 
 bool DFlash2Runner::joint() const {

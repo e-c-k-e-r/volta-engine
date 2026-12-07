@@ -181,8 +181,8 @@ afterwards, and a DFlash2 drafter's taps are published for each chunk's rows fro
   in one forward of up to 16 rows (`spec_joint`; with 4 slots the blocks are 4 rows). The DFlash2 drafter (`draft_model_dir` = `Qwen3.8-Flash-Next-DFlash2`, `configs/flash_next_dflash2.json`) drafts a block per round
   from the outputs of layers 5, 15, 25, 35 and 45 (each the mean of the four streams), kept in a per-slot ring of the last 2048 positions that
   prefix-cache snapshots carry; it is tensor-parallel like the target, and the blocks of concurrent slots are verified in one forward of up
-  to `spec_verify_rows` rows (16: two slots' whole blocks; up to 64, eight; `spec_joint_max` sets how many slots share a round, cutting their
-  blocks to fit). Greedy output equals plain decoding with either.
+  to `spec_verify_rows` rows (16 by default, four slots a round with their blocks cut to fit; 64 holds eight whole blocks; `spec_joint_max`
+  sets how many slots share a round). Greedy output equals plain decoding with either.
 * Context: decode attends the QSA selection through a sparse kernel, so it stays nearly flat in context; the 256K window with 2 slots fits.
   Prefill chunks past the budget run the sparse attention on consecutive rows together (`qsa_group`): a block takes the union of their
   selected keys once and masks each key to the rows that chose it.
