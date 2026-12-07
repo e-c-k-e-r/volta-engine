@@ -125,7 +125,8 @@ struct Attention {
 		const int* idx,
 		const int* nkeys,
 		int idx_stride,
-		backend::stream_t stream = nullptr
+		backend::stream_t stream = nullptr,
+		bool per_row = false   // rows of distinct slots: no key lists shared between consecutive rows
 	);
 };
 

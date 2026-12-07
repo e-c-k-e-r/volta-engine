@@ -1652,7 +1652,8 @@ void Attention::forward_sparse(
 	const int* idx,
 	const int* nkeys,
 	int idx_stride,
-	cudaStream_t stream
+	cudaStream_t stream,
+	bool per_row
 ) {
 	ENGINE_ASSERT( kv.ring == 0, "Attention::forward_sparse: no ring caches" );
 	ENGINE_ASSERT( kv.vq != KVQ::Q4, "Attention::forward_sparse: Q4 values are not supported" );
@@ -1663,7 +1664,7 @@ void Attention::forward_sparse(
 	const bool tc_fits = true;
 #endif
 	static const bool grouped_on = engine::runtime::options().qsa_group;
-	if ( tc_fits && grouped_on && count > pod::MAX_BATCH && head_dim == 256 && num_q_heads % num_kv_heads == 0 && PA_BQ % ( num_q_heads / num_kv_heads ) == 0
+	if ( tc_fits && grouped_on && !per_row && count > pod::MAX_BATCH && head_dim == 256 && num_q_heads % num_kv_heads == 0 && PA_BQ % ( num_q_heads / num_kv_heads ) == 0
 		&& PA_BQ / ( num_q_heads / num_kv_heads ) <= SPU_ROWS && idx_stride >= 4 * SPU_SEL ) {
 		// Prefill rows: tensor-core kernel, a block per (group of 32 / G consecutive rows, kv head) over the union of the group's key lists
 		const int G = num_q_heads / num_kv_heads, rpg = PA_BQ / G, groups = ( count + rpg - 1 ) / rpg;

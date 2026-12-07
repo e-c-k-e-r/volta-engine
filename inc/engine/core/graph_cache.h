@@ -28,8 +28,10 @@ public:
 	GraphCache& operator=( const GraphCache& ) = delete;
 	~GraphCache() { reset(); }
 
+	// per_row: rows past MAX_BATCH that are not one sequence (a joint verify, BatchRows::per_row) replay graphs up to MAX_VERIFY rows; a sequence
+	// of that size is a prefill chunk and runs eagerly
 	template <typename Body>
-	void run( int m, backend::stream_t stream, Body&& body, int variant = 0 ) {
+	void run( int m, backend::stream_t stream, Body&& body, int variant = 0, bool per_row = false ) {
 		ENGINE_ASSERT( variant >= 0 && variant < kVariants, "GraphCache::run: variant out of range" );
 		ENGINE_ASSERT( m >= 1 && m <= pod::MAX_ROWS, "GraphCache::run: row count out of range" );
 #if !ENGINE_BACKEND_HAS_GRAPHS
@@ -38,7 +40,7 @@ public:
 		return;
 #else
 		// Prefill chunks (above the decode sizes) run eagerly: a graph per chunk size would never be replayed.
-		if ( !enabled_ || stream == nullptr || m > pod::MAX_BATCH || eager_[m][variant] ) {
+		if ( !enabled_ || stream == nullptr || m > ( per_row ? pod::MAX_VERIFY : pod::MAX_BATCH ) || eager_[m][variant] ) {
 			body( stream );
 			return;
 		}
@@ -71,7 +73,7 @@ public:
 
 	// Caller must have the owning device current
 	void reset() {
-		for ( int m = 0; m <= pod::MAX_BATCH; ++m ) {
+		for ( int m = 0; m <= pod::MAX_VERIFY; ++m ) {
 			for ( int v = 0; v < kVariants; ++v ) {
 				if ( exec_[m][v] ) {
 					backend::graph_exec_destroy( exec_[m][v] );
@@ -88,9 +90,9 @@ public:
 
 private:
 	static constexpr int kVariants = 4;
-	backend::graph_exec_t exec_[pod::MAX_BATCH + 1][kVariants] = {};
-	bool warm_[pod::MAX_BATCH + 1][kVariants] = {};
-	bool eager_[pod::MAX_BATCH + 1][kVariants] = {};   // the backend could not capture the body for this row count
+	backend::graph_exec_t exec_[pod::MAX_VERIFY + 1][kVariants] = {};
+	bool warm_[pod::MAX_VERIFY + 1][kVariants] = {};
+	bool eager_[pod::MAX_VERIFY + 1][kVariants] = {};   // the backend could not capture the body for this row count
 	bool enabled_ = true;
 	unsigned long long replays_ = 0;
 };

@@ -101,7 +101,7 @@ public:
 	// Greedy argmax of the last forward's first `count` rows (rank 0).
 	void sample( int* out, int count );
 	// the largest logit over the ranks' shard winners (ties keep the lower id)
-	void merge_shard_argmax( const int ( *toks )[pod::MAX_BATCH], const float ( *vals )[pod::MAX_BATCH], int count, int* out ) const;
+	void merge_shard_argmax( const int ( *toks )[pod::MAX_VERIFY], const float ( *vals )[pod::MAX_VERIFY], int count, int* out ) const;
 
 	// Top-16 candidates (merged across the vocabulary shards, descending) for each of the last forward's first
 	// `count` rows, for temperature / top-p sampling. Synchronizes.
@@ -163,6 +163,7 @@ public:
 	void commit_spec_rows( int slot, int first_row, int last_row );
 	bool spec_commit_always() const;
 	bool spec_joint_rows() const;
+	int verify_rows() const;   // most rows of a speculative verify forward (the model's verify_rows)
 	bool has_spec_state() const;
 
 	// Speculative decoding (DFlash2). The round itself lives in DFlash2Runner.

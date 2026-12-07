@@ -307,6 +307,8 @@ public:
 	// A joint verify (several slots' blocks in one batch) keeps the post-row state snapshot of every row whatever its slot: commit_spec_row takes a
 	// row of the whole batch, and a slot whose block is accepted whole is already at its state after its last row
 	virtual bool spec_joint_rows() const { return false; }
+	// Most rows of a speculative verify forward (a joint round's blocks): above MAX_BATCH they run eagerly as per-row rows (BatchRows::per_row)
+	virtual int verify_rows() const { return pod::MAX_BATCH; }
 	virtual bool has_spec_state() const { return false; }   // recurrent state a verify forward must publish per row and a round repairs (set_spec_snapshot / commit_spec_rows)
 	virtual void commit_spec_row( int slot_id, int row, backend::stream_t stream = nullptr ) { (void) slot_id; (void) row; (void) stream; ENGINE_ASSERT( false, "model has no speculative state slots" ); }
 

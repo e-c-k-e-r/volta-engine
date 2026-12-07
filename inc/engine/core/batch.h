@@ -8,6 +8,8 @@ namespace pod {
 
 // Maximum rows of a decode / speculative forward: the sizes a CUDA graph is captured for.
 static constexpr int MAX_BATCH = 16;
+// Most rows of a speculative verify forward (the blocks of a joint round); a model allowing more than MAX_BATCH (verify_rows) runs them eagerly
+static constexpr int MAX_VERIFY = 64;
 // Capacity of a BatchRows: a prefill chunk may run up to this many rows in one eager forward.
 static constexpr int MAX_ROWS = 512;
 
@@ -28,6 +30,9 @@ struct BatchRows {
 
 	int count = 1;
 	int logits_mode = LOGITS_ALL;
+	// Rows that are not one causal sequence (Mode B, or the blocks of several slots verified together): a forward of more than MAX_BATCH such
+	// rows keeps the per-row kernels instead of the prefill ones that walk a single sequence
+	int per_row = 0;
 	int slot[MAX_ROWS] = {};
 	int pos[MAX_ROWS] = {};
 	// Multimodal rotary positions (M-RoPE). With mrope != 0, row m rotates by rope_pos[0..2][m] (time, height, width) instead of
@@ -58,6 +63,7 @@ struct BatchRows {
 		ENGINE_ASSERT( count >= 1 && count <= MAX_ROWS, "BatchRows::batched: count out of range" );
 		BatchRows r;
 		r.count = count;
+		r.per_row = 1;
 		for ( int m = 0; m < count; ++m ) {
 			r.slot[m] = slot_ids[m];
 			r.pos[m] = positions[m];

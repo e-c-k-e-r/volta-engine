@@ -290,8 +290,9 @@ bool Qwen4ExpPipeline::init( int device_id, pod::MemoryArena& arena, engine::com
 	backend::memset_sync( state_.conv_history, 0, static_cast<size_t>( S ) * state_.slot_conv_floats * sizeof( float ) );
 	// Only with a speculator: nothing else commits a row's state
 	if ( speculation_ != Speculation::None ) {
-		state_.gdn_snap = static_cast<float*>( engine::core::arena_alloc( arena, kSnapRows * state_.slot_gdn_floats * sizeof( float ) ) );
-		state_.conv_snap = static_cast<float*>( engine::core::arena_alloc( arena, kSnapRows * state_.slot_conv_floats * sizeof( float ) ) );
+		verify_rows_ = MIN( MAX( runtime::options().spec_verify_rows, pod::MAX_BATCH ), pod::MAX_VERIFY );
+		state_.gdn_snap = static_cast<float*>( engine::core::arena_alloc( arena, static_cast<size_t>( verify_rows_ ) * state_.slot_gdn_floats * sizeof( float ) ) );
+		state_.conv_snap = static_cast<float*>( engine::core::arena_alloc( arena, static_cast<size_t>( verify_rows_ ) * state_.slot_conv_floats * sizeof( float ) ) );
 	}
 	state_.d_snap_on = static_cast<int*>( engine::core::arena_alloc( arena, sizeof( int ) ) );
 	backend::memset_sync( state_.d_snap_on, 0, sizeof( int ) );
@@ -1048,6 +1049,8 @@ void Qwen4ExpPipeline::forward( const pod::BatchRows& rows, backend::stream_t st
 	ENGINE_ASSERT( rows.count >= 1 && rows.count <= pod::MAX_ROWS, "Qwen4ExpPipeline::forward: row count out of range" );
 	backend::set_device( rank_ );
 	const int m = rows.count;
+	per_row_ = rows.per_row != 0;
+	ENGINE_ASSERT( !per_row_ || m <= verify_rows_ || m <= pod::MAX_BATCH, "Qwen4ExpPipeline::forward: per-row rows above the verify capacity" );
 	streams_.data = streams_base_;   // a prefill window may have left a later chunk's streams selected
 	static const bool ple_timing = runtime::options().ple_log;
 	if ( ple_timing && rank_ == 0 ) ple_times().forward_start( m );
@@ -1063,11 +1066,11 @@ void Qwen4ExpPipeline::forward( const pod::BatchRows& rows, backend::stream_t st
 		for ( int r = 0; r < m; ++r ) qsa_wide_ = qsa_wide_ || rows.pos[r] + 1 > runtime::options().qsa_wide;
 	// Prefill rows decode the n-gram embeddings on the host while the GPU runs the layers before the PLE layer (forward_body); decode rows
 	// (replayed graph) have them ready up front
-	ple_rows_ = ( m > pod::MAX_BATCH ) ? &rows : nullptr;
+	ple_rows_ = seq_rows( m ) ? &rows : nullptr;
 	if ( !ple_rows_ ) ple_prepare( rows, m, stream );
 	// Decode-sized forwards replay a per-row-count graph (the body reads slots, positions and the n-gram rows from device memory)
 	if ( steer_.capturing() ) forward_body( m, stream );   // a probe: the capture list is host state a graph would freeze
-	else graphs_.run( m, stream, [&]( backend::stream_t s ) { forward_body( m, s ); }, ( attn_tc_ ? 1 : 0 ) | ( qsa_wide_ ? 2 : 0 ) );   // the attention path differs for rows of one slot, the QSA selection past qsa_wide
+	else graphs_.run( m, stream, [&]( backend::stream_t s ) { forward_body( m, s ); }, ( attn_tc_ ? 1 : 0 ) | ( qsa_wide_ ? 2 : 0 ), per_row_ );   // the attention path differs for rows of one slot, the QSA selection past qsa_wide; verify blocks past MAX_BATCH replay too
 }
 
 void Qwen4ExpPipeline::trace_rows( int tag, const void* dev, bool streams, int m, backend::stream_t stream, int cols ) {
@@ -1482,7 +1485,7 @@ void Qwen4ExpPipeline::attention_forward( const Qwen4ExpLayerWeights& lw, int at
 	QSA::pool_update( qsa_ring_, qsa_pool_, lw.idx_k_norm.ptr<const backend::half_t>(), attn_idx, m, d_rows_, qsa_ring_slot_, qsa_pool_slot_, qsa_max_pools_,
 		config_.rot_dim, config_.rope_theta, config_.rms_norm_eps, sx );
 	// Decode-sized rows always take the sparse path (it runs rows below the budget densely): the captured graph cannot depend on the position
-	const bool sparse = !qsa_off && ( m <= pod::MAX_BATCH || key_hint_ >= ( config_.indexer_budget / QSA::POOL + 1 ) * QSA::POOL );
+	const bool sparse = !qsa_off && ( !seq_rows( m ) || key_hint_ >= ( config_.indexer_budget / QSA::POOL + 1 ) * QSA::POOL );
 	if ( sparse ) {
 		// the tensor-core scorer from 4 rows (a 16-row fragment holds 4 rows' heads), and for every row count past qsa_wide; one to three rows
 		// below it score faster on the scalar kernel (bench_qsa: 18 against 26 us a layer at 128K tokens, 46 against 36 at 256K)
@@ -1518,11 +1521,11 @@ void Qwen4ExpPipeline::attention_forward( const Qwen4ExpLayerWeights& lw, int at
 	if ( overlap ) backend::stream_join( stream, sx );
 	if ( sparse ) {
 		engine::modules::Attention::forward_sparse( kv, q_buf_, gate_attn_buf_, attn_out_, kv_slot_stride, attn_idx, d_rows_, m, q_heads_, kv_heads_, hd,
-			config_.max_seq, qsa_idx_, qsa_nkeys_, engine::modules::DSA::KPAD, stream );
+			config_.max_seq, qsa_idx_, qsa_nkeys_, engine::modules::DSA::KPAD, stream, per_row_ );
 	}
 	else {
 		engine::modules::Attention::forward_prefill( kv, q_buf_, gate_attn_buf_, attn_out_, kv_slot_stride, attn_idx, d_rows_, m, q_heads_, kv_heads_, hd,
-			config_.max_seq, stream, m > pod::MAX_BATCH ? key_hint_ : 0, m <= pod::MAX_BATCH && !attn_tc_ );
+			config_.max_seq, stream, seq_rows( m ) ? key_hint_ : 0, !seq_rows( m ) && !attn_tc_ );
 	}
 	hessian( hess_layer_, 2, attn_out_.data, q_heads_ * hd, m, stream );
 	engine::modules::Linear::forward( attn_out_, lw.o_proj, y_, stream );
@@ -1555,7 +1558,7 @@ void Qwen4ExpPipeline::gdn_forward( const Qwen4ExpLayerWeights& lw, int linear_i
 
 	float* hist = state_.conv_history + static_cast<size_t>( linear_idx ) * channels * 3;
 	float* layer_state = state_.gdn_states + static_cast<size_t>( linear_idx ) * v_heads * 128 * 128;
-	const int snap_rows = MIN( m, kSnapRows );
+	const int snap_rows = MIN( m, verify_rows_ );
 	float* conv_snap = state_.conv_snap ? state_.conv_snap + static_cast<size_t>( linear_idx ) * channels * 3 : nullptr;
 	float* gdn_snap = state_.gdn_snap ? state_.gdn_snap + static_cast<size_t>( linear_idx ) * v_heads * 128 * 128 : nullptr;
 
@@ -1563,7 +1566,7 @@ void Qwen4ExpPipeline::gdn_forward( const Qwen4ExpLayerWeights& lw, int linear_i
 	pod::TensorView out_rows = pod::make_tensor_2d( gdn_out_.ptr<backend::half_t>(), pod::DType::FP16, m, v_heads * 128 );
 	pod::TensorView z_rows = pod::make_tensor_2d( z_buf_.ptr<backend::half_t>(), pod::DType::FP16, m, v_heads * 128 );
 
-	if ( m > pod::MAX_BATCH ) {
+	if ( seq_rows( m ) ) {
 		pod::TensorView conv_rows = pod::make_tensor_2d( conv_out_.ptr<backend::half_t>(), pod::DType::FP16, m, channels );
 		engine::modules::GDN::causal_conv1d_silu_tiled( qkv_rows, conv_rows, hist, lw.conv1d_w, channels, m, d_rows_, state_.slot_conv_floats, stream );
 		qkv_rows = conv_rows;
@@ -1574,7 +1577,7 @@ void Qwen4ExpPipeline::gdn_forward( const Qwen4ExpLayerWeights& lw, int linear_i
 	}
 	engine::modules::GDN::l2_norm_heads( qkv_rows, k_heads, config_.linear_head_dim, stream, false, m, channels );
 	if ( overlap ) backend::stream_join( stream, sk );
-	if ( m > pod::MAX_BATCH && runtime::options().gdn_chunked ) {
+	if ( seq_rows( m ) && runtime::options().gdn_chunked ) {
 		engine::modules::GDN::recurrent_step_chunked( layer_state, qkv_rows, gate_rows, beta_rows, out_rows, k_heads, v_heads, config_.linear_head_dim, m, d_rows_,
 			state_.slot_gdn_floats, gdn_chunk_scratch_, stream );
 	}
@@ -1783,7 +1786,7 @@ void Qwen4ExpPipeline::moe_forward( const Qwen4ExpLayerWeights& lw, int m, backe
 	// A prefill chunk reads the layer's cold experts from device scratch, copied a layer ahead (the tier's explicit copy; reading them from host memory per
 	// tile of rows re-reads every cold expert once per tile)
 	const int tier_li = ( &lw >= layers_.data() && &lw < layers_.data() + layers_.size() ) ? static_cast<int>( &lw - layers_.data() ) : -1;
-	const bool staged = m > pod::MAX_BATCH && tier_li >= 0 && tier_.prefill_staging() && tier_.stage_begin( tier_li, stream );
+	const bool staged = seq_rows( m ) && tier_li >= 0 && tier_.prefill_staging() && tier_.stage_begin( tier_li, stream );
 	if ( staged && tier_li + 1 < tier_layers_ ) tier_.stage_prefetch( tier_li + 1, stream );
 	const bool on_cpu = cpu_.usable( tier_, tier_li, m );
 	if ( on_cpu ) engine::modules::CpuExperts::post( mixed_.ptr<const backend::half_t>(), topk_idx_, topk_w_, m, config_.top_k, H, rank_ * per_rank, ( rank_ + 1 ) * per_rank,
@@ -2237,6 +2240,7 @@ void Qwen4ExpPipeline::forward_window( const int* tokens, const pod::BatchRows* 
 		win_off_[c] = off[c];
 	}
 	win_n_ = n;
+	per_row_ = false;
 	const int total = off[n];
 	void* const mixed0 = mixed_.data;
 	void* const y0 = y_.data;
@@ -2529,7 +2533,7 @@ void Qwen4ExpPipeline::set_spec_snapshot( bool on, backend::stream_t stream ) {
 }
 
 void Qwen4ExpPipeline::commit_spec_row( int slot_id, int row, backend::stream_t stream ) {
-	ENGINE_ASSERT( slot_id >= 0 && slot_id < config_.max_slots && row >= 0 && row < kSnapRows, "Qwen4ExpPipeline::commit_spec_row: out of range" );
+	ENGINE_ASSERT( slot_id >= 0 && slot_id < config_.max_slots && row >= 0 && row < verify_rows_, "Qwen4ExpPipeline::commit_spec_row: out of range" );
 	backend::set_device( rank_ );
 	backend::memcpy_async( state_.gdn_states + static_cast<size_t>( slot_id ) * state_.slot_gdn_floats, state_.gdn_snap + static_cast<size_t>( row ) * state_.slot_gdn_floats,
 		state_.slot_gdn_floats * sizeof( float ), backend::Copy::D2D, stream );

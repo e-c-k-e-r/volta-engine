@@ -161,6 +161,7 @@ public:
 	void mtp_save_hist( int src_row, int rows, int dst_row, backend::stream_t stream = nullptr ) override;
 	bool mtp_joint() const override { return true; }
 	bool spec_joint_rows() const override { return true; }
+	int verify_rows() const override { return verify_rows_; }
 	void mtp_step_rows( const pod::BatchRows& rows, const int* tokens, int hidden_mode, int hist_row0, const int* out_rows, int n_out, backend::stream_t stream = nullptr ) override;
 	ENGINE_SPARSE_HEAD_HOOKS( sparse_, lm_head_, rank_ )
 	void mtp_gather_hist( const int* src_rows, int count, backend::stream_t stream = nullptr ) override;
@@ -300,6 +301,9 @@ private:
 	bool snap_taps_ = false;             // a drafter is attached: forwards publish taps and snapshots carry the ring rows
 	bool tap_site_mix_ = false;          // the drafter reads a layer boundary as the next layer's attention-site input (publish_taps)
 	bool tap_pass0_ = true;              // a looped core's later passes publish no taps
+	int verify_rows_ = pod::MAX_BATCH;   // spec_verify_rows: the rows the per-row GDN state snapshots hold
+	bool per_row_ = false;               // the forward's rows are not one sequence (BatchRows::per_row): no single-sequence kernels above MAX_BATCH
+	bool seq_rows( int m ) const { return m > pod::MAX_BATCH && !per_row_; }
 	size_t tap_snapshot_bytes( int tokens ) const;
 	engine::modules::ExpertTier tier_;   // expert_cache < 1: resident experts' codes in device slots, the rest in pinned host memory
 	pod::MemoryArena host_arena_{};

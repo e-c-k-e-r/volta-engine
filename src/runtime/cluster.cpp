@@ -407,8 +407,8 @@ bool ModelCluster::forward_device( const int* d_tokens, const pod::BatchRows& ro
 		backend::set_device( d );
 		backend::stream_wait_peer( streams_[d], streams_[0], 0 );
 	}
-	int toks[ENGINE_NUM_GPUS][pod::MAX_BATCH];
-	float vals[ENGINE_NUM_GPUS][pod::MAX_BATCH];
+	int toks[ENGINE_NUM_GPUS][pod::MAX_VERIFY];
+	float vals[ENGINE_NUM_GPUS][pod::MAX_VERIFY];
 	int sharded[ENGINE_NUM_GPUS] = {};
 	pool_.run( [&]( int d ) {
 		models_[d]->embed_tokens_device( d_tokens, 0, rows.count, streams_[d] );
@@ -456,8 +456,8 @@ int ModelCluster::dfly2_draft( int slot, int pos, int anchor, int* drafts, float
 	int prev = anchor, kept = 0;
 	double reach = 1.0;
 	for ( int s = 1; s < B; ++s ) {
-		int toks[ENGINE_NUM_GPUS][pod::MAX_BATCH];
-		float vals[ENGINE_NUM_GPUS][pod::MAX_BATCH];
+		int toks[ENGINE_NUM_GPUS][pod::MAX_VERIFY];
+		float vals[ENGINE_NUM_GPUS][pod::MAX_VERIFY];
 		float part[ENGINE_NUM_GPUS][2] = {};   // per rank: the max and the sum of exp( x - max ) over its vocabulary shard
 		const auto ts0 = clk::now();
 		pool_.run( [&]( int d ) {
@@ -649,10 +649,10 @@ int ModelCluster::prefill( const int* tokens, int count, int slot, int chunk, Ca
 }
 
 void ModelCluster::sample_topk( int count, Candidates* out ) {
-	ENGINE_ASSERT( count >= 1 && count <= pod::MAX_BATCH, "ModelCluster::sample_topk: row count out of range" );
+	ENGINE_ASSERT( count >= 1 && count <= pod::MAX_VERIFY, "ModelCluster::sample_topk: row count out of range" );
 	constexpr int K = kSampleTopK;
-	float vals[ENGINE_NUM_GPUS][pod::MAX_BATCH * K];
-	int ids[ENGINE_NUM_GPUS][pod::MAX_BATCH * K];
+	float vals[ENGINE_NUM_GPUS][pod::MAX_VERIFY * K];
+	int ids[ENGINE_NUM_GPUS][pod::MAX_VERIFY * K];
 	int ok[ENGINE_NUM_GPUS] = {};
 	pool_.run( [&]( int d ) {
 		ok[d] = models_[d]->topk_local( vals[d], ids[d], count, streams_[d] ) ? 1 : 0;
@@ -688,7 +688,7 @@ void ModelCluster::sample_topk( int count, Candidates* out ) {
 	}
 	if ( logprobs_ ) {
 		// per rank: the max and the sum of exp( x - max ) over its vocabulary shard; combined into the log-sum-exp of the whole row
-		float part[ENGINE_NUM_GPUS][pod::MAX_BATCH * 2];
+		float part[ENGINE_NUM_GPUS][pod::MAX_VERIFY * 2];
 		pool_.run( [&]( int d ) { ok[d] = models_[d]->lse_local( part[d], count, streams_[d] ) ? 1 : 0; } );
 		for ( int r = 0; r < count; ++r ) {
 			float m = -INFINITY;
@@ -707,8 +707,8 @@ void ModelCluster::sample( int* out, int count ) {
 	// is the largest logit across ranks. Each rank syncs its own stream inside sample_local, so by the
 	// time the fan-out returns all four (token, logit) pairs are in host memory. Ties keep the lower
 	// token id, matching the single-shard argmax tie-break.
-	int toks[ENGINE_NUM_GPUS][pod::MAX_BATCH];
-	float vals[ENGINE_NUM_GPUS][pod::MAX_BATCH];
+	int toks[ENGINE_NUM_GPUS][pod::MAX_VERIFY];
+	float vals[ENGINE_NUM_GPUS][pod::MAX_VERIFY];
 	int sharded[ENGINE_NUM_GPUS] = {};
 	pool_.run( [&]( int d ) {
 		toks[d][0] = -1;
@@ -724,7 +724,7 @@ void ModelCluster::sample( int* out, int count ) {
 	merge_shard_argmax( toks, vals, count, out );
 }
 
-void ModelCluster::merge_shard_argmax( const int ( *toks )[pod::MAX_BATCH], const float ( *vals )[pod::MAX_BATCH], int count, int* out ) const {
+void ModelCluster::merge_shard_argmax( const int ( *toks )[pod::MAX_VERIFY], const float ( *vals )[pod::MAX_VERIFY], int count, int* out ) const {
 	for ( int r = 0; r < count; ++r ) {
 		int best = toks[0][r];
 		float best_val = vals[0][r];
@@ -1126,6 +1126,10 @@ bool ModelCluster::spec_commit_always() const {
 
 bool ModelCluster::spec_joint_rows() const {
 	return models_[0] && models_[0]->spec_joint_rows();
+}
+
+int ModelCluster::verify_rows() const {
+	return models_[0] ? models_[0]->verify_rows() : pod::MAX_BATCH;
 }
 
 void ModelCluster::commit_spec_rows( int slot, int first_row, int last_row ) {
