@@ -324,6 +324,11 @@ static pod::LinearWeight load_shard(
 	int tp_size,
 	cudaStream_t stream
 ) {
+	// draft_nvfp4: an unquantized drafter's projection quantized to NVFP4 here (round to nearest), for the skinny NVFP4 kernels
+	char wkey[256];
+	std::snprintf( wkey, sizeof( wkey ), "%s.weight", key );
+	if ( engine::runtime::options().draft_nvfp4 && repo.find( wkey ) != nullptr )
+		return repo.quantize_nvfp4_slice( key, arena, slice_dim == 1, tp_size <= 1 ? 0 : rank, tp_size <= 1 ? 1 : tp_size, 0, stream );
 	if ( tp_size <= 1 ) return repo.load_linear( key, arena, 5, stream );
 	return repo.load_linear_slice( key, arena, 5, slice_dim, rank, tp_size, stream );
 }

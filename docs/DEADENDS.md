@@ -60,6 +60,10 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
 * **Qwen4-35B-A3B DFlash2 joint rounds verifying 32 rows** (`spec_verify_rows` 32, the fused HC site covering them): C=4 692 -> 653 tok/s,
   C=8 812 -> 831 (code prompt, 512 tokens). A 32-row verify costs 19.8 ms a round against 12.2 for 16, about what the uncut blocks win.
 
+* **Qwen4-35B-A3B's DFlash2 drafter in NVFP4, rounded to nearest at load** (`draft_nvfp4`): code prompt C=1 / 2 / 4 / 8 418.8 / 628.1 /
+  692.7 / 847.4 -> 427.7 / 618.6 / 732.1 / 853.2 tok/s, 8K-token prompt C=1 227.0 -> 229.5, a prose prompt C=1 201.2 -> 190.9. The
+  projections run ~half as long, but acceptance drops where the drafter is least sure (prose); off by default.
+
 ## MoE kernels
 
 * **64-row expert tile, first version** (512 threads, 4 row blocks): correct but 30.3 vs 14.7 ms at 1024 rows; it spilled at 128 registers.
