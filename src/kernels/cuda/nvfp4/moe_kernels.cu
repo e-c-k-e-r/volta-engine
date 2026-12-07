@@ -9,12 +9,11 @@
 // (the 8 rows of the Volta m8n8k4 A operand, or the N of the swapped SM_80+ m16n8k16); experts with more rows loop over chunks of 8.
 // Weight layout per matrix: tiles of 32 output columns, each [K/16 groups][32 lanes] of uint2 codes (+ one E4M3 scale byte per lane and group).
 //
-// Dispatch buffer (ints): [0] active experts, [DISP_HDR + e] routes of local expert e, [DISP_HDR + E + i] i-th active expert,
-// [DISP_HDR + 2E + e * ROWS + j] j-th route (row * topk + k) of expert e
+// Dispatch buffer: nvfp4_moe.h (MOE_NVFP4_DISP_HDR)
 
 using engine::modules::NVFP4ExpertTable;
 
-#define DISP_HDR 4
+#define DISP_HDR MOE_NVFP4_DISP_HDR
 #define ROWS_CAP MOE_NVFP4_ROWS
 
 __global__ __launch_bounds__( 1024 )
@@ -645,7 +644,7 @@ void nvfp4_moe_finalize( const half* __restrict__ partial, const int* __restrict
 namespace engine::modules {
 
 void NVFP4MoE::forward_rows( const NVFP4ExpertTable& t, const half* x, const int* route_idx, const half* route_w, int rows, int topk,
-	half* h, float* partial, int* disp, int* counters, uint32_t* heat, float act_limit, half* out, backend::stream_t stream ) {
+	half* h, float* partial, int* disp, int* counters, uint32_t* heat, float act_limit, half* out, backend::stream_t stream, bool disp_ready ) {
 	ENGINE_ASSERT( t.hidden % 64 == 0 && t.inter % 64 == 0 && t.inter % 32 == 0 && t.hidden % 32 == 0, "NVFP4 MoE: dims" );
 	ENGINE_ASSERT( ( t.hidden / 16 ) % 16 == 0 && ( t.inter / 16 ) % 8 == 0 && rows <= ROWS_CAP && t.num_local <= MOE_MAX_EXPERTS, "NVFP4 MoE: group counts / rows" );
 	// Up to 8 staged rows of K halves: 64 KB at GLM's K = 4096, above the 48 KB default
@@ -674,7 +673,7 @@ void NVFP4MoE::forward_rows( const NVFP4ExpertTable& t, const half* x, const int
 		return;
 	}
 	const int active_max = MIN( t.num_local, rows * topk );
-	nvfp4_moe_dispatch<<<1, 1024, 0, stream>>>( route_idx, rows * topk, t.min_expert, t.num_local, heat, disp );
+	if ( !disp_ready ) nvfp4_moe_dispatch<<<1, 1024, 0, stream>>>( route_idx, rows * topk, t.min_expert, t.num_local, heat, disp );
 	// Prefill chunks: gate / up 16 rows a pass from 256 rows (~10 routes an expert at Flash-Next's 512-row chunks), down from 512 (bench_nvfp4_moe:
 	// 512 rows 1349 -> 1024 us a layer; fewer rows, or 32 rows a pass for down, measured level or slower). The 16 staged rows of gate / up need
 	// hidden <= 3072 within the 96 KB of shared memory, down's inter <= 2048 within 64 KB beside its flag

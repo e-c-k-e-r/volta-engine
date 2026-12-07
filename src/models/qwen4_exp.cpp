@@ -1794,8 +1794,9 @@ void Qwen4ExpPipeline::shared_expert( const Qwen4ExpLayerWeights& lw, int m, bac
 #endif
 }
 
-void Qwen4ExpPipeline::moe_route( const Qwen4ExpLayerWeights& lw, int m, backend::stream_t stream ) {
-	engine::modules::MoERouter::route_softmax_topk( mixed_, lora_ && lora_->router.data ? lora_->router : lw.router, topk_idx_, topk_w_, config_.hidden_size, config_.num_experts, config_.top_k, stream, m );
+void Qwen4ExpPipeline::moe_route( const Qwen4ExpLayerWeights& lw, int m, backend::stream_t stream, engine::modules::MoERouter::Dispatch* dispatch ) {
+	engine::modules::MoERouter::route_softmax_topk( mixed_, lora_ && lora_->router.data ? lora_->router : lw.router, topk_idx_, topk_w_, config_.hidden_size, config_.num_experts, config_.top_k, stream, m,
+		dispatch );
 	if ( &lw == &layers_[0] ) trace_route( 700, m, stream );
 	dump_router( m, stream );
 	dump_router_logits( lw, m, stream );
@@ -1810,8 +1811,12 @@ void Qwen4ExpPipeline::moe_forward( const Qwen4ExpLayerWeights& lw, int m, backe
 	backend::stream_t sh_stream = overlap ? side_stream_ : stream;
 	if ( overlap ) backend::stream_fork( stream, sh_stream );
 	if ( rank_ == 0 ) shared_expert( lw, m, sh_stream, defer_shared );
-	moe_route( lw, m, stream );
 	const int per_rank = config_.num_experts / tp_;
+	// Grouped NVFP4 decode rows (2 or more; resident experts): the router's launch builds the expert dispatch too
+	engine::modules::MoERouter::Dispatch dispatch;
+	const bool want_disp = lw.experts.type == pod::QuantType::NVFP4 && m >= 2 && !seq_rows( m ) && !tier_.active();
+	if ( want_disp ) dispatch = { moe_scratch_.nv_disp, rank_ * per_rank, lw.experts.num_local_experts, lw.experts.heat };
+	moe_route( lw, m, stream, want_disp ? &dispatch : nullptr );
 	// Plain SiLU gating (no swiglu limit): act_limit 0
 	// A prefill chunk reads the layer's cold experts from device scratch, copied a layer ahead (the tier's explicit copy; reading them from host memory per
 	// tile of rows re-reads every cold expert once per tile)
@@ -1821,7 +1826,7 @@ void Qwen4ExpPipeline::moe_forward( const Qwen4ExpLayerWeights& lw, int m, backe
 	const bool on_cpu = cpu_.usable( tier_, tier_li, m );
 	if ( on_cpu ) engine::modules::CpuExperts::post( mixed_.ptr<const backend::half_t>(), topk_idx_, topk_w_, m, config_.top_k, H, rank_ * per_rank, ( rank_ + 1 ) * per_rank,
 		tier_.layers[tier_li].cpu_owner_dev, cpu_.frac, lw.experts.heat, cpu_.mb, cpu_.ctl, tier_li, stream );
-	engine::modules::MoE::forward( mixed_, lw.experts, topk_idx_, topk_w_, y_, rank_ * per_rank, ( rank_ + 1 ) * per_rank, moe_scratch_, 0.0f, stream );
+	engine::modules::MoE::forward( mixed_, lw.experts, topk_idx_, topk_w_, y_, rank_ * per_rank, ( rank_ + 1 ) * per_rank, moe_scratch_, 0.0f, stream, dispatch.built );
 	if ( on_cpu ) engine::modules::CpuExperts::wait_add( y_.ptr<backend::half_t>(), m, H, cpu_.mb, cpu_.ctl, stream );
 	if ( staged ) tier_.stage_end( tier_li, stream );
 	if ( overlap ) backend::stream_join( stream, sh_stream );

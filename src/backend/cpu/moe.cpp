@@ -47,7 +47,7 @@ void MoERouter::route_topk( const pod::TensorView& x, const pod::TensorView& rou
 
 // Softmax routing: top_k largest raw logits (ties to the lowest expert), weights = softmax over those logits. Logits are the fp32 dot of the row
 // with each expert's column (router_weights [hidden, num_experts])
-void MoERouter::route_softmax_topk( const pod::TensorView& x, const pod::TensorView& router_weights, int* d_topk_indices, backend::half_t* d_topk_weights, int hidden_size, int num_experts, int top_k, backend::stream_t, int rows ) {
+void MoERouter::route_softmax_topk( const pod::TensorView& x, const pod::TensorView& router_weights, int* d_topk_indices, backend::half_t* d_topk_weights, int hidden_size, int num_experts, int top_k, backend::stream_t, int rows, Dispatch* ) {
 	ENGINE_ASSERT( rows >= 1 && top_k <= 16 && top_k <= num_experts, "MoERouter::route_softmax_topk: rows / top_k out of range" );
 	const backend::half_t* xp = x.ptr<const backend::half_t>();
 	const backend::half_t* wp = router_weights.ptr<const backend::half_t>();
@@ -161,7 +161,7 @@ pod::MoEScratch MoE::alloc_scratch( pod::MemoryArena&, int, int, int, int, int, 
 // out[r] = sum over routes ( r, j ) with expert in [start_expert, end_expert) of w * down( swiglu( gate( x[r] ), up( x[r] ) ) )
 // Routes are batched per expert (one dequantization per weight and expert, not per route); the weighted sum runs in FP32 in route
 // order and is rounded to FP16 once.
-void MoE::forward( const pod::TensorView& x, const pod::MoELayerWeights& weights, const int* d_topk_indices, const backend::half_t* d_topk_weights, pod::TensorView& out, int start_expert, int end_expert, const pod::MoEScratch&, float act_limit, backend::stream_t stream ) {
+void MoE::forward( const pod::TensorView& x, const pod::MoELayerWeights& weights, const int* d_topk_indices, const backend::half_t* d_topk_weights, pod::TensorView& out, int start_expert, int end_expert, const pod::MoEScratch&, float act_limit, backend::stream_t stream, bool ) {
 	ENGINE_ASSERT( weights.type == pod::QuantType::TRELLIS || weights.type == pod::QuantType::FP16 || weights.type == pod::QuantType::GGUF ||
 		weights.type == pod::QuantType::NVFP4, "MoE::forward (CPU): TRELLIS, FP16, GGUF or NVFP4 experts only" );
 	const int rows = ( out.ndim >= 2 && out.shape[0] > 0 ) ? out.shape[0] : 1;

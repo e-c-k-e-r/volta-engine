@@ -30,7 +30,10 @@ struct NVFP4ExpertTable {
 	int inter;        // I
 };
 
-inline int nvfp4_disp_ints( int num_local ) { return 4 + 2 * num_local + num_local * MOE_NVFP4_ROWS; }
+// Dispatch buffer (ints): [0] active experts, [MOE_NVFP4_DISP_HDR + e] routes of local expert e, [HDR + E + i] i-th active expert,
+// [HDR + 2E + e * MOE_NVFP4_ROWS + j] j-th route (row * topk + k) of expert e
+#define MOE_NVFP4_DISP_HDR 4
+inline int nvfp4_disp_ints( int num_local ) { return MOE_NVFP4_DISP_HDR + 2 * num_local + num_local * MOE_NVFP4_ROWS; }
 // forward_tiled: the most 64-route tiles a call of rows x topk routes sorts into
 inline int nvfp4_tiles_max( int rows, int topk, int num_local ) { return rows * topk / 64 + ( num_local < rows * topk ? num_local : rows * topk ); }
 
@@ -41,7 +44,8 @@ struct NVFP4MoE {
 	// h: rows * topk * inter halves; heat optional. act_limit > 0: the swiglu limit (up clamped both ways, the activated gate from above).
 	static void forward_rows(
 		const NVFP4ExpertTable& t, const backend::half_t* x, const int* route_idx, const backend::half_t* route_w, int rows, int topk,
-		backend::half_t* h, float* partial, int* disp, int* counters, uint32_t* heat, float act_limit, backend::half_t* out, backend::stream_t stream
+		backend::half_t* h, float* partial, int* disp, int* counters, uint32_t* heat, float act_limit, backend::half_t* out, backend::stream_t stream,
+		bool disp_ready = false   // disp already holds these routes (built by the router's launch): no dispatch pass
 	);
 	// The same for many rows an expert (prefill windows; CUDA): the routes sorted by expert into tiles of 64, each expert's weights decoded once
 	// per 32 of its rows. Any rows. h: rows * topk * inter halves; partial: rows * topk * hidden halves; sorted: rows * topk ints; tiles:

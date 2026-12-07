@@ -104,6 +104,16 @@ struct MoERouter {
 		const float* expert_bias = nullptr         // added to every row's selection score of each expert ([num_experts]; cache-aware routing)
 	);
 
+	// The NVFP4 experts' dispatch (nvfp4_disp_ints layout) of this rank's experts [min_expert, min_expert + num_local), built inside a softmax
+	// router call that can (CUDA, decode rows): built tells MoE::forward it is ready (nv_disp_ready) so the expert pass skips its own
+	struct Dispatch {
+		int* disp = nullptr;
+		int min_expert = 0;
+		int num_local = 0;
+		uint32_t* heat = nullptr;
+		bool built = false;
+	};
+
 	// Softmax routing (Qwen family): the top_k largest raw logits, weighted by the softmax over just those logits.
 	// x [rows, hidden] -> indices / weights [rows, top_k]; no bias, no scaling.
 	static void route_softmax_topk(
@@ -115,7 +125,8 @@ struct MoERouter {
 		int num_experts,
 		int top_k,
 		backend::stream_t stream = nullptr,
-		int rows = 1
+		int rows = 1,
+		Dispatch* dispatch = nullptr   // the NVFP4 dispatch built in the same launch when it can (dispatch->built)
 	);
 
 	static void combine(
@@ -199,7 +210,8 @@ struct MoE {
 		int end_expert,
 		const pod::MoEScratch& scratch,
 		float act_limit = 10.0f,
-		backend::stream_t stream = nullptr
+		backend::stream_t stream = nullptr,
+		bool nv_disp_ready = false   // NVFP4: the router built scratch.nv_disp for these routes (MoERouter::Dispatch)
 	);
 };
 

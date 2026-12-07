@@ -254,7 +254,7 @@ private:
 	// MoE sublayer: mixed_ in, this rank's partial result (routed experts of the rank, plus the shared expert on rank 0) in y_
 	void moe_forward( const Qwen4ExpLayerWeights& lw, int m, backend::stream_t stream, bool defer_shared = false );
 	// Its parts: the router (topk_idx_ / topk_w_ from mixed_) and rank 0's shared expert (sh_out_, or with defer_shared only its gate in sh_gate_)
-	void moe_route( const Qwen4ExpLayerWeights& lw, int m, backend::stream_t stream );
+	void moe_route( const Qwen4ExpLayerWeights& lw, int m, backend::stream_t stream, engine::modules::MoERouter::Dispatch* dispatch = nullptr );
 	void shared_expert( const Qwen4ExpLayerWeights& lw, int m, backend::stream_t stream, bool defer_shared );
 	// The head's mixer and vocabulary shard over the finished streams (lm_mode_)
 	void head_forward( int m, backend::stream_t stream, int out_row0 = 0 );

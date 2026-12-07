@@ -356,8 +356,9 @@ void router_softmax_select_kernel(
 // EPL experts a lane) and selects on 64-bit keys: the logit's order bits over the complement of the expert index, so the max is the best and
 // ties go to the lowest expert, as router_rank_select ranks them. The lanes' best keys are sorted (bitonic), then a lane whose next key beats
 // the k-th joins in; the softmax over the chosen is router_softmax_select_kernel's. The sums run in another order than the two-kernel path's
-// FMA chains (a route can differ at an FP32 near-tie); a row's logits do not depend on the other rows. done: the finished blocks, left zero
-// for the next call
+// FMA chains (a route can differ at an FP32 near-tie); a row's logits do not depend on the other rows. With disp the last block also builds
+// the NVFP4 dispatch of this rank's experts (nvfp4_moe_dispatch's), so the expert pass skips that launch. done: the finished blocks, left
+// zero for the next call
 template <int PARTS, int EPL>
 __global__ __launch_bounds__( 256 )
 void router_mma_softmax_kernel(
@@ -371,10 +372,17 @@ void router_mma_softmax_kernel(
 	int num_experts,
 	int top_k,
 	int rows,
-	int round_fp16
+	int round_fp16,
+	int* __restrict__ disp,
+	int min_expert,
+	int num_local,
+	uint32_t* __restrict__ heat
 ) {
 	__shared__ __align__( 16 ) float s_red[8][8][32];
 	__shared__ int s_flag;
+	__shared__ int s_sel[8 * 16];   // the chosen experts, for the dispatch
+	__shared__ int s_cnt[ROUTER_MAX_EXPERTS];
+	__shared__ int s_nact;
 	const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
 	const int chunk = blockIdx.x, part = blockIdx.y, E = num_experts;
 	const int k0 = part * 512 + warp * 64;
@@ -416,74 +424,98 @@ void router_mma_softmax_kernel(
 	if ( !s_flag ) return;
 	__threadfence();
 	if ( threadIdx.x == 0 ) *done = 0u;
-	if ( warp >= rows ) return;
-	const int row = warp;
-	float p[EPL][PARTS];
-	#pragma unroll
-	for ( int i = 0; i < EPL; ++i ) {
+	if ( warp < rows ) {
+		const int row = warp;
+		float p[EPL][PARTS];
 		#pragma unroll
-		for ( int pt = 0; pt < PARTS; ++pt ) p[i][pt] = __ldcg( partials + ( static_cast<size_t>( pt ) * 8 + row ) * E + lane + 32 * i );
-	}
-	unsigned long long key[EPL];
-	unsigned long long best = 0ull;
-	#pragma unroll
-	for ( int i = 0; i < EPL; ++i ) {
-		const int ex = lane + 32 * i;
-		float v = 0.0f;
-		#pragma unroll
-		for ( int pt = 0; pt < PARTS; ++pt ) v += p[i][pt];
-		v = round_fp16 ? __half2float( __float2half_rn( v ) ) : v;
-		v = v == v ? v : -INFINITY;
-		v = v == 0.0f ? 0.0f : v;   // -0 ties +0 in router_rank_select
-		const unsigned u = __float_as_uint( v );
-		const unsigned ord = ( u & 0x80000000u ) ? ~u : ( u | 0x80000000u );
-		key[i] = ( static_cast<unsigned long long>( ord ) << 32 ) | static_cast<unsigned>( ~ex );
-		best = key[i] > best ? key[i] : best;
-	}
-	// the lanes' best keys sorted (bitonic, descending: lane i the i-th), then any lane whose next key beats the k-th joins in (largest first)
-	unsigned long long top = best;
-	#pragma unroll
-	for ( int size = 2; size <= 32; size <<= 1 ) {
-		#pragma unroll
-		for ( int stride = size >> 1; stride > 0; stride >>= 1 ) {
-			const unsigned long long o = __shfl_xor_sync( 0xffffffffu, top, stride );
-			const bool desc = size == 32 || ( lane & size ) == 0;   // the final merge descending
-			const bool keep_max = ( ( lane & stride ) == 0 ) == desc;
-			top = keep_max ? ( o > top ? o : top ) : ( o < top ? o : top );
-		}
-	}
-	unsigned long long thresh = __shfl_sync( 0xffffffffu, top, top_k - 1 );
-	unsigned long long rem = 0ull;   // this lane's best key below the last it gave
-	#pragma unroll
-	for ( int i = 0; i < EPL; ++i ) rem = key[i] < best && key[i] > rem ? key[i] : rem;
-	while ( __any_sync( 0xffffffffu, rem > thresh ) ) {
-		unsigned long long win = rem > thresh ? rem : 0ull;
-		#pragma unroll
-		for ( int off = 16; off > 0; off >>= 1 ) {
-			const unsigned long long o = __shfl_xor_sync( 0xffffffffu, win, off );
-			win = o > win ? o : win;
-		}
-		const unsigned long long prev = __shfl_up_sync( 0xffffffffu, top, 1 );
-		if ( lane < top_k && win > top ) top = ( lane == 0 || win <= prev ) ? win : prev;
-		thresh = __shfl_sync( 0xffffffffu, top, top_k - 1 );
-		if ( rem == win ) {
-			unsigned long long nx = 0ull;
+		for ( int i = 0; i < EPL; ++i ) {
 			#pragma unroll
-			for ( int i = 0; i < EPL; ++i ) nx = key[i] < win && key[i] > nx ? key[i] : nx;
-			rem = nx;
+			for ( int pt = 0; pt < PARTS; ++pt ) p[i][pt] = __ldcg( partials + ( static_cast<size_t>( pt ) * 8 + row ) * E + lane + 32 * i );
+		}
+		unsigned long long key[EPL];
+		unsigned long long best = 0ull;
+		#pragma unroll
+		for ( int i = 0; i < EPL; ++i ) {
+			const int ex = lane + 32 * i;
+			float v = 0.0f;
+			#pragma unroll
+			for ( int pt = 0; pt < PARTS; ++pt ) v += p[i][pt];
+			v = round_fp16 ? __half2float( __float2half_rn( v ) ) : v;
+			v = v == v ? v : -INFINITY;
+			v = v == 0.0f ? 0.0f : v;   // -0 ties +0 in router_rank_select
+			const unsigned u = __float_as_uint( v );
+			const unsigned ord = ( u & 0x80000000u ) ? ~u : ( u | 0x80000000u );
+			key[i] = ( static_cast<unsigned long long>( ord ) << 32 ) | static_cast<unsigned>( ~ex );
+			best = key[i] > best ? key[i] : best;
+		}
+		// the lanes' best keys sorted (bitonic, descending: lane i the i-th), then any lane whose next key beats the k-th joins in (largest first)
+		unsigned long long top = best;
+		#pragma unroll
+		for ( int size = 2; size <= 32; size <<= 1 ) {
+			#pragma unroll
+			for ( int stride = size >> 1; stride > 0; stride >>= 1 ) {
+				const unsigned long long o = __shfl_xor_sync( 0xffffffffu, top, stride );
+				const bool desc = size == 32 || ( lane & size ) == 0;   // the final merge descending
+				const bool keep_max = ( ( lane & stride ) == 0 ) == desc;
+				top = keep_max ? ( o > top ? o : top ) : ( o < top ? o : top );
+			}
+		}
+		unsigned long long thresh = __shfl_sync( 0xffffffffu, top, top_k - 1 );
+		unsigned long long rem = 0ull;   // this lane's best key below the last it gave
+		#pragma unroll
+		for ( int i = 0; i < EPL; ++i ) rem = key[i] < best && key[i] > rem ? key[i] : rem;
+		while ( __any_sync( 0xffffffffu, rem > thresh ) ) {
+			unsigned long long win = rem > thresh ? rem : 0ull;
+			#pragma unroll
+			for ( int off = 16; off > 0; off >>= 1 ) {
+				const unsigned long long o = __shfl_xor_sync( 0xffffffffu, win, off );
+				win = o > win ? o : win;
+			}
+			const unsigned long long prev = __shfl_up_sync( 0xffffffffu, top, 1 );
+			if ( lane < top_k && win > top ) top = ( lane == 0 || win <= prev ) ? win : prev;
+			thresh = __shfl_sync( 0xffffffffu, top, top_k - 1 );
+			if ( rem == win ) {
+				unsigned long long nx = 0ull;
+				#pragma unroll
+				for ( int i = 0; i < EPL; ++i ) nx = key[i] < win && key[i] > nx ? key[i] : nx;
+				rem = nx;
+			}
+		}
+		const unsigned long long mine = top;   // lane k: the k-th best
+		const unsigned ord = static_cast<unsigned>( mine >> 32 );
+		const float v = __uint_as_float( ( ord & 0x80000000u ) ? ( ord & 0x7fffffffu ) : ~ord );
+		const float v0 = __shfl_sync( 0xffffffffu, v, 0 );
+		const float ex = lane < top_k ? __expf( v - v0 ) : 0.0f;
+		float sum = 0.0f;
+		for ( int i = 0; i < top_k; ++i ) sum += __shfl_sync( 0xffffffff, ex, i );
+		if ( lane < top_k ) {
+			const int chosen = static_cast<int>( ~static_cast<unsigned>( mine ) );
+			topk_indices[row * top_k + lane] = chosen;
+			topk_weights[row * top_k + lane] = __float2half_rn( ex / sum );
+			s_sel[row * top_k + lane] = chosen;
 		}
 	}
-	const unsigned long long mine = top;   // lane k: the k-th best
-	const unsigned ord = static_cast<unsigned>( mine >> 32 );
-	const float v = __uint_as_float( ( ord & 0x80000000u ) ? ( ord & 0x7fffffffu ) : ~ord );
-	const float v0 = __shfl_sync( 0xffffffffu, v, 0 );
-	const float ex = lane < top_k ? __expf( v - v0 ) : 0.0f;
-	float sum = 0.0f;
-	for ( int i = 0; i < top_k; ++i ) sum += __shfl_sync( 0xffffffff, ex, i );
-	if ( lane < top_k ) {
-		topk_indices[row * top_k + lane] = static_cast<int>( ~static_cast<unsigned>( mine ) );
-		topk_weights[row * top_k + lane] = __float2half_rn( ex / sum );
+	if ( disp == nullptr ) return;
+	// the NVFP4 dispatch of this rank's experts (nvfp4_moe_dispatch's): per-expert route lists, counts, the active list
+	for ( int le = threadIdx.x; le < num_local; le += blockDim.x ) s_cnt[le] = 0;
+	if ( threadIdx.x == 0 ) s_nact = 0;
+	__syncthreads();
+	int* list = disp + MOE_NVFP4_DISP_HDR + 2 * num_local;
+	for ( int rt = threadIdx.x; rt < rows * top_k; rt += blockDim.x ) {
+		const int le = s_sel[rt] - min_expert;
+		if ( static_cast<unsigned>( le ) < static_cast<unsigned>( num_local ) ) list[le * MOE_NVFP4_ROWS + atomicAdd( &s_cnt[le], 1 )] = rt;
 	}
+	__syncthreads();
+	for ( int le = threadIdx.x; le < num_local; le += blockDim.x ) {
+		const int c = s_cnt[le];
+		disp[MOE_NVFP4_DISP_HDR + le] = c;
+		if ( c > 0 ) {
+			disp[MOE_NVFP4_DISP_HDR + num_local + atomicAdd( &s_nact, 1 )] = le;
+			if ( heat != nullptr ) atomicAdd( heat + le, static_cast<uint32_t>( c ) );
+		}
+	}
+	__syncthreads();
+	if ( threadIdx.x == 0 ) disp[0] = s_nact;
 }
 
 __global__ void router_zero_u32_kernel( unsigned* p ) { p[threadIdx.x] = 0u; }
@@ -740,7 +772,8 @@ void MoERouter::route_softmax_topk(
 	int num_experts,
 	int top_k,
 	cudaStream_t stream,
-	int rows
+	int rows,
+	Dispatch* dispatch
 ) {
 	ENGINE_ASSERT( rows >= 1 && rows <= pod::MAX_ROWS, "MoERouter::route_softmax_topk: rows out of range" );
 	ENGINE_ASSERT( top_k <= 16 && num_experts <= ROUTER_MAX_EXPERTS && hidden_size % 128 == 0 && hidden_size / 128 <= ROUTER_MAX_KSLICES,
@@ -759,13 +792,17 @@ void MoERouter::route_softmax_topk(
 		}
 		float* partials = static_cast<float*>( engine::core::scratch( "moe.router_mma_parts", static_cast<size_t>( parts ) * 8 * num_experts * sizeof( float ) ) );
 		const dim3 grid( num_experts / 32, parts );
+		// the NVFP4 dispatch too when asked (a local expert count that fits the kernel's shared counts)
+		const bool disp = dispatch != nullptr && dispatch->disp != nullptr && dispatch->num_local <= ROUTER_MAX_EXPERTS;
 		#define ROUTER_MMA( P, L ) router_mma_softmax_kernel<P, L><<<grid, 256, 0, stream>>>( x.ptr<const half>(), router_weights.ptr<const half>(), partials, done, \
-			d_topk_indices, d_topk_weights, hidden_size, num_experts, top_k, rows, round_fp16 )
+			d_topk_indices, d_topk_weights, hidden_size, num_experts, top_k, rows, round_fp16, disp ? dispatch->disp : nullptr, disp ? dispatch->min_expert : 0, \
+			disp ? dispatch->num_local : 0, disp ? dispatch->heat : nullptr )
 		if ( parts == 4 && epl == 8 ) ROUTER_MMA( 4, 8 );
 		else if ( parts == 4 ) ROUTER_MMA( 4, 16 );
 		else if ( parts == 5 ) ROUTER_MMA( 5, 16 );
 		else ROUTER_MMA( 1, 16 );   // hidden 512 (test_ops_flash's router case)
 		#undef ROUTER_MMA
+		if ( disp ) dispatch->built = true;
 		return;
 	}
 	int k_slices = 0;
@@ -1130,7 +1167,8 @@ void MoE::forward(
 	int end_expert,
 	const pod::MoEScratch& scratch,
 	float act_limit,
-	cudaStream_t stream
+	cudaStream_t stream,
+	bool nv_disp_ready
 ) {
 	const int rows = ( out.ndim >= 2 && out.shape[0] > 0 ) ? out.shape[0] : 1;
 	// Concurrent expert groups: a rank has ~2 active experts at one row, ~13 at eight, all 72 in a prefill chunk, and
@@ -1243,7 +1281,7 @@ void MoE::forward(
 			const int rn = MIN( MOE_NVFP4_ROWS, rows - r0 );
 			NVFP4MoE::forward_rows( t, x.ptr<const half>() + static_cast<size_t>( r0 ) * t.hidden, d_topk_indices + static_cast<size_t>( r0 ) * weights.top_k,
 				d_topk_weights + static_cast<size_t>( r0 ) * weights.top_k, rn, weights.top_k, scratch.nv_h, scratch.nv_partial, scratch.nv_disp, scratch.nv_ctr, weights.heat, act_limit,
-				out.ptr<half>() + static_cast<size_t>( r0 ) * t.hidden, stream );
+				out.ptr<half>() + static_cast<size_t>( r0 ) * t.hidden, stream, nv_disp_ready && rows == rn );
 		}
 		return;
 	}
