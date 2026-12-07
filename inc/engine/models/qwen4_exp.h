@@ -232,6 +232,14 @@ private:
 	SteerHost steer_;
 	pod::TensorView gr16_hi_, gr16_lo_, gr16_z_, gr16_thi_, gr16_tlo_, gr16_u_;   // operands / results of the tensor-core gated residual (prefill rows)
 	bool normed_ready_ = false;    // gr_scratch_ already holds the next gr_mix's normed streams (the fused all-reduce wrote them)
+	// hcx: site_reduce left this rank's partial in y_ for the next site's fused kernel (hcx_norm_ its norm; rank 0's shared addend with hcx_shared_)
+	bool hcx_pending_ = false, hcx_shared_ = false;
+	const backend::half_t* hcx_norm_ = nullptr;
+	float* hcx_scratch_ = nullptr;
+	unsigned long long* hcx_prof_ = nullptr;   // hcx_prof: per-site phase timestamps (32 a site), the latest forward's
+	int hcx_site_ = 0, hcx_sites_ = 0;
+	void hcx_resolve( backend::stream_t stream );   // a pending hcx site the unfused way (something reads the streams first)
+	void hcx_prof_dump();                           // hcx_prof: the phase means, at destruction
 	bool apply_pending_ = false;   // a gated add (post_, y_) waits to be folded into the next gr_mix
 	bool row_own_ = false;         // this prefill forward: each rank mixes its own rows [own0_, own1_) of the gated residual (own_per_ rows a rank)
 	int own_per_ = 0, own0_ = 0, own1_ = 0;

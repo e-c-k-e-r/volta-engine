@@ -740,6 +740,9 @@ set_target_properties(test_tokenizer PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJ
 add_executable(test_all_reduce tests/2_parity/test_all_reduce.cpp)
 target_link_libraries(test_all_reduce PRIVATE engine_kernels pthread)
 set_target_properties(test_all_reduce PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
+add_executable(test_hcx tests/2_parity/test_hcx.cpp)
+target_link_libraries(test_hcx PRIVATE engine_kernels pthread)
+set_target_properties(test_hcx PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
 
 # Test Attention Module Parity
 add_executable(test_attention tests/2_parity/test_attention.cpp)

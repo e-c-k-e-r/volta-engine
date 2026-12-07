@@ -200,6 +200,7 @@ engine::loader::NgramTable& ngram_table() {
 
 Qwen4ExpPipeline::Qwen4ExpPipeline() = default;
 Qwen4ExpPipeline::~Qwen4ExpPipeline() {
+	hcx_prof_dump();
 	if ( cpu_.on() ) engine::cpu_moe::detach_cpu_experts();
 	if ( arena_ != nullptr ) {
 		backend::set_device( rank_ );
@@ -336,6 +337,12 @@ bool Qwen4ExpPipeline::init( int device_id, pod::MemoryArena& arena, engine::com
 	post_ = static_cast<float*>( engine::core::arena_alloc( arena, static_cast<size_t>( R ) * config_.hc_mult * sizeof( float ) ) );
 	gr_scratch_ = static_cast<float*>( engine::core::arena_alloc( arena,
 		engine::modules::GatedResidual::scratch_floats( R, H, config_.hc_mult, config_.hc_rank ) * sizeof( float ) ) );
+#if ENGINE_BACKEND_CUDA
+	// hcx: the decode sites as one fused kernel (CollectiveRing::hc_site, tp 4, up to kGrDecodeRows rows)
+	if ( runtime::options().hcx && ring != nullptr && tp_ == 4 && config_.hc_mult == 4 && ring->hc_site_fits( kGrDecodeRows, H, config_.hc_rank ) )
+		hcx_scratch_ = static_cast<float*>( engine::core::arena_alloc( arena, engine::comm::CollectiveRing::hc_site_scratch_floats( kGrDecodeRows, H, config_.hc_rank ) * sizeof( float ) ) );
+	if ( hcx_scratch_ != nullptr && runtime::options().hcx_prof ) hcx_prof_ = static_cast<unsigned long long*>( engine::core::arena_alloc( arena, 256 * 32 * sizeof( unsigned long long ) ) );
+#endif
 	{
 		const int flat = config_.hc_mult * H;
 		int s_flat[2] = { R, flat }, s_z[2] = { R, config_.hc_rank + 8 }, s_t[2] = { R, config_.hc_rank };
@@ -1396,6 +1403,17 @@ void Qwen4ExpPipeline::gr_mix( const Qwen4ExpGatedResidual& g, bool with_post, i
 	// rows (up to kGrDecodeRows, the blocks of a joint verify) keep the fp32 kernels, whose reads of the 13 MB of weights are the floor there. The
 	// GEMMs always run at the full row capacity: Gemm then picks one tile size and split and a row's result is bit-identical whatever its position
 	// in the chunk or the chunk size (test_gr_tc); the rows past m are stale but never read.
+	if ( hcx_pending_ ) {
+		// the previous sublayer's reduction, the gated add, the norm and this site's mix in one kernel
+		ENGINE_ASSERT( with_post && g.norm.ptr<const backend::half_t>() == hcx_norm_, "Qwen4ExpPipeline::gr_mix: a deferred site meets another site" );
+		ring_->hc_site( y_.ptr<const backend::half_t>(), hcx_shared_ ? sh_out_.ptr<const backend::half_t>() : nullptr, hcx_shared_ ? sh_gate_.ptr<const float>() : nullptr,
+			streams_.ptr<float>(), post_, g.norm.ptr<const backend::half_t>(), g.down.ptr<const backend::half_t>(), g.inject.ptr<const backend::half_t>(),
+			g.up.ptr<const backend::half_t>(), mixed_.ptr<backend::half_t>(), hcx_scratch_, m, config_.hidden_size, config_.hc_rank, config_.rms_norm_eps, stream,
+			hcx_prof_ != nullptr ? hcx_prof_ + static_cast<size_t>( MIN( hcx_site_, 255 ) ) * 32 : nullptr );
+		hcx_sites_ = MAX( hcx_sites_, ++hcx_site_ );
+		hcx_pending_ = false;
+		return;
+	}
 	if ( with_post && m > kGrDecodeRows && g.down_lw.is_valid() ) {
 		using GR = engine::modules::GatedResidual;
 		using half_t = backend::half_t;
@@ -1446,7 +1464,17 @@ void Qwen4ExpPipeline::defer_apply() {
 	apply_pending_ = true;
 }
 
+// A deferred hcx site resolved the unfused way (something reads the streams before the next site): the fused all-reduce, gated add and norm
+void Qwen4ExpPipeline::hcx_resolve( backend::stream_t stream ) {
+	if ( !hcx_pending_ ) return;
+	ring_->all_reduce_gated_norm( y_, streams_.ptr<float>(), post_, hcx_norm_, gr_scratch_, config_.hc_mult, config_.rms_norm_eps, stream,
+		hcx_shared_ ? sh_out_.ptr<const backend::half_t>() : nullptr, sh_gate_.ptr<const float>() );
+	normed_ready_ = true;
+	hcx_pending_ = false;
+}
+
 void Qwen4ExpPipeline::flush_apply( int m, backend::stream_t stream ) {
+	hcx_resolve( stream );
 	if ( !apply_pending_ ) return;
 	const int r0 = row_own_ ? own0_ : 0, mr = row_own_ ? own1_ - own0_ : m, H = config_.hidden_size, hc = config_.hc_mult;   // row ownership: this rank's rows
 	engine::modules::GatedResidual::apply( streams_.ptr<float>() + static_cast<size_t>( r0 ) * hc * H, post_ + static_cast<size_t>( r0 ) * hc,
@@ -2093,6 +2121,13 @@ bool Qwen4ExpPipeline::fuses_site( int m, const backend::half_t* next_norm ) con
 void Qwen4ExpPipeline::site_reduce( int m, const backend::half_t* next_norm, backend::stream_t stream, bool shared_deferred ) {
 	if ( !ring_ ) return;
 #if ENGINE_BACKEND_CUDA
+	if ( hcx_scratch_ != nullptr && fuses_site( m, next_norm ) && ring_->hc_site_fits( m, config_.hidden_size, config_.hc_rank ) ) {
+		// the reduction and the next site's mix run as one kernel in that site's gr_mix
+		hcx_pending_ = true;
+		hcx_shared_ = shared_deferred;
+		hcx_norm_ = next_norm;
+		return;
+	}
 	if ( fuses_site( m, next_norm ) ) {
 		ring_->all_reduce_gated_norm( y_, streams_.ptr<float>(), post_, next_norm, gr_scratch_, config_.hc_mult, config_.rms_norm_eps, stream,
 			shared_deferred ? sh_out_.ptr<const backend::half_t>() : nullptr, sh_gate_.ptr<const float>() );
@@ -2123,7 +2158,7 @@ void Qwen4ExpPipeline::attn_site( const Qwen4ExpLayerWeights& lw, int idx, int L
 	else gdn_forward( lw, idx, m, stream );
 	site_reduce( m, next_norm, stream );
 	if ( L >= 0 ) trace_rows( 200 + L, y_.data, false, m, stream );
-	if ( !normed_ready_ ) defer_apply();
+	if ( !normed_ready_ && !hcx_pending_ ) defer_apply();   // a deferred hcx site applies the add itself
 	if ( L >= 0 ) trace_rows( 300 + L, streams_.data, true, m, stream );
 }
 
@@ -2137,7 +2172,7 @@ void Qwen4ExpPipeline::mlp_site( const Qwen4ExpLayerWeights& lw, int L, int m, b
 	moe_forward( lw, m, stream, defer_shared );
 	site_reduce( m, next_norm, stream, defer_shared && rank_ == 0 );
 	if ( L >= 0 ) trace_rows( 500 + L, y_.data, false, m, stream );
-	if ( !normed_ready_ ) defer_apply();
+	if ( !normed_ready_ && !hcx_pending_ ) defer_apply();   // a deferred hcx site applies the add itself
 }
 
 void Qwen4ExpPipeline::own_rows( int m ) {
@@ -2154,7 +2189,30 @@ void Qwen4ExpPipeline::own_rows( int m ) {
 	}
 }
 
+void Qwen4ExpPipeline::hcx_prof_dump() {
+	if ( hcx_prof_ == nullptr || hcx_sites_ == 0 ) return;
+	backend::set_device( rank_ );
+	std::vector<unsigned long long> h( 256 * 32 );
+	backend::memcpy_sync( h.data(), hcx_prof_, h.size() * sizeof( unsigned long long ), backend::Copy::D2H );
+	const int n = MIN( hcx_sites_, 256 );
+	double acc[2][11] = {};
+	for ( int st = 0; st < n; ++st ) {
+		for ( int blk = 0; blk < 2; ++blk ) {
+			const unsigned long long* q = h.data() + st * 32 + blk * 16;
+			for ( int k = 1; k <= 10; ++k ) acc[blk][k] += ( q[k] - q[0] ) / 1e3;
+		}
+	}
+	std::string line;
+	char buf[64];
+	for ( int k = 1; k <= 10; ++k ) {
+		std::snprintf( buf, sizeof( buf ), " M%d %.1f|%.1f", k, acc[0][k] / n, acc[1][k] / n );
+		line += buf;
+	}
+	LOG_INFO( "[hcx] rank %d, %d sites, mean us from the kernel's start (block 0 | last):%s\n", rank_, n, line.c_str() );
+}
+
 void Qwen4ExpPipeline::forward_body( int m, backend::stream_t stream ) {
+	hcx_site_ = 0;
 	const int H = config_.hidden_size, hc = config_.hc_mult;
 	apply_pending_ = false;
 	// Prefill chunks without readers of every row's streams mid-forward (steering, a looped core, layer traces / Hessians): row ownership (drafter taps

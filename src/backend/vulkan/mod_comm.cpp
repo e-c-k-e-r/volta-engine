@@ -186,6 +186,20 @@ void CollectiveRing::all_reduce_normed_add( pod::TensorView& y, pod::TensorView&
 	modules::Elementwise::add_normed( resid, y, w_post, eps, constant_bias, scale, stream, w_next != nullptr ? out : nullptr, w_next );
 }
 
+// The fused decode site (hc_site) and row-owned prefill (reduce-scatter / all-gather by row) run on the NVLink path only
+bool CollectiveRing::hc_site_fits( int, int, int ) const {
+	return false;
+}
+
+size_t CollectiveRing::hc_site_scratch_floats( int, int, int ) {
+	return 0;
+}
+
+void CollectiveRing::hc_site( const backend::half_t*, const backend::half_t*, const float*, float*, float*, const backend::half_t*, const backend::half_t*,
+	const backend::half_t*, const backend::half_t*, backend::half_t*, float*, int, int, int, float, backend::stream_t, unsigned long long* ) {
+	ENGINE_UNSUPPORTED( "CollectiveRing::hc_site" );
+}
+
 // Row-owned prefill (reduce-scatter / all-gather by row) runs on the NVLink path only; the models gate it to CUDA
 void CollectiveRing::reduce_scatter_rows( pod::TensorView&, int, backend::stream_t ) {
 	ENGINE_UNSUPPORTED( "CollectiveRing::reduce_scatter_rows" );

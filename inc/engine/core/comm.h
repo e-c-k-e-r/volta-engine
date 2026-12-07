@@ -68,6 +68,16 @@ struct CollectiveRing {
 		const float* addend_gate = nullptr
 	);
 
+	// qwen4_exp's decode / verify site in one kernel at tp 4 (rows <= 16): y = all_reduce( y + addend_gate * addend on rank 0 ), x[:, s, :] +=
+	// post[:, s] * y, normed = RMSNorm( x[:, s, :] ) * ( 1 + norm_w[s] ), then GatedResidual::mix's t, post (overwritten) and mixed, each rank
+	// computing a quarter of the down projection's columns and of the up-mix's hidden columns and exchanging them (scratch: hc_site_scratch_floats;
+	// prof: phase timestamps of blocks 0 and last, 32 words)
+	bool hc_site_fits( int rows, int hidden, int rank_total ) const;
+	static size_t hc_site_scratch_floats( int rows, int hidden, int rank_total );
+	void hc_site( const backend::half_t* y, const backend::half_t* addend, const float* addend_gate, float* streams, float* post, const backend::half_t* norm_w,
+		const backend::half_t* down, const backend::half_t* inject, const backend::half_t* up, backend::half_t* mixed, float* scratch, int rows, int hidden,
+		int rank_total, float eps, backend::stream_t stream = nullptr, unsigned long long* prof = nullptr );
+
 	// Gemma 4 (sandwich norms, fp32 residual): y = all_reduce(y), then resid = ( resid + RMSNorm( y ) * ( w_post + bias ) ) * scale (what
 	// Elementwise::add_normed does after the reduction) and, with w_next, out = RMSNorm( resid ) * ( w_next + bias ) for the next sublayer, in the
 	// one kernel that reduces y. y is not written back.

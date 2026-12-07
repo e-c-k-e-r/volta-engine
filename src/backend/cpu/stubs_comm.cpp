@@ -28,6 +28,19 @@ __attribute__(( weak )) void CollectiveRing::all_reduce_hc_apply( pod::TensorVie
 	__builtin_unreachable();
 }
 
+__attribute__(( weak )) bool CollectiveRing::hc_site_fits( int, int, int ) const {
+	return false;
+}
+
+__attribute__(( weak )) size_t CollectiveRing::hc_site_scratch_floats( int, int, int ) {
+	return 0;
+}
+
+__attribute__(( weak )) void CollectiveRing::hc_site( const backend::half_t*, const backend::half_t*, const float*, float*, float*, const backend::half_t*,
+	const backend::half_t*, const backend::half_t*, const backend::half_t*, backend::half_t*, float*, int, int, int, float, backend::stream_t, unsigned long long* ) {
+	ENGINE_UNSUPPORTED( "CollectiveRing::hc_site" );
+}
+
 __attribute__(( weak )) void CollectiveRing::all_reduce_gated_norm( pod::TensorView&, float*, const float*, const backend::half_t*, float*, int, float, backend::stream_t, const backend::half_t*, const float* ) {
 	ENGINE_UNSUPPORTED( "CollectiveRing::all_reduce_gated_norm" );
 	__builtin_unreachable();

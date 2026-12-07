@@ -613,6 +613,524 @@ void rs_finish_kernel( int rank, const void* __restrict__ p0, const void* __rest
 	ar_retire( flags[rank], seq );
 }
 
+
+// ---- Fused gated-residual site for decode and verify rows (qwen4_exp at tp 4) ----
+// One kernel for the site after a sublayer: the all-reduce of the sublayer's partial y (rank 0's gated shared-expert addend folded in), the gated
+// add into the fp32 streams x [rows, 4, hidden], the per-stream RMS norm, this rank's quarter of the down projection (rank / 4 columns of t; every
+// rank also the 4 post outputs), the exchange of t, this rank's quarter of the hidden columns of the up-mix, and the exchange of the mixed rows.
+// Grid hidden / 32 blocks (64 at hidden 2048, 80 at 2560, every one resident): a block takes a 128-wide slice of the flat streams for the add, the
+// norm and the down projection's partial sums over that slice, and 8 hidden columns of the up-mix; its weights are loaded while it waits for
+// peers. The exchanges are LL lines (8 data bytes and the call's sequence number in one 16-byte store, polled until the number matches: no fences,
+// no flags); one in-kernel barrier hands the partial squares and the partial sums between blocks (the down projection runs on x (1 + norm_w), its
+// sums over the blocks take each stream's 1 / rms). Every sum runs in a fixed order that does not depend on the row count (the warp reductions
+// keep warp_sum's operand order), the ranks' in rank order, so a row's result is the same in any batch and the replicas of x, post and mixed stay
+// bit-identical. Slot (stage, sender) regions: y lines at 0, t lines at kHcxT, mixed lines at kHcxM.
+#define HCX_MAX_ROWS 16
+#define HCX_BAR ( AR_SEQ_WORD + 10 )
+static constexpr size_t kHcxT = size_t( 192 ) << 10, kHcxM = size_t( 256 ) << 10;
+static constexpr int kHcxMaxRank = 320, kHcxPad = 16;   // t and up rows in shared memory: rank_total + kHcxPad wide (no bank conflicts in the up-mix)
+
+// Sense barrier over the grid (every block resident): the last block to arrive resets the count and bumps the generation word
+__device__ __forceinline__ void hcx_grid_barrier( uint32_t* local_flags, int word ) {
+	__syncthreads();
+	if ( threadIdx.x == 0 ) {
+		volatile uint32_t* gen = local_flags + word + 1;
+		const uint32_t g = *gen;
+		__threadfence();
+		if ( atomicAdd( local_flags + word, 1u ) == gridDim.x - 1 ) {
+			local_flags[word] = 0;
+			__threadfence();
+			atomicAdd( local_flags + word + 1, 1u );
+		}
+		else {
+			while ( *gen == g ) __nanosleep( 32 );
+		}
+		__threadfence();
+	}
+	__syncthreads();
+}
+
+// An LL line in this GPU's memory, read at GPU scope through the L2 the peers' stores land in. No memory clobber: a line carries its own flags,
+// so nothing has to be ordered around the read, and a clobber would make the compiler reload every pointer kept in memory before each read.
+__device__ __forceinline__ uint4 hcx_ll_read( const uint4* p ) {
+	uint4 v;
+	asm volatile( "ld.relaxed.gpu.global.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"( v.x ), "=r"( v.y ), "=r"( v.z ), "=r"( v.w ) : "l"( p ) );
+	return v;
+}
+
+// The data of lines p[i] (null: none) once their flags carry seq: all read at once, then only the missing ones again
+template <int N>
+__device__ __forceinline__ void hcx_ll_wait_n( const uint4* const ( &p )[N], uint32_t seq, uint2 ( &out )[N] ) {
+	uint4 v[N];
+	#pragma unroll
+	for ( int i = 0; i < N; ++i ) v[i] = p[i] != nullptr ? hcx_ll_read( p[i] ) : make_uint4( 0, seq, 0, seq );
+	for ( ;; ) {
+		bool ready = true;
+		#pragma unroll
+		for ( int i = 0; i < N; ++i ) ready &= v[i].y == seq && v[i].w == seq;
+		if ( ready ) break;
+		__nanosleep( 200 );
+		#pragma unroll
+		for ( int i = 0; i < N; ++i ) if ( v[i].y != seq || v[i].w != seq ) v[i] = hcx_ll_read( p[i] );
+	}
+	#pragma unroll
+	for ( int i = 0; i < N; ++i ) out[i] = make_uint2( v[i].x, v[i].z );
+}
+
+// One thread waits for a single line before its block reads the rest: thousands of threads polling every line would flood the L2 the blocks
+// still computing need (the batched reads after it still check every line)
+__device__ __forceinline__ void hcx_probe( const uint4* p, uint32_t seq ) {
+	for ( ;; ) {
+		const uint4 v = hcx_ll_read( p );
+		if ( v.y == seq && v.w == seq ) return;
+		__nanosleep( 200 );
+	}
+}
+
+// Sums V values a lane over the lanes at xor offsets O, O / 2, .., 1. Each step a lane keeps the half of its values its offset bit selects and adds
+// the partner's copy of that half; once one value is left the steps are plain butterfly adds. Every value gets exactly the adds of a butterfly
+// (warp_sum's order), so its bits do not depend on V. Afterwards a lane holds the values from hcx_halved_base on (V / 2^steps of them, at least one),
+// the same in the lanes that differ only in hcx_rest_mask's bits.
+template <int V, int O>
+__device__ __forceinline__ void hcx_halve( float* v, int lane ) {
+	if constexpr ( O > 0 ) {
+		if constexpr ( V > 1 ) {
+			const bool hi = lane & O;
+			#pragma unroll
+			for ( int i = 0; i < V / 2; ++i ) {
+				const float send = hi ? v[i] : v[i + V / 2];
+				const float keep = hi ? v[i + V / 2] : v[i];
+				v[i] = keep + __shfl_xor_sync( 0xffffffffu, send, O );
+			}
+			hcx_halve<V / 2, O / 2>( v, lane );
+		}
+		else {
+			v[0] += __shfl_xor_sync( 0xffffffffu, v[0], O );
+			hcx_halve<1, O / 2>( v, lane );
+		}
+	}
+}
+template <int V, int O>
+__device__ __forceinline__ int hcx_halved_base( int lane ) {
+	int base = 0, n = V;
+	#pragma unroll
+	for ( int o = O; o > 0; o >>= 1 ) {
+		if ( n > 1 ) {
+			if ( lane & o ) base += n / 2;
+			n /= 2;
+		}
+	}
+	return base;
+}
+template <int V, int O>
+__device__ __forceinline__ constexpr int hcx_rest_mask() {
+	int mask = 0, n = V;
+	for ( int o = O; o > 0; o >>= 1 ) {
+		if ( n > 1 ) n /= 2;
+		else mask |= o;
+	}
+	return mask;
+}
+
+template <int NR, int R>
+__global__ __launch_bounds__( 256 )
+void hcx_site_kernel( int rank, const void* __restrict__ p0, const void* __restrict__ p1, const void* __restrict__ p2, const void* __restrict__ p3,
+	uint32_t* __restrict__ f0, uint32_t* __restrict__ f1, uint32_t* __restrict__ f2, uint32_t* __restrict__ f3, const half* __restrict__ y,
+	const half* __restrict__ addend, const float* __restrict__ addend_gate, float* __restrict__ x, float* __restrict__ post, const half* __restrict__ norm_w,
+	const half* __restrict__ down, const half* __restrict__ inject, const half* __restrict__ up, half* __restrict__ mixed, float* __restrict__ scratch, int rows,
+	int hidden, int rank_total, float eps, unsigned long long* prof ) {
+	constexpr int HC = 4, KS = 128, DPB = 8;
+	constexpr int KR = ( kHcxMaxRank / NR + HC + 15 ) / 16;            // down / inject outputs a half-warp at most
+	constexpr int UPL = ( HC * DPB * kHcxMaxRank / 8 + 255 ) / 256;    // up 16-byte loads a thread at most
+	auto mark = [&]( int k ) { if ( prof != nullptr && threadIdx.x == 0 && ( blockIdx.x == 0 || blockIdx.x == gridDim.x - 1 ) ) { unsigned long long t; asm volatile( "mov.u64 %0, %%globaltimer;" : "=l"( t ) ); prof[( blockIdx.x == 0 ? 0 : 16 ) + k] = t; } };
+	mark( 0 );
+	const int b = blockIdx.x, G = gridDim.x, nchunk = hidden / KS, s = b / nchunk, c = b % nchunk, d0 = c * KS;
+	const int flat = HC * hidden, own = rank_total / NR, own_d = hidden / NR, O = own + HC, pairs = own / 2, upr = rank_total + kHcxPad, h4 = hidden / 4;
+	const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+	const void* peer_slots[4] = { p0, p1, p2, p3 };
+	uint32_t* flags[4] = { f0, f1, f2, f3 };
+	const uint32_t seq = ar_next_seq( flags[rank] ), stage = seq & 3;
+	// peer p's slot (stage, q): sends only, p a constant of an unrolled loop (a runtime index puts the pointer array in local memory)
+	auto lines = [&]( int p, int q, size_t off ) { return reinterpret_cast<uint4*>( static_cast<uint8_t*>( const_cast<void*>( peer_slots[p] ) ) + ( (size_t) stage * 4 + q ) * IPC_SLOT_BYTES + off ); };
+	// this rank's slot (stage, q): the reads
+	const uint8_t* own_slots = static_cast<const uint8_t*>( rank == 0 ? p0 : rank == 1 ? p1 : rank == 2 ? p2 : p3 );
+	auto own_line = [&]( int q, size_t off ) { return reinterpret_cast<const uint4*>( own_slots + ( (size_t) stage * 4 + q ) * IPC_SLOT_BYTES + off ); };
+	float* part_ss = scratch;                                         // [G][rows]: partial squares
+	float* part_t = part_ss + static_cast<size_t>( G ) * rows;        // [O][rows][G]: partial down / inject sums
+	extern __shared__ float4 s_dyn4[];
+	float* s_t = reinterpret_cast<float*>( s_dyn4 );                  // [R][upr]: every rank's t
+	half* s_up = reinterpret_cast<half*>( s_t + R * upr );            // [HC][DPB][upr]: this block's up rows
+	__shared__ __align__( 16 ) float s_n[R][KS];   // x (1 + norm_w) over this block's slice
+	__shared__ float s_rstd[R][HC];
+	__shared__ float s_ss[R * 80];       // the partial squares [rows][G], staged for the per-stream sums
+	__shared__ float s_nm[R][HC][DPB];   // the normed streams at this block's up-mix columns
+	__shared__ float s_g[R][HC][DPB];    // gate * normed
+	__shared__ __align__( 16 ) half s_mix[R][DPB];
+
+	// four halves of this rank's y as they are sent: y plus rank 0's gated shared-expert addend, rounded to fp16
+	auto own_y4 = [&]( int r, int d ) {
+		half h[4];
+		#pragma unroll
+		for ( int k = 0; k < 4; ++k ) {
+			float v = __half2float( y[static_cast<size_t>( r ) * hidden + d + k] );
+			if ( addend != nullptr ) v += addend_gate[r] * __half2float( addend[static_cast<size_t>( r ) * hidden + d + k] );
+			h[k] = __float2half_rn( v );
+		}
+		return *reinterpret_cast<const uint2*>( h );
+	};
+	// P0 / P1 rows: a warp a row (r = warp + 8 k), lane j the 4 columns d0 + 4 j
+	constexpr int P1N = ( R + 7 ) / 8;
+	const int dl = lane * 4, d = d0 + dl;
+	uint2 mine[P1N];
+	// P0: the blocks of stream 0 send this rank's chunk of y to every peer, an LL line per 4 halves
+	#pragma unroll
+	for ( int k = 0; k < P1N; ++k ) {
+		const int r = warp + 8 * k;
+		if ( r < rows ) {
+			mine[k] = own_y4( r, d );
+			if ( s == 0 ) {
+				#pragma unroll
+				for ( int p = 0; p < NR; ++p ) if ( p != rank ) ll_store( lines( p, rank, 0 ) + static_cast<size_t>( r ) * h4 + d / 4, mine[k].x, mine[k].y, seq );
+			}
+		}
+	}
+	mark( 1 );
+	// P1 reads first (the peers' lines, x, post, the norm weights), then the down weights: reads issued after the weights would wait for them
+	float4 xv[P1N];
+	float pv[P1N];
+	uint4 lv[P1N][NR];
+	#pragma unroll
+	for ( int k = 0; k < P1N; ++k ) {
+		const int r = warp + 8 * k;
+		#pragma unroll
+		for ( int p = 0; p < NR; ++p ) lv[k][p] = make_uint4( 0, seq, 0, seq );
+		if ( r < rows ) {
+			#pragma unroll
+			for ( int p = 0; p < NR; ++p ) if ( p != rank ) lv[k][p] = hcx_ll_read( own_line( p, 0 ) + static_cast<size_t>( r ) * h4 + d / 4 );
+			xv[k] = *reinterpret_cast<const float4*>( x + ( static_cast<size_t>( r ) * HC + s ) * hidden + d );
+			pv[k] = post[r * HC + s];
+		}
+	}
+	const uint2 nw2 = __ldg( reinterpret_cast<const uint2*>( norm_w + static_cast<size_t>( s ) * hidden + d ) );
+	// The down / inject rows of this half-warp's outputs (hw + 16 k) at the lane's 8 columns of the slice, loaded while the peers' y is on its way
+	const int hw = tid >> 4, l16 = tid & 15;
+	uint4 w3[KR];
+	{
+		const size_t col = static_cast<size_t>( s ) * hidden + d0 + l16 * 8, step = static_cast<size_t>( 16 ) * flat;
+		const half* dp = down + static_cast<size_t>( rank * own + hw ) * flat + col;
+		#pragma unroll
+		for ( int k = 0; k < KR; ++k ) {
+			const int o = hw + 16 * k;
+			w3[k] = make_uint4( 0, 0, 0, 0 );
+			if ( o < own ) w3[k] = __ldg( reinterpret_cast<const uint4*>( dp + k * step ) );
+			else if ( o < O ) w3[k] = __ldg( reinterpret_cast<const uint4*>( inject + static_cast<size_t>( o - own ) * flat + col ) );
+		}
+	}
+	// P1: the peers' lines not there yet (an early rank): one thread a peer waits for one line, then the block reads the missing ones again
+	{
+		bool ready = true;
+		#pragma unroll
+		for ( int k = 0; k < P1N; ++k ) {
+			#pragma unroll
+			for ( int p = 0; p < NR; ++p ) ready = ready && lv[k][p].y == seq && lv[k][p].w == seq;
+		}
+		if ( !__syncthreads_and( ready ) ) {
+			if ( tid < NR && tid != rank ) hcx_probe( own_line( tid, 0 ) + static_cast<size_t>( rows - 1 ) * h4 + ( d0 + KS - 4 ) / 4, seq );
+			__syncthreads();
+			#pragma unroll
+			for ( int k = 0; k < P1N; ++k ) {
+				const int r = warp + 8 * k;
+				if ( r >= rows ) continue;
+				for ( ;; ) {
+					bool all = true;
+					#pragma unroll
+					for ( int p = 0; p < NR; ++p ) {
+						if ( lv[k][p].y != seq || lv[k][p].w != seq ) {
+							lv[k][p] = hcx_ll_read( own_line( p, 0 ) + static_cast<size_t>( r ) * h4 + d / 4 );
+							all = all && lv[k][p].y == seq && lv[k][p].w == seq;
+						}
+					}
+					if ( all ) break;
+					__nanosleep( 200 );
+				}
+			}
+		}
+	}
+	// the sum over the ranks in rank order, rounded to fp16, the gated add into this block's stream slice, the partial squares of the new x and
+	// x (1 + norm_w) for the down projection (the norm's 1 / rms is applied to the sums over the blocks)
+	{
+		const half2* nwh = reinterpret_cast<const half2*>( &nw2 );
+		const float2 nwa = __half22float2( nwh[0] ), nwb = __half22float2( nwh[1] );
+		const float g1[4] = { 1.0f + nwa.x, 1.0f + nwa.y, 1.0f + nwb.x, 1.0f + nwb.y };
+		#pragma unroll
+		for ( int k = 0; k < P1N; ++k ) {
+			const int r = warp + 8 * k;
+			if ( r >= rows ) continue;
+			float sum[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+			#pragma unroll
+			for ( int p = 0; p < NR; ++p ) {
+				const uint2 v = p == rank ? mine[k] : make_uint2( lv[k][p].x, lv[k][p].z );
+				const half* h = reinterpret_cast<const half*>( &v );
+				#pragma unroll
+				for ( int q = 0; q < 4; ++q ) sum[q] += __half2float( h[q] );
+			}
+			float o[4] = { xv[k].x, xv[k].y, xv[k].z, xv[k].w }, sq = 0.0f;
+			#pragma unroll
+			for ( int q = 0; q < 4; ++q ) {
+				o[q] += pv[k] * __half2float( __float2half_rn( sum[q] ) );
+				sq = fmaf( o[q], o[q], sq );
+			}
+			*reinterpret_cast<float4*>( x + ( static_cast<size_t>( r ) * HC + s ) * hidden + d ) = make_float4( o[0], o[1], o[2], o[3] );
+			*reinterpret_cast<float4*>( &s_n[r][dl] ) = make_float4( o[0] * g1[0], o[1] * g1[1], o[2] * g1[2], o[3] * g1[3] );
+			sq = engine::math::warp_sum( sq );
+			if ( lane == 0 ) part_ss[static_cast<size_t>( b ) * rows + r] = sq;
+		}
+	}
+	__syncthreads();
+	mark( 2 );
+	// P2: the partial sums over this block's slice of the down / inject outputs (of x (1 + norm_w)): a half-warp an output, the lane's 8 columns for
+	// up to 8 rows a pass (held in registers), the rows' sums spread over the half-warp's lanes
+	{
+		constexpr int RP = R < 8 ? R : 8;
+		const int rbase = hcx_halved_base<RP, 8>( l16 );
+		const bool writer = ( l16 & hcx_rest_mask<RP, 8>() ) == 0;
+		#pragma unroll
+		for ( int rp = 0; rp < R; rp += RP ) {
+			if ( rp >= rows ) break;
+			float nv[RP][8];
+			#pragma unroll
+			for ( int r = 0; r < RP; ++r ) {
+				const float4 a = rp + r < rows ? *reinterpret_cast<const float4*>( &s_n[rp + r][l16 * 8] ) : make_float4( 0.0f, 0.0f, 0.0f, 0.0f );
+				const float4 c = rp + r < rows ? *reinterpret_cast<const float4*>( &s_n[rp + r][l16 * 8 + 4] ) : make_float4( 0.0f, 0.0f, 0.0f, 0.0f );
+				nv[r][0] = a.x, nv[r][1] = a.y, nv[r][2] = a.z, nv[r][3] = a.w, nv[r][4] = c.x, nv[r][5] = c.y, nv[r][6] = c.z, nv[r][7] = c.w;
+			}
+			#pragma unroll
+			for ( int k = 0; k < KR; ++k ) {
+				if ( 2 * warp + 16 * k >= O ) break;   // warp-uniform: the warp's second half-warp may be past the outputs (zero weights, no write)
+				const int o = hw + 16 * k;
+				float wf[8];
+				const half2* w2 = reinterpret_cast<const half2*>( &w3[k] );
+				#pragma unroll
+				for ( int q = 0; q < 4; ++q ) { const float2 f = __half22float2( w2[q] ); wf[2 * q] = f.x; wf[2 * q + 1] = f.y; }
+				float acc[RP];
+				#pragma unroll
+				for ( int r = 0; r < RP; ++r ) {
+					float a = nv[r][0] * wf[0];
+					#pragma unroll
+					for ( int q = 1; q < 8; ++q ) a = fmaf( nv[r][q], wf[q], a );
+					acc[r] = a;
+				}
+				hcx_halve<RP, 8>( acc, lane );
+				const int r = rp + rbase;
+				if ( writer && o < O && r < rows ) part_t[( static_cast<size_t>( o ) * rows + r ) * G + b] = acc[0];
+			}
+		}
+	}
+	mark( 3 );
+	hcx_grid_barrier( flags[rank], HCX_BAR );
+	mark( 4 );
+	// 1 / rms of every row and stream, from the partial squares (one coalesced read, staged, summed in block order by one thread each). The P3
+	// warps' partial sums are read in the same round trip.
+	constexpr int TG = R < 4 ? R : 4, NG = R / TG, SSL = ( R * 80 + 255 ) / 256;
+	const int gw = b * 8 + warp, item = gw / NG, g = gw % NG;
+	const bool sums = item < pairs + HC && g * TG < rows, tp = item < pairs;
+	const int o0 = tp ? 2 * item : own + ( item - pairs );
+	float pt[2][TG][3];
+	if ( sums ) {
+		#pragma unroll
+		for ( int j = 0; j < 2; ++j ) {
+			#pragma unroll
+			for ( int k = 0; k < TG; ++k ) {
+				const int r = g * TG + k;
+				pt[j][k][0] = pt[j][k][1] = pt[j][k][2] = 0.0f;
+				if ( r < rows && ( j == 0 || tp ) ) {
+					const float* pp = part_t + ( static_cast<size_t>( o0 + j ) * rows + r ) * G;
+					pt[j][k][0] = __ldcg( pp + lane );
+					if ( lane + 32 < G ) pt[j][k][1] = __ldcg( pp + lane + 32 );
+					if ( lane + 64 < G ) pt[j][k][2] = __ldcg( pp + lane + 64 );
+				}
+			}
+		}
+	}
+	{
+		float ssv[SSL];
+		#pragma unroll
+		for ( int k = 0; k < SSL; ++k ) {
+			const int i = tid + 256 * k;
+			ssv[k] = i < rows * G ? __ldcg( part_ss + i ) : 0.0f;   // [G][rows] in order: block i / rows, row i % rows
+		}
+		#pragma unroll
+		for ( int k = 0; k < SSL; ++k ) {
+			const int i = tid + 256 * k;
+			if ( i < rows * G ) s_ss[( i % rows ) * G + i / rows] = ssv[k];
+		}
+	}
+	__syncthreads();
+	if ( tid < rows * HC ) {
+		const int r = tid / HC, st = tid % HC;
+		float ss = 0.0f;
+		for ( int q = 0; q < nchunk; ++q ) ss += s_ss[r * G + st * nchunk + q];
+		s_rstd[r][st] = rsqrtf( ss / hidden + eps );
+	}
+	__syncthreads();
+	// P3: the sums over the blocks (lane = block, each partial times its stream's 1 / rms, then the warp's reduction): a warp a pair of t outputs
+	// for a group of up to 4 rows, sent to every rank as one LL line a row, or one post output, kept here
+	if ( sums ) {
+		const int s0 = lane / nchunk, s1 = ( lane + 32 ) / nchunk, s2 = ( lane + 64 ) / nchunk;
+		float v[2 * TG];   // [output of the pair][row of the group]
+		#pragma unroll
+		for ( int j = 0; j < 2; ++j ) {
+			#pragma unroll
+			for ( int k = 0; k < TG; ++k ) {
+				const int r = MIN( g * TG + k, rows - 1 );
+				float a = pt[j][k][0] * s_rstd[r][s0 & 3];
+				if ( lane + 32 < G ) a = fmaf( pt[j][k][1], s_rstd[r][s1 & 3], a );
+				if ( lane + 64 < G ) a = fmaf( pt[j][k][2], s_rstd[r][s2 & 3], a );
+				v[j * TG + k] = a;
+			}
+		}
+		hcx_halve<2 * TG, 16>( v, lane );
+		const int idx = hcx_halved_base<2 * TG, 16>( lane ), r = g * TG + idx % TG;
+		const bool writer = idx < TG && ( lane & hcx_rest_mask<2 * TG, 16>() ) == 0 && r < rows;
+		const float z = v[0] * ( 1.0f / HC );
+		if ( tp ) {
+			const float t = z / ( 1.0f + __expf( -z ) );
+			const float t1 = __shfl_xor_sync( 0xffffffffu, t, 16 );   // the pair's second output, same row
+			if ( writer ) {
+				#pragma unroll
+				for ( int q = 0; q < NR; ++q ) ll_store( lines( q, rank, kHcxT ) + static_cast<size_t>( r ) * pairs + item, __float_as_uint( t ), __float_as_uint( t1 ), seq );
+			}
+		}
+		else if ( writer ) {
+			post[r * HC + ( o0 - own )] = 2.0f / ( 1.0f + __expf( -z ) );
+		}
+	}
+	mark( 5 );
+	// the normed streams at this block's up-mix columns from x (written before the barrier by their blocks), 1 / rms and the norm weights: x read
+	// ahead of the up rows, which would hold it up
+	constexpr int NML = ( R * HC * DPB + 255 ) / 256;
+	float nm[NML], nwc[NML];
+	#pragma unroll
+	for ( int k = 0; k < NML; ++k ) {
+		const int i = tid + 256 * k, r = i / ( HC * DPB ), sh = ( i / DPB ) % HC, cc = i % DPB, dd = rank * own_d + b * DPB + cc;
+		nm[k] = r < rows ? __ldcg( x + ( static_cast<size_t>( r ) * HC + sh ) * hidden + dd ) : 0.0f;
+		nwc[k] = r < rows ? 1.0f + __half2float( norm_w[static_cast<size_t>( sh ) * hidden + dd] ) : 0.0f;
+	}
+	// The up rows of this block's columns (stream sh, column rank * own_d + b * DPB + cc), loaded while t is on its way and stored after it
+	const int per_row4 = rank_total / 8, total4 = HC * DPB * per_row4;
+	uint4 wu[UPL];
+	#pragma unroll
+	for ( int k = 0; k < UPL; ++k ) {
+		const int i = tid + 256 * k;
+		wu[k] = make_uint4( 0, 0, 0, 0 );
+		if ( i < total4 ) {
+			const int rr = i / per_row4, q = i % per_row4, sh = rr / DPB, cc = rr % DPB;
+			wu[k] = __ldg( reinterpret_cast<const uint4*>( up + static_cast<size_t>( sh * hidden + rank * own_d + b * DPB + cc ) * rank_total ) + q );
+		}
+	}
+	mark( 6 );
+	// P4: every rank's t: a thread two of a sender's lines (r, pair) for all four senders at once
+	{
+		const int total = rows * pairs;
+		if ( tid < NR ) hcx_probe( own_line( tid, kHcxT ) + static_cast<size_t>( total - 1 ), seq );
+		__syncthreads();
+		for ( int j0 = tid; j0 < total; j0 += 512 ) {
+			const uint4* lp[2 * NR];
+			#pragma unroll
+			for ( int h = 0; h < 2; ++h ) {
+				#pragma unroll
+				for ( int q = 0; q < NR; ++q ) lp[h * NR + q] = j0 + 256 * h < total ? own_line( q, kHcxT ) + j0 + 256 * h : nullptr;
+			}
+			uint2 tv[2 * NR];
+			hcx_ll_wait_n<2 * NR>( lp, seq, tv );
+			#pragma unroll
+			for ( int h = 0; h < 2; ++h ) {
+				const int j = j0 + 256 * h, r = j / pairs, pp = j - r * pairs;
+				if ( j < total ) {
+					#pragma unroll
+					for ( int q = 0; q < NR; ++q ) *reinterpret_cast<uint2*>( s_t + static_cast<size_t>( r ) * upr + q * own + 2 * pp ) = tv[h * NR + q];
+				}
+			}
+		}
+	}
+	#pragma unroll
+	for ( int k = 0; k < NML; ++k ) {
+		const int i = tid + 256 * k, r = i / ( HC * DPB ), sh = ( i / DPB ) % HC;
+		if ( i < rows * HC * DPB ) s_nm[r][sh][i % DPB] = nm[k] * s_rstd[r][sh] * nwc[k];
+	}
+	#pragma unroll
+	for ( int k = 0; k < UPL; ++k ) {
+		const int i = tid + 256 * k;
+		if ( i < total4 ) *reinterpret_cast<uint4*>( s_up + static_cast<size_t>( i / per_row4 ) * upr + ( i % per_row4 ) * 8 ) = wu[k];
+	}
+	__syncthreads();
+	mark( 7 );
+	// P5: the up-mix of this block's 8 columns: a thread a tile of TR rows x the 4 streams of one column over an eighth of t (pairs 8 apart), the
+	// eighths summed over the lanes
+	{
+		constexpr int TR = R < 4 ? R : 4, RG = R / TR, V = TR * HC;
+		const int ks = tid & 7, cc = ( tid >> 3 ) & 7, rg = tid >> 6;
+		if ( rg < RG ) {
+			float acc[V];
+			#pragma unroll
+			for ( int i = 0; i < V; ++i ) acc[i] = 0.0f;
+			const half* ur = s_up + static_cast<size_t>( cc ) * upr;
+			const float* tr = s_t + static_cast<size_t>( rg * TR ) * upr;
+			for ( int j = ks * 2; j < rank_total; j += 16 ) {
+				float2 tv[TR];
+				#pragma unroll
+				for ( int r = 0; r < TR; ++r ) tv[r] = *reinterpret_cast<const float2*>( tr + static_cast<size_t>( r ) * upr + j );
+				#pragma unroll
+				for ( int sh = 0; sh < HC; ++sh ) {
+					const float2 w = __half22float2( *reinterpret_cast<const half2*>( ur + static_cast<size_t>( sh * DPB ) * upr + j ) );
+					#pragma unroll
+					for ( int r = 0; r < TR; ++r ) acc[r * HC + sh] = fmaf( tv[r].y, w.y, fmaf( tv[r].x, w.x, acc[r * HC + sh] ) );
+				}
+			}
+			hcx_halve<V, 4>( acc, lane );
+			constexpr int CNT = V / 8 > 0 ? V / 8 : 1;
+			const int base = hcx_halved_base<V, 4>( lane );
+			if ( ( lane & hcx_rest_mask<V, 4>() ) == 0 ) {
+				#pragma unroll
+				for ( int k = 0; k < CNT; ++k ) {
+					const int r = rg * TR + ( base + k ) / HC, sh = ( base + k ) % HC;
+					if ( r < rows ) s_g[r][sh][cc] = ( 1.0f / ( 1.0f + __expf( -acc[k] ) ) ) * s_nm[r][sh][cc];
+				}
+			}
+		}
+	}
+	__syncthreads();
+	for ( int i = tid; i < rows * DPB; i += 256 ) {
+		const int r = i / DPB, cc = i % DPB;
+		s_mix[r][cc] = __float2half_rn( ( ( s_g[r][0][cc] + s_g[r][1][cc] ) + ( s_g[r][2][cc] + s_g[r][3][cc] ) ) * ( 1.0f / HC ) );
+	}
+	__syncthreads();
+	// rows x 8 halves = two lines a row to every rank
+	for ( int j = tid; j < rows * 2; j += 256 ) {
+		const int r = j / 2, hl = j % 2;
+		const uint2 v = *reinterpret_cast<const uint2*>( &s_mix[r][hl * 4] );
+		#pragma unroll
+		for ( int q = 0; q < NR; ++q ) ll_store( lines( q, rank, kHcxM ) + static_cast<size_t>( r ) * ( own_d / 4 ) + ( b * DPB ) / 4 + hl, v.x, v.y, seq );
+	}
+	mark( 8 );
+	// P6: this block's columns of every rank's mixed slice into the local rows
+	if ( tid < NR ) hcx_probe( own_line( tid, kHcxM ) + static_cast<size_t>( rows - 1 ) * ( own_d / 4 ) + ( b * DPB ) / 4 + 1, seq );
+	__syncthreads();
+	for ( int j = tid; j < rows * 2; j += 256 ) {
+		const int r = j / 2, hl = j % 2;
+		const uint4* lp[NR];
+		#pragma unroll
+		for ( int q = 0; q < NR; ++q ) lp[q] = own_line( q, kHcxM ) + static_cast<size_t>( r ) * ( own_d / 4 ) + ( b * DPB ) / 4 + hl;
+		uint2 v[NR];
+		hcx_ll_wait_n<NR>( lp, seq, v );
+		#pragma unroll
+		for ( int q = 0; q < NR; ++q ) *reinterpret_cast<uint2*>( mixed + static_cast<size_t>( r ) * hidden + q * own_d + b * DPB + hl * 4 ) = v[q];
+	}
+	mark( 9 );
+	ar_retire( flags[rank], seq );
+	mark( 10 );
+}
+
 #if AR_LL
 // all_reduce_ring_kernel for decode rows over LL lines. Grid (rows, AR_LL_GROUPS): block (row, g) exchanges and sums its share of the row's
 // columns; the sums are the ring kernel's (own row first, then the peers in rank order from this one)
@@ -1153,6 +1671,47 @@ void CollectiveRing::all_reduce_gated_norm(
 		static_cast<uint32_t*>( sync_flags[0] ), static_cast<uint32_t*>( sync_flags[1] ), static_cast<uint32_t*>( sync_flags[2] ), static_cast<uint32_t*>( sync_flags[3] ),
 		y.ptr<const half>(), streams, post, reinterpret_cast<const half*>( norm_w ), normed, hidden_size, hc, eps,
 		reinterpret_cast<const half*>( addend ), addend_gate );
+}
+
+size_t CollectiveRing::hc_site_scratch_floats( int rows, int hidden, int rank_total ) {
+	const int G = hidden / 32, O = rank_total / 4 + 4;
+	return static_cast<size_t>( G ) * rows + static_cast<size_t>( O ) * rows * G;
+}
+
+bool CollectiveRing::hc_site_fits( int rows, int hidden, int rank_total ) const {
+	// a 128-wide slice of the flat streams a block (every block resident), 8 hidden columns of the up-mix a block, the slot regions
+	return nranks == 4 && rows >= 1 && rows <= HCX_MAX_ROWS && hidden % 128 == 0 && hidden / 32 <= 80 && rank_total % 64 == 0 && rank_total <= kHcxMaxRank &&
+		static_cast<size_t>( rows ) * hidden * 4 <= kHcxT && static_cast<size_t>( rows ) * ( rank_total / 8 ) * 16 <= kHcxM - kHcxT &&
+		static_cast<size_t>( rows ) * ( hidden / 16 ) * 16 <= IPC_SLOT_BYTES - kHcxM;
+}
+
+template <int R>
+static void hcx_launch( int rank, void* const* peer_ptrs, void* const* sync_flags, const half* y, const half* addend, const float* addend_gate, float* streams,
+	float* post, const half* norm_w, const half* down, const half* inject, const half* up, half* mixed, float* scratch, int rows, int hidden, int rank_total,
+	float eps, cudaStream_t stream, unsigned long long* prof ) {
+	auto kernel = hcx_site_kernel<4, R>;
+	const size_t smem = static_cast<size_t>( rank_total + kHcxPad ) * ( R * sizeof( float ) + 4 * 8 * sizeof( half ) );   // t rows, up rows
+	static bool attr[16] = {};
+	int dev = 0;
+	cudaGetDevice( &dev );
+	if ( !attr[dev & 15] ) {
+		cudaFuncSetAttribute( kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 64 << 10 );
+		attr[dev & 15] = true;
+	}
+	kernel<<<hidden / 32, 256, smem, stream>>>( rank, peer_ptrs[0], peer_ptrs[1], peer_ptrs[2], peer_ptrs[3], static_cast<uint32_t*>( sync_flags[0] ),
+		static_cast<uint32_t*>( sync_flags[1] ), static_cast<uint32_t*>( sync_flags[2] ), static_cast<uint32_t*>( sync_flags[3] ), y, addend, addend_gate, streams,
+		post, norm_w, down, inject, up, mixed, scratch, rows, hidden, rank_total, eps, prof );
+}
+
+void CollectiveRing::hc_site( const backend::half_t* y, const backend::half_t* addend, const float* addend_gate, float* streams, float* post,
+	const backend::half_t* norm_w, const backend::half_t* down, const backend::half_t* inject, const backend::half_t* up, backend::half_t* mixed, float* scratch,
+	int rows, int hidden, int rank_total, float eps, cudaStream_t stream, unsigned long long* prof ) {
+	ENGINE_ASSERT( hc_site_fits( rows, hidden, rank_total ), "CollectiveRing::hc_site: shape" );
+	// the kernel's row capacity: the next power of two (a row's result does not depend on it)
+	auto launch = rows <= 1 ? hcx_launch<1> : rows <= 2 ? hcx_launch<2> : rows <= 4 ? hcx_launch<4> : rows <= 8 ? hcx_launch<8> : hcx_launch<16>;
+	launch( rank, peer_ptrs, sync_flags, reinterpret_cast<const half*>( y ), reinterpret_cast<const half*>( addend ), addend_gate, streams, post,
+		reinterpret_cast<const half*>( norm_w ), reinterpret_cast<const half*>( down ), reinterpret_cast<const half*>( inject ), reinterpret_cast<const half*>( up ),
+		reinterpret_cast<half*>( mixed ), scratch, rows, hidden, rank_total, eps, stream, prof );
 }
 
 void CollectiveRing::reduce_scatter_rows( pod::TensorView& x, int per, cudaStream_t stream ) {
