@@ -57,6 +57,9 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
   appearing on every rank; estimated from the per-layer critical path, moving it at all (rotated or split four ways) is worth about 1%, since
   the slowest rank of a layer is set by the routed experts' imbalance between the contiguous 128-expert blocks.
 
+* **Qwen4-35B-A3B DFlash2 joint rounds verifying 32 rows** (`spec_verify_rows` 32, the fused HC site covering them): C=4 692 -> 653 tok/s,
+  C=8 812 -> 831 (code prompt, 512 tokens). A 32-row verify costs 19.8 ms a round against 12.2 for 16, about what the uncut blocks win.
+
 ## MoE kernels
 
 * **64-row expert tile, first version** (512 threads, 4 row blocks): correct but 30.3 vs 14.7 ms at 1024 rows; it spilled at 128 registers.
@@ -155,6 +158,28 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
     launches a mix.
   - More blocks for the split-K kernels at Qwen4's 64 slices (outputs split over 2-3 blocks a slice; the up-mix at one channel pair a thread,
     256 blocks): level or slower (16 rows 53 / 60 against 51 us). They are not occupancy-bound.
+
+* **Qwen4-35B-A3B experts sliced over the ranks** (GLM's `expert_shard` layout: every rank a quarter of every expert's width, NVFP4):
+  bench_nvfp4_moe at 8 rows 85 us a layer against 50-80 for the expert-parallel layout's ranks (a slice route costs ~1.2 us against ~2.7
+  for a whole expert); 16 rows 131 against 121. The balance gain goes to the per-expert cost of the narrow slices.
+* **Qwen4-35B-A3B's shared expert sliced over the ranks** (`shared_slice`, as GLM / DeepSeek): every rank's side stream then carries the
+  latency-bound chain of four small projections beside the router and the experts. bench_decode 1 / 8 / 16 rows 5.89 / 8.67 / 11.55 ->
+  6.00 / 8.86 / 11.71 ms. Without the shared expert at all (timing only) the forward is 0.21-0.24 ms shorter, the bound for fusing it into
+  the expert kernels.
+* **Decode router (softmax top-k) in one launch** (the last block of a row's k slices sums them in slice order, the last tile selects with
+  one warp; routes bit-identical), also with the weight tile staged by the whole block, and a multi-row logits kernel (a block per tile and
+  k slice for all rows): 14.5 -> 14.5-15.8 us a layer at 8 rows (bench_router Q4=1). The serial tail of sums and selection inside one call
+  costs what the second launch did.
+* **NVFP4 skinny kernel with a warp's groups prefetched** (codes, scales and activations of up to 8 groups loaded before the math): slower
+  at every shape (8 rows, 2048 x 2048: 7.68 -> 8.81 us). At 16 rows the cost is the activation loads (each instruction touches 8 rows K x 2
+  bytes apart; without them 16 rows cost what 8 do), which shared-memory staging or shuffles only move, the m8n8k4 operand needing each
+  value in four lanes.
+* **The fused HC site's down-projection partials on the tensor cores** (m8n8k4, FP16 hi / lo halves of the FP32 operand, the weights
+  staged in shared memory): bench_decode 1 / 8 / 16 rows 5.89 / 8.66 / 11.53 -> 6.23 / 8.85 / 11.38 ms; the staging and the operand
+  conversions cost more than the FMA chains at 1-8 rows.
+* **Qwen4-35B-A3B decode / verify QSA attention on the tensor-core prefill kernel** (one block a row and KV head, all counts): 1K context
+  1 / 8 rows 5.90 / 8.72 -> 5.97 / 8.78 ms, 8K 6.01 / 9.10 -> 6.27 / 9.29 (see the Flash-Next entry above: the decode kernel's nsys time is
+  the profiler's).
 
 ## Prefill and multi-GPU balance
 
