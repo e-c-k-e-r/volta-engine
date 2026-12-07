@@ -596,6 +596,91 @@ void dflash_qk_norm_rope_kernel(
 	}
 }
 
+// dflash_qk_norm_rope over the q heads (in place) and the k heads (into kcache), and the v heads copied into vcache: block x below q_heads a q head,
+// then the k heads, then the v heads; the norm and rotation arithmetic is dflash_qk_norm_rope_kernel's
+__global__ __launch_bounds__(256)
+void dflash_qkv_rope_store_kernel(
+	half* __restrict__ q,
+	const half* __restrict__ q_norm,
+	int q_heads,
+	const half* __restrict__ k,
+	const half* __restrict__ k_norm,
+	const half* __restrict__ v,
+	int kv_heads,
+	int head_dim,
+	int pairs,
+	float rope_theta,
+	int pos0,
+	const int* __restrict__ pos0_dev,
+	float eps,
+	float constant_bias,
+	half* __restrict__ kcache,
+	half* __restrict__ vcache,
+	int slot0,
+	int layer,
+	int stride_slot,
+	int stride_layer
+) {
+	const int row = blockIdx.y;
+	const int tid = threadIdx.x;
+	int head = blockIdx.x;
+	if ( head >= q_heads + kv_heads ) {
+		// v: a copy into the cache
+		head -= q_heads + kv_heads;
+		const half* src = v + ( static_cast<int64_t>( row ) * kv_heads + head ) * head_dim;
+		half* dst = vcache + static_cast<int64_t>( slot0 + row ) * stride_slot + static_cast<int64_t>( layer ) * stride_layer + head * head_dim;
+		for ( int i = tid; i < head_dim; i += blockDim.x ) dst[i] = src[i];
+		return;
+	}
+	const bool is_q = head < q_heads;
+	if ( !is_q ) head -= q_heads;
+	const half* weight = is_q ? q_norm : k_norm;
+	const int heads = is_q ? q_heads : kv_heads;
+	const half* hrow = ( is_q ? q : k ) + ( static_cast<int64_t>( row ) * heads + head ) * head_dim;
+	half* orow = is_q ? q + ( static_cast<int64_t>( row ) * heads + head ) * head_dim
+	                  : kcache + static_cast<int64_t>( slot0 + row ) * stride_slot + static_cast<int64_t>( layer ) * stride_layer + head * head_dim;
+	const int pos = ( pos0_dev != nullptr ? *pos0_dev : pos0 ) + row;
+
+	float local_sq = 0.0f;
+	for ( int i = tid; i < head_dim; i += blockDim.x ) {
+		const float val = __half2float( hrow[i] );
+		local_sq = fmaf( val, val, local_sq );
+	}
+	local_sq = engine::math::warp_sum( local_sq );
+	__shared__ float s_warp_sums[8];
+	__shared__ float s_inv;
+	const int warp_id = tid >> 5;
+	const int lane_id = tid & 31;
+	if ( lane_id == 0 ) s_warp_sums[warp_id] = local_sq;
+	__syncthreads();
+	if ( tid == 0 ) {
+		float b_sum = 0.0f;
+		#pragma unroll
+		for ( int w = 0; w < ( blockDim.x >> 5 ); ++w ) b_sum += s_warp_sums[w];
+		s_inv = rsqrtf( b_sum / static_cast<float>( head_dim ) + eps );
+	}
+	__syncthreads();
+	const float inv_rms = s_inv;
+	__shared__ float s_norm[128];
+	for ( int i = tid; i < head_dim; i += blockDim.x ) {
+		float val = __half2float( hrow[i] ) * inv_rms;
+		if ( weight != nullptr ) val *= __half2float( weight[i] ) + constant_bias;
+		s_norm[i] = val;
+	}
+	__syncthreads();
+	for ( int i = tid; i < head_dim; i += blockDim.x ) {
+		if ( i >= 2 * pairs ) {
+			orow[i] = __float2half_rn( s_norm[i] );
+			continue;
+		}
+		const int p = ( i < pairs ) ? i : i - pairs;
+		float c, s;
+		engine::math::rope_cos_sin<false>( pos, p, 2 * pairs, rope_theta, c, s );
+		orow[i] = __float2half_rn( ( i < pairs ) ? ( s_norm[i] * c - s_norm[i + pairs] * s )
+		                                         : ( s_norm[i] * c + s_norm[i - pairs] * s ) );
+	}
+}
+
 // GQA small-query attention for the drafter block: `rows` queries (<= 8, the anchor plus its mask
 // tokens) against the projected target context plus the block's own K/V. One block per (row, q_head),
 // one warp per key so the K/V loads coalesce along head_dim. The block is bidirectional -- the
@@ -779,6 +864,7 @@ __global__ void dflash_cache_store_kernel(
 	cache[static_cast<int64_t>( slot ) * stride_slot + static_cast<int64_t>( layer ) * stride_layer + col] = src[idx];
 }
 
+
 } // namespace
 
 void dflash_conv_side_split(
@@ -815,6 +901,7 @@ void dflash_cache_store(
 	dflash_cache_store_kernel<<<( total + threads - 1 ) / threads, threads, 0, stream >>>(
 		cache, src, n, width, slot0, ring_slots, layer, stride_slot, stride_layer );
 }
+
 
 void dflash_qk_norm_rope(
 	half* x,
@@ -1275,6 +1362,33 @@ void dflash2_dynconv(
 			);
 		}
 	}
+}
+
+void dflash_qkv_rope_store( half* q, const half* q_norm, int q_heads, const half* k, const half* k_norm, const half* v, int kv_heads, int head_dim, int pairs, int rows,
+	float rope_theta, int pos0, const int* pos0_dev, float eps, float constant_bias, half* kcache, half* vcache, int slot0, int layer, int stride_slot, int stride_layer,
+	cudaStream_t stream ) {
+	ENGINE_ASSERT( head_dim <= 128, "dflash_qkv_rope_store: head_dim at most 128" );
+	if ( rows <= 0 ) return;
+	dflash_qkv_rope_store_kernel<<<dim3( q_heads + 2 * kv_heads, rows ), 256, 0, stream>>>( q, q_norm, q_heads, k, k_norm, v, kv_heads, head_dim, pairs, rope_theta, pos0,
+		pos0_dev, eps, constant_bias, kcache, vcache, slot0, layer, stride_slot, stride_layer );
+}
+
+void dflash2_dynconv_proj( const void* x, bool x_f32, const half* proj, int side, const half* base, void* out, bool out_f32, int rows, int hidden,
+	int group_size, int taps, cudaStream_t stream ) {
+	const int groups = hidden / group_size;
+	const half* dyn = proj + static_cast<size_t>( side ) * taps * groups;
+	const int64_t ds_t = 2LL * taps * groups, ds_k = groups, ds_g = 1, ds_b = static_cast<int64_t>( rows ) * ds_t;
+	const dim3 grid( ( hidden + DYNCONV_THREADS - 1 ) / DYNCONV_THREADS, rows, 1 );
+	ENGINE_ASSERT( !( x_f32 && !out_f32 ), "dflash2_dynconv_proj: FP32 x needs an FP32 out" );
+	if ( x_f32 )
+		dflash2_dynconv_kernel<float, half, half, float, false><<<grid, DYNCONV_THREADS, 0, stream>>>( static_cast<const float*>( x ), dyn, base, static_cast<float*>( out ),
+			rows, hidden, group_size, taps, ds_b, ds_t, ds_k, ds_g );
+	else if ( out_f32 )
+		dflash2_dynconv_kernel<half, half, half, float, false><<<grid, DYNCONV_THREADS, 0, stream>>>( static_cast<const half*>( x ), dyn, base, static_cast<float*>( out ),
+			rows, hidden, group_size, taps, ds_b, ds_t, ds_k, ds_g );
+	else
+		dflash2_dynconv_kernel<half, half, half, half, false><<<grid, DYNCONV_THREADS, 0, stream>>>( static_cast<const half*>( x ), dyn, base, static_cast<half*>( out ),
+			rows, hidden, group_size, taps, ds_b, ds_t, ds_k, ds_g );
 }
 
 void dflash2_selector_walk(

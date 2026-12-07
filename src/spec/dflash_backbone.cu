@@ -210,13 +210,21 @@ void DFlashSpeculator::block_stage( const pod::TensorView& embed_table, const in
 
 		// (b) grouped dynamic conv, pre-attention side. kernel_projection emits both sides of the
 		//     sandwich as one [rows, 2*taps*groups] output, side 0 first.
+		// the conv reads its coefficients straight from the kernel projection (side 0 here, side 1 after the attention)
+		const bool conv_proj = conv && ly.attn_conv_proj.data != nullptr;
 		if ( ly.attn_conv_proj.data != nullptr ) {
 			dflash_f16_gemv_nt( ly.attn_conv_proj.ptr<const half>(), normed.ptr<const half>(),
 				bb_dyn_a_.ptr<half>(), rows, proj_out, H, stream );
-			dflash_conv_side_split( bb_coef_a0_.ptr<float>(), bb_dyn_a_.ptr<const half>(), rows, taps, groups, 0, stream );
-			dflash_conv_side_split( bb_coef_a1_.ptr<float>(), bb_dyn_a_.ptr<const half>(), rows, taps, groups, 1, stream );
+			if ( !conv_proj ) {
+				dflash_conv_side_split( bb_coef_a0_.ptr<float>(), bb_dyn_a_.ptr<const half>(), rows, taps, groups, 0, stream );
+				dflash_conv_side_split( bb_coef_a1_.ptr<float>(), bb_dyn_a_.ptr<const half>(), rows, taps, groups, 1, stream );
+			}
 		}
-		if ( conv ) {
+		if ( conv_proj ) {
+			dflash2_dynconv_proj( normed.data, false, bb_dyn_a_.ptr<const half>(), 0, ly.attn_conv_base.ptr<const half>(), bb_stage_h_.data, false, rows, H,
+				config_.conv_group_size, taps, stream );
+		}
+		else if ( conv ) {
 			const pod::TensorView c0 = pod::make_tensor_3d(
 				bb_coef_a0_.ptr<float>(), pod::DType::FP32, rows, taps, groups );
 			const pod::TensorView base = pod::make_tensor_2d(
@@ -234,24 +242,17 @@ void DFlashSpeculator::block_stage( const pod::TensorView& embed_table, const in
 			hess_.accumulate( l, 0, stage.data, H, rows, stream );
 			hess_.accumulate( l, 1, stage.data, H, rows, stream );
 			engine::modules::Linear::forward( stage, ly.q_proj, q_out, stream );
-			dflash_qk_norm_rope( bb_q_.ptr<half>(),
-				( ly.q_norm.data != nullptr ) ? ly.q_norm.ptr<const half>() : nullptr,
-				config_.rope_theta, rows, qh_local, hd, rope_pairs, block_pos0,
-				config_.rms_norm_eps, 0.0f, stream, pos_dev );
-
-			pod::TensorView kv_stage = pod::make_tensor_2d(
-				bb_kv_stage_.ptr<half>(), pod::DType::FP16, rows, kvh_local * hd );
-			engine::modules::Linear::forward( stage, ly.k_proj, kv_stage, stream );
-			dflash_qk_norm_rope( kv_stage.ptr<half>(),
-				( ly.k_norm.data != nullptr ) ? ly.k_norm.ptr<const half>() : nullptr,
-				config_.rope_theta, rows, kvh_local, hd, rope_pairs, block_pos0,
-				config_.rms_norm_eps, 0.0f, stream, pos_dev );
-			// the block's own rows sit in the tail past the ring (passing ring + block as the ring keeps them from wrapping)
-			dflash_cache_store( kv.k, kv_stage.ptr<const half>(), rows, kvh_local, hd,
-				kv.ring, kv.ring + config_.block_size, kv.layer, kv.stride_slot, kv.stride_layer, stream );
-			engine::modules::Linear::forward( stage, ly.v_proj, kv_stage, stream );
-			dflash_cache_store( kv.v, kv_stage.ptr<const half>(), rows, kvh_local, hd,
-				kv.ring, kv.ring + config_.block_size, kv.layer, kv.stride_slot, kv.stride_layer, stream );
+			// k and v staged side by side (the staging holds ctx_chunk_ rows), then the q / k norms and rotations and both cache stores in one launch;
+			// the block's own rows sit in the tail past the ring (slot ring + row)
+			pod::TensorView k_stage = pod::make_tensor_2d( bb_kv_stage_.ptr<half>(), pod::DType::FP16, rows, kvh_local * hd );
+			pod::TensorView v_stage = pod::make_tensor_2d( bb_kv_stage_.ptr<half>() + static_cast<size_t>( config_.block_size ) * bb_kv_stage_.shape[1],
+				pod::DType::FP16, rows, kvh_local * hd );
+			ENGINE_ASSERT( bb_kv_stage_.shape[0] >= 2 * config_.block_size, "DFlashSpeculator::block_stage: the k / v staging holds two blocks" );
+			engine::modules::Linear::forward( stage, ly.k_proj, k_stage, stream );
+			engine::modules::Linear::forward( stage, ly.v_proj, v_stage, stream );
+			dflash_qkv_rope_store( bb_q_.ptr<half>(), ( ly.q_norm.data != nullptr ) ? ly.q_norm.ptr<const half>() : nullptr, qh_local, k_stage.ptr<const half>(),
+				( ly.k_norm.data != nullptr ) ? ly.k_norm.ptr<const half>() : nullptr, v_stage.ptr<const half>(), kvh_local, hd, rope_pairs, rows, config_.rope_theta,
+				block_pos0, pos_dev, config_.rms_norm_eps, 0.0f, kv.k, kv.v, kv.ring, kv.layer, kv.stride_slot, kv.stride_layer, stream );
 		}
 		{
 			const pod::TensorView attn_out = pod::make_tensor_3d(
@@ -275,6 +276,11 @@ void DFlashSpeculator::block_stage( const pod::TensorView& embed_table, const in
 
 		// (d) grouped dynamic conv, post-attention side (side 1 of the same projection); without convs o_proj goes on widened
 		if ( !conv ) dflash_h2f( bb_o_proj_.ptr<const half>(), bb_stage_.ptr<float>(), rows * H, stream );
+		else if ( conv_proj ) {
+			// o_proj (it peaks past 15000) widened to FP32 inside the conv, the sums and the output FP32
+			dflash2_dynconv_proj( bb_o_proj_.data, false, bb_dyn_a_.ptr<const half>(), 1, ly.attn_conv_base.ptr<const half>() + taps * H, bb_stage_.data, true, rows, H,
+				config_.conv_group_size, taps, stream );
+		}
 		else {
 			// The reference consumes self_attn's output here, which is o_proj's result, not the
 			// concatenated head outputs (bb_attn_out_). At tp_size 1 both are [rows, H], so the shape alone
@@ -305,13 +311,20 @@ void DFlashSpeculator::block_stage( const pod::TensorView& embed_table, const in
 		pod::TensorView normed_m = pod::make_tensor_2d( bb_hidden_.ptr<half>(), pod::DType::FP16, rows, H );
 
 		// (f) grouped dynamic conv, pre-MLP side
+		const bool mconv_proj = conv && ly.mlp_conv_proj.data != nullptr;
 		if ( ly.mlp_conv_proj.data != nullptr ) {
 			dflash_f16_gemv_nt( ly.mlp_conv_proj.ptr<const half>(), normed_m.ptr<const half>(),
 				bb_dyn_m_.ptr<half>(), rows, proj_out, H, stream );
-			dflash_conv_side_split( bb_coef_m0_.ptr<float>(), bb_dyn_m_.ptr<const half>(), rows, taps, groups, 0, stream );
-			dflash_conv_side_split( bb_coef_m1_.ptr<float>(), bb_dyn_m_.ptr<const half>(), rows, taps, groups, 1, stream );
+			if ( !mconv_proj ) {
+				dflash_conv_side_split( bb_coef_m0_.ptr<float>(), bb_dyn_m_.ptr<const half>(), rows, taps, groups, 0, stream );
+				dflash_conv_side_split( bb_coef_m1_.ptr<float>(), bb_dyn_m_.ptr<const half>(), rows, taps, groups, 1, stream );
+			}
 		}
-		if ( conv ) {
+		if ( mconv_proj ) {
+			dflash2_dynconv_proj( normed_m.data, false, bb_dyn_m_.ptr<const half>(), 0, ly.mlp_conv_base.ptr<const half>(), bb_stage_h_.data, false, rows, H,
+				config_.conv_group_size, taps, stream );
+		}
+		else if ( conv ) {
 			const pod::TensorView c0 = pod::make_tensor_3d(
 				bb_coef_m0_.ptr<float>(), pod::DType::FP32, rows, taps, groups );
 			const pod::TensorView base = pod::make_tensor_2d(
@@ -337,6 +350,10 @@ void DFlashSpeculator::block_stage( const pod::TensorView& embed_table, const in
 
 		// (h) grouped dynamic conv, post-MLP side; without convs down_proj goes on widened
 		if ( !conv ) dflash_h2f( bb_hidden_.ptr<const half>(), bb_stage_.ptr<float>(), rows * H, stream );
+		else if ( mconv_proj ) {
+			dflash2_dynconv_proj( bb_hidden_.data, false, bb_dyn_m_.ptr<const half>(), 1, ly.mlp_conv_base.ptr<const half>() + taps * H, bb_stage_.data, true, rows, H,
+				config_.conv_group_size, taps, stream );
+		}
 		else {
 			pod::TensorView m_in = pod::make_tensor_2d(
 				bb_stage_f32_.ptr<float>(), pod::DType::FP32, rows, H );

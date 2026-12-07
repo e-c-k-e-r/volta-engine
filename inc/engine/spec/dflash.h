@@ -112,6 +112,11 @@ void dflash2_dynconv(
 	backend::stream_t stream = nullptr
 );
 
+// The same conv over `rows` positions of one sequence with the dynamic coefficients read straight from the kernel projection (proj
+// [rows, 2 * taps * groups] FP16, side 0 or 1: what dflash_conv_side_split would expand), x FP16 or FP32 (x_f32), out FP16 or FP32 (out_f32)
+void dflash2_dynconv_proj( const void* x, bool x_f32, const backend::half_t* proj, int side, const backend::half_t* base, void* out, bool out_f32, int rows,
+	int hidden, int group_size, int taps, backend::stream_t stream = nullptr );
+
 // Places a [rows, src_cols] slice at column col0 of a [rows, dst_cols] matrix (the fc all-gather writes each
 // rank's slice into a zeroed full-width buffer and sums across ranks).
 void dflash_place_cols( backend::half_t* dst, const backend::half_t* src, int rows, int dst_cols, int src_cols, int col0, backend::stream_t stream = nullptr );
@@ -263,6 +268,12 @@ void dflash_qk_norm_rope(
 	backend::stream_t stream = nullptr,
 	const int* pos0_dev = nullptr   // the position from the device instead (graph replays)
 );
+
+// The block's q heads and k heads through dflash_qk_norm_rope and the k and v rows into one layer of the context cache (dflash_cache_store at
+// slot0 + row) in one launch: q in place, k and v (separate [rows, kv_heads, head_dim] buffers) only into the caches
+void dflash_qkv_rope_store( backend::half_t* q, const backend::half_t* q_norm, int q_heads, const backend::half_t* k, const backend::half_t* k_norm,
+	const backend::half_t* v, int kv_heads, int head_dim, int pairs, int rows, float rope_theta, int pos0, const int* pos0_dev, float eps, float constant_bias,
+	backend::half_t* kcache, backend::half_t* vcache, int slot0, int layer, int stride_slot, int stride_layer, backend::stream_t stream = nullptr );
 
 // GQA small-query attention for the drafter block: `rows` queries against `nctx` context slots
 // starting at `first_ctx`, plus the block's own `rows` K/V starting at cache slot `own_slot`.
