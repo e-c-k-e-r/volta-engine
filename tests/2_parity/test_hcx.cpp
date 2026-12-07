@@ -285,7 +285,7 @@ int main( int argc, char** argv ) {
 	std::mt19937 rng( 1234 );
 	bool ok = true;
 	for ( const Case& c : cases ) {
-		for ( int rows : { 1, 2, 5, 8, 12, 16 } ) {
+		for ( int rows : { 1, 2, 5, 8, 12, 16, 24, 32 } ) {
 			if ( !rings[0].hc_site_fits( rows, c.hidden, c.rank ) ) {
 				std::printf( "  hidden %d rank %d rows %d: outside hc_site (ranks %d)\n", c.hidden, c.rank, rows, rings[0].nranks );
 				ok = false;

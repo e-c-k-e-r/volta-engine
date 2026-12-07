@@ -68,7 +68,7 @@ struct CollectiveRing {
 		const float* addend_gate = nullptr
 	);
 
-	// qwen4_exp's decode / verify site in one kernel at tp 4 (rows <= 16): y = all_reduce( y + addend_gate * addend on rank 0 ), x[:, s, :] +=
+	// qwen4_exp's decode / verify site in one kernel at tp 4 (rows <= 32): y = all_reduce( y + addend_gate * addend on rank 0 ), x[:, s, :] +=
 	// post[:, s] * y, normed = RMSNorm( x[:, s, :] ) * ( 1 + norm_w[s] ), then GatedResidual::mix's t, post (overwritten) and mixed, each rank
 	// computing a quarter of the down projection's columns and of the up-mix's hidden columns and exchanging them (scratch: hc_site_scratch_floats;
 	// prof: phase timestamps of blocks 0 and last, 32 words)

@@ -625,9 +625,9 @@ void rs_finish_kernel( int rank, const void* __restrict__ p0, const void* __rest
 // sums over the blocks take each stream's 1 / rms). Every sum runs in a fixed order that does not depend on the row count (the warp reductions
 // keep warp_sum's operand order), the ranks' in rank order, so a row's result is the same in any batch and the replicas of x, post and mixed stay
 // bit-identical. Slot (stage, sender) regions: y lines at 0, t lines at kHcxT, mixed lines at kHcxM.
-#define HCX_MAX_ROWS 16
+#define HCX_MAX_ROWS 32
 #define HCX_BAR ( AR_SEQ_WORD + 10 )
-static constexpr size_t kHcxT = size_t( 192 ) << 10, kHcxM = size_t( 256 ) << 10;
+static constexpr size_t kHcxT = size_t( 320 ) << 10, kHcxM = size_t( 384 ) << 10;
 static constexpr int kHcxMaxRank = 320, kHcxPad = 16;   // t and up rows in shared memory: rank_total + kHcxPad wide (no bank conflicts in the up-mix)
 
 // Sense barrier over the grid (every block resident): the last block to arrive resets the count and bumps the generation word
@@ -760,9 +760,10 @@ void hcx_site_kernel( int rank, const void* __restrict__ p0, const void* __restr
 	extern __shared__ float4 s_dyn4[];
 	float* s_t = reinterpret_cast<float*>( s_dyn4 );                  // [R][upr]: every rank's t
 	half* s_up = reinterpret_cast<half*>( s_t + R * upr );            // [HC][DPB][upr]: this block's up rows
-	__shared__ __align__( 16 ) float s_n[R][KS];   // x (1 + norm_w) over this block's slice
+	// over s_t, dead before it is written: x (1 + norm_w) over this block's slice (P1 / P2), the partial squares staged for the per-stream sums
+	float ( *s_n )[KS] = reinterpret_cast<float ( * )[KS]>( s_t );   // [R][KS]
+	float* s_ss = s_t + R * KS;                                       // [rows][G]
 	__shared__ float s_rstd[R][HC];
-	__shared__ float s_ss[R * 80];       // the partial squares [rows][G], staged for the per-stream sums
 	__shared__ float s_nm[R][HC][DPB];   // the normed streams at this block's up-mix columns
 	__shared__ float s_g[R][HC][DPB];    // gate * normed
 	__shared__ __align__( 16 ) half s_mix[R][DPB];
@@ -1069,8 +1070,8 @@ void hcx_site_kernel( int rank, const void* __restrict__ p0, const void* __restr
 	// eighths summed over the lanes
 	{
 		constexpr int TR = R < 4 ? R : 4, RG = R / TR, V = TR * HC;
-		const int ks = tid & 7, cc = ( tid >> 3 ) & 7, rg = tid >> 6;
-		if ( rg < RG ) {
+		const int ks = tid & 7, cc = ( tid >> 3 ) & 7;
+		for ( int rg = tid >> 6; rg < RG; rg += 4 ) {
 			float acc[V];
 			#pragma unroll
 			for ( int i = 0; i < V; ++i ) acc[i] = 0.0f;
@@ -1690,12 +1691,13 @@ static void hcx_launch( int rank, void* const* peer_ptrs, void* const* sync_flag
 	float* post, const half* norm_w, const half* down, const half* inject, const half* up, half* mixed, float* scratch, int rows, int hidden, int rank_total,
 	float eps, cudaStream_t stream, unsigned long long* prof ) {
 	auto kernel = hcx_site_kernel<4, R>;
-	const size_t smem = static_cast<size_t>( rank_total + kHcxPad ) * ( R * sizeof( float ) + 4 * 8 * sizeof( half ) );   // t rows, up rows
+	// t rows and up rows; the slice and the partial squares (R x (128 + 80) floats) live there first
+	const size_t smem = MAX( static_cast<size_t>( rank_total + kHcxPad ) * ( R * sizeof( float ) + 4 * 8 * sizeof( half ) ), static_cast<size_t>( R ) * ( 128 + 80 ) * sizeof( float ) );
 	static bool attr[16] = {};
 	int dev = 0;
 	cudaGetDevice( &dev );
 	if ( !attr[dev & 15] ) {
-		cudaFuncSetAttribute( kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 64 << 10 );
+		cudaFuncSetAttribute( kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 80 << 10 );
 		attr[dev & 15] = true;
 	}
 	kernel<<<hidden / 32, 256, smem, stream>>>( rank, peer_ptrs[0], peer_ptrs[1], peer_ptrs[2], peer_ptrs[3], static_cast<uint32_t*>( sync_flags[0] ),
@@ -1708,7 +1710,8 @@ void CollectiveRing::hc_site( const backend::half_t* y, const backend::half_t* a
 	int rows, int hidden, int rank_total, float eps, cudaStream_t stream, unsigned long long* prof ) {
 	ENGINE_ASSERT( hc_site_fits( rows, hidden, rank_total ), "CollectiveRing::hc_site: shape" );
 	// the kernel's row capacity: the next power of two (a row's result does not depend on it)
-	auto launch = rows <= 1 ? hcx_launch<1> : rows <= 2 ? hcx_launch<2> : rows <= 4 ? hcx_launch<4> : rows <= 8 ? hcx_launch<8> : hcx_launch<16>;
+	auto launch = rows <= 1 ? hcx_launch<1> : rows <= 2 ? hcx_launch<2> : rows <= 4 ? hcx_launch<4> : rows <= 8 ? hcx_launch<8> : rows <= 16 ? hcx_launch<16> :
+		hcx_launch<32>;
 	launch( rank, peer_ptrs, sync_flags, reinterpret_cast<const half*>( y ), reinterpret_cast<const half*>( addend ), addend_gate, streams, post,
 		reinterpret_cast<const half*>( norm_w ), reinterpret_cast<const half*>( down ), reinterpret_cast<const half*>( inject ), reinterpret_cast<const half*>( up ),
 		reinterpret_cast<half*>( mixed ), scratch, rows, hidden, rank_total, eps, stream, prof );

@@ -50,6 +50,7 @@ namespace {
 // chunk); the CPU and Vulkan GEMMs have no algorithm choice and run the rows there are (the full capacity costs hundreds of times the work)
 // Rows up to which the gated residual runs on its decode kernels (in groups of 8) instead of the prefill GEMMs: the blocks of two slots verified together
 constexpr int kGrDecodeRows = 16;
+constexpr int kHcxRows = 32;   // the fused site's row capacity (decode and verify forwards up to it skip row ownership)
 
 inline int gemm_rows( int m ) {
 #if defined(ENGINE_BACKEND_CUDA) && ENGINE_BACKEND_CUDA == 1
@@ -338,9 +339,9 @@ bool Qwen4ExpPipeline::init( int device_id, pod::MemoryArena& arena, engine::com
 	gr_scratch_ = static_cast<float*>( engine::core::arena_alloc( arena,
 		engine::modules::GatedResidual::scratch_floats( R, H, config_.hc_mult, config_.hc_rank ) * sizeof( float ) ) );
 #if ENGINE_BACKEND_CUDA
-	// hcx: the decode sites as one fused kernel (CollectiveRing::hc_site, tp 4, up to kGrDecodeRows rows)
-	if ( runtime::options().hcx && ring != nullptr && tp_ == 4 && config_.hc_mult == 4 && ring->hc_site_fits( kGrDecodeRows, H, config_.hc_rank ) )
-		hcx_scratch_ = static_cast<float*>( engine::core::arena_alloc( arena, engine::comm::CollectiveRing::hc_site_scratch_floats( kGrDecodeRows, H, config_.hc_rank ) * sizeof( float ) ) );
+	// hcx: the decode and verify sites as one fused kernel (CollectiveRing::hc_site, tp 4, up to kHcxRows rows)
+	if ( runtime::options().hcx && ring != nullptr && tp_ == 4 && config_.hc_mult == 4 && ring->hc_site_fits( kHcxRows, H, config_.hc_rank ) )
+		hcx_scratch_ = static_cast<float*>( engine::core::arena_alloc( arena, engine::comm::CollectiveRing::hc_site_scratch_floats( kHcxRows, H, config_.hc_rank ) * sizeof( float ) ) );
 	if ( hcx_scratch_ != nullptr && runtime::options().hcx_prof ) hcx_prof_ = static_cast<unsigned long long*>( engine::core::arena_alloc( arena, 256 * 32 * sizeof( unsigned long long ) ) );
 #endif
 	{
@@ -2112,7 +2113,7 @@ bool Qwen4ExpPipeline::fuses_site( int m, const backend::half_t* next_norm ) con
 #if ENGINE_BACKEND_CUDA
 	static const bool fuse = runtime::options().gr_fuse && runtime::options().trace_layers.empty() &&
 		runtime::options().hessian_dir.empty();
-	return ring_ != nullptr && fuse && next_norm != nullptr && m <= kGrDecodeRows && !apply_pending_;
+	return ring_ != nullptr && fuse && next_norm != nullptr && m <= ( hcx_scratch_ != nullptr ? kHcxRows : kGrDecodeRows ) && !apply_pending_;
 #else
 	return false;
 #endif
@@ -2181,7 +2182,7 @@ void Qwen4ExpPipeline::own_rows( int m ) {
 #else
 	constexpr bool rows_on = false;   // the CUDA collectives only
 #endif
-	row_own_ = rows_on && ring_ != nullptr && tp_ > 1 && m > kGrDecodeRows && !steer_.on() && !loop_.on;
+	row_own_ = rows_on && ring_ != nullptr && tp_ > 1 && m > ( hcx_scratch_ != nullptr ? kHcxRows : kGrDecodeRows ) && !steer_.on() && !loop_.on;
 	if ( row_own_ ) {
 		own_per_ = ( m + tp_ - 1 ) / tp_;
 		own0_ = MIN( m, rank_ * own_per_ );
@@ -2195,20 +2196,31 @@ void Qwen4ExpPipeline::hcx_prof_dump() {
 	std::vector<unsigned long long> h( 256 * 32 );
 	backend::memcpy_sync( h.data(), hcx_prof_, h.size() * sizeof( unsigned long long ), backend::Copy::D2H );
 	const int n = MIN( hcx_sites_, 256 );
-	double acc[2][11] = {};
-	for ( int st = 0; st < n; ++st ) {
-		for ( int blk = 0; blk < 2; ++blk ) {
-			const unsigned long long* q = h.data() + st * 32 + blk * 16;
-			for ( int k = 1; k <= 10; ++k ) acc[blk][k] += ( q[k] - q[0] ) / 1e3;
+	// sites alternate: even ones follow an attention / GDN sublayer, odd ones an MLP sublayer; the time from a site's end to the next one's start
+	// is this rank's sublayer
+	for ( int par = 0; par < 2; ++par ) {
+		double acc[2][11] = {}, gap = 0.0;
+		int cnt = 0, ngap = 0;
+		for ( int st = par; st < n; st += 2 ) {
+			++cnt;
+			for ( int blk = 0; blk < 2; ++blk ) {
+				const unsigned long long* q = h.data() + st * 32 + blk * 16;
+				for ( int k = 1; k <= 10; ++k ) acc[blk][k] += ( q[k] - q[0] ) / 1e3;
+			}
+			if ( st > 0 && h[( st - 1 ) * 32 + 10] != 0 && h[st * 32] > h[( st - 1 ) * 32 + 10] ) {
+				gap += ( h[st * 32] - h[( st - 1 ) * 32 + 10] ) / 1e3;
+				++ngap;
+			}
 		}
+		std::string line;
+		char buf[64];
+		for ( int k = 1; k <= 10; ++k ) {
+			std::snprintf( buf, sizeof( buf ), " M%d %.1f|%.1f", k, acc[0][k] / MAX( cnt, 1 ), acc[1][k] / MAX( cnt, 1 ) );
+			line += buf;
+		}
+		LOG_INFO( "[hcx] rank %d, %d sites after %s (sublayer %.1f us), mean us from the kernel's start (block 0 | last):%s\n", rank_, cnt,
+			par == 0 ? "attention / GDN" : "the MLP", gap / MAX( ngap, 1 ), line.c_str() );
 	}
-	std::string line;
-	char buf[64];
-	for ( int k = 1; k <= 10; ++k ) {
-		std::snprintf( buf, sizeof( buf ), " M%d %.1f|%.1f", k, acc[0][k] / n, acc[1][k] / n );
-		line += buf;
-	}
-	LOG_INFO( "[hcx] rank %d, %d sites, mean us from the kernel's start (block 0 | last):%s\n", rank_, n, line.c_str() );
 }
 
 void Qwen4ExpPipeline::forward_body( int m, backend::stream_t stream ) {

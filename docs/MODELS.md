@@ -140,7 +140,7 @@ after the sublayer: x[:, s, :] += post[:, s] * sublayer_out
 ```
 
 The final mixer is the same without `post` and gives the head's input. Decode rows compute it in FP32; at `tp` 4 a decode or verify forward (up
-to 16 rows) runs each site as one kernel (`hcx`): the sublayer's all-reduce, the gated add, the norm and the mix, each rank computing a quarter of
+to 32 rows) runs each site as one kernel (`hcx`): the sublayer's all-reduce, the gated add, the norm and the mix, each rank computing a quarter of
 `t` and of the mixed columns and exchanging them. Prefill chunks run `flat @ down^T` and `t @ up^T` as tensor-core GEMMs on the FP16-rounded
 operands (`gr_hilo` adds a second GEMM on the rounding errors). At `tp` above 1 a prefill
 chunk's rows are owned a quarter per rank (`gr_rows`): a rank mixes, gates and applies only its own rows, the sublayer outputs are reduce-scattered

@@ -32,13 +32,13 @@ void bench_model( const char* type, const char* dir, int steps ) {
 	// bracketed for nsys --capture-range=cudaProfilerApi)
 	if ( const char* only = std::getenv( "BENCH_ONLY" ) ) {
 		const int L = std::atoi( only ), n = std::getenv( "BENCH_ITERS" ) ? std::atoi( std::getenv( "BENCH_ITERS" ) ) : 100;
-		ENGINE_ASSERT( L >= 1 && L <= pod::MAX_BATCH, "bench_decode: BENCH_ONLY out of range" );
+		ENGINE_ASSERT( L >= 1 && L <= pod::MAX_VERIFY, "bench_decode: BENCH_ONLY out of range (past MAX_BATCH rows: spec_verify_rows at least L)" );
 		mc.reset_slot( 0 );
 		std::vector<int> ctx( std::getenv( "BENCH_CTX" ) ? std::atoi( std::getenv( "BENCH_CTX" ) ) : 8 );
 		for ( size_t i = 0; i < ctx.size(); ++i ) ctx[i] = 1000 + static_cast<int>( i * 7919 % 20000 );
 		mc.prefill( ctx.data(), static_cast<int>( ctx.size() ), 0 );
 		const int pos = static_cast<int>( ctx.size() );
-		int block[pod::MAX_BATCH], preds[pod::MAX_BATCH];
+		int block[pod::MAX_VERIFY], preds[pod::MAX_VERIFY];
 		for ( int i = 0; i < L; ++i ) block[i] = prompt[i % 8] + i / 8;
 		// one untimed block first: a graph variant the context selects (QSA / DSA wide selection) is captured on its first forward
 		mc.checkpoint( 0 );
