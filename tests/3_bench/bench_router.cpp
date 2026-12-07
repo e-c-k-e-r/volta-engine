@@ -1,6 +1,9 @@
 // Flash-Next decode router: time of MoERouter::route_softmax_topk (logits + softmax/top-k select) for 1..8 rows over 48 distinct weight
 // copies (cycled so the L2 does not hold them), the way a decode step meets 48 layers. GLM=1: GLM's sigmoid router (route_topk); DS=1:
 // DeepSeek-V4.1's sqrt-softplus router (DSV4::route, hidden 5120, 384 experts, top 6); Q4=1: Qwen4-35B-A3B's (hidden 2048, 256 experts, top 8).
+// CHECK=n: no timing; n random inputs a row count, one hash over every row's experts and weights (compare the paths' hashes across runs, e.g.
+// router_fused on and off); TIES=1 makes the weights and inputs small integers, so equal logits (ties to the lowest expert) are common;
+// DUMP=1 (with CHECK) prints every row's experts / weight bits, for a diff of two runs.
 //   bench_router [rows ...]
 #include "engine/core/arena.h"
 #include "engine/modules/moe.h"
@@ -27,10 +30,14 @@ int main( int argc, char** argv ) {
 	std::vector<half> hw( static_cast<size_t>( H ) * E );
 	uint32_t seed = 1234u;
 	auto rnd = [&]() { seed = seed * 1664525u + 1013904223u; return ( ( seed >> 8 ) / 16777216.0f ) * 2.0f - 1.0f; };
+	const int check = std::getenv( "CHECK" ) ? std::atoi( std::getenv( "CHECK" ) ) : 0;
+	const bool ties = std::getenv( "TIES" ) != nullptr;
+	auto wval = [&]() { return ties ? static_cast<float>( static_cast<int>( rnd() * 3.0f ) ) * 0.25f : rnd() * 0.05f; };
+	auto xval = [&]() { return ties ? static_cast<float>( static_cast<int>( rnd() * 3.0f ) ) : rnd(); };
 	std::vector<pod::TensorView> w( LAYERS );
 	int ws[2] = { H, E };
 	for ( int l = 0; l < LAYERS; ++l ) {
-		for ( auto& v : hw ) v = __float2half( rnd() * 0.05f );
+		for ( auto& v : hw ) v = __float2half( wval() );
 		w[l] = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, ws, 2 );
 		CUDA_CHECK( cudaMemcpy( w[l].data, hw.data(), hw.size() * sizeof( half ), cudaMemcpyHostToDevice ) );
 	}
@@ -41,7 +48,7 @@ int main( int argc, char** argv ) {
 		int xs[2] = { rows, H };
 		auto x = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, xs, 2 );
 		std::vector<half> hx( static_cast<size_t>( rows ) * H );
-		for ( auto& v : hx ) v = __float2half( rnd() );
+		for ( auto& v : hx ) v = __float2half( xval() );
 		CUDA_CHECK( cudaMemcpy( x.data, hx.data(), hx.size() * sizeof( half ), cudaMemcpyHostToDevice ) );
 		int* idx = static_cast<int*>( engine::core::arena_alloc( arena, rows * K * sizeof( int ) ) );
 		half* wt = static_cast<half*>( engine::core::arena_alloc( arena, rows * K * sizeof( half ) ) );
@@ -66,6 +73,28 @@ int main( int argc, char** argv ) {
 				else engine::modules::MoERouter::route_softmax_topk( x, w[l], idx, wt, H, E, K, stream, rows );
 			}
 		};
+		if ( check > 0 ) {
+			uint64_t hash = 1469598103934665603ull;
+			std::vector<int> hi( rows * K );
+			std::vector<half> hwt( rows * K );
+			for ( int it = 0; it < check; ++it ) {
+				for ( auto& v : hx ) v = __float2half( xval() );
+				CUDA_CHECK( cudaMemcpy( x.data, hx.data(), hx.size() * sizeof( half ), cudaMemcpyHostToDevice ) );
+				for ( int l = 0; l < LAYERS; l += 7 ) {
+					if ( ds ) engine::modules::DSV4::route( x.ptr<const half>(), w[l].ptr<const half>(), fbias, nullptr, nullptr, nullptr, idx, wt, scratch, H, E, K, 1.5f, rows, stream );
+					else if ( glm ) engine::modules::MoERouter::route_topk( x, w[l], bias, idx, wt, H, E, K, 2.5f, stream, rows );
+					else engine::modules::MoERouter::route_softmax_topk( x, w[l], idx, wt, H, E, K, stream, rows );
+					CUDA_CHECK( cudaMemcpyAsync( hi.data(), idx, hi.size() * sizeof( int ), cudaMemcpyDeviceToHost, stream ) );
+					CUDA_CHECK( cudaMemcpyAsync( hwt.data(), wt, hwt.size() * sizeof( half ), cudaMemcpyDeviceToHost, stream ) );
+					CUDA_CHECK( cudaStreamSynchronize( stream ) );
+					if ( std::getenv( "DUMP" ) ) { std::printf( "D %d %d %d:", rows, it, l ); for ( size_t i = 0; i < hi.size(); ++i ) std::printf( " %d/%04x", hi[i], __half_as_ushort( hwt[i] ) ); std::printf( "\n" ); }
+					for ( size_t i = 0; i < hi.size(); ++i ) hash = ( hash ^ static_cast<uint64_t>( hi[i] ) ) * 1099511628211ull;
+					for ( size_t i = 0; i < hwt.size(); ++i ) hash = ( hash ^ static_cast<uint64_t>( __half_as_ushort( hwt[i] ) ) ) * 1099511628211ull;
+				}
+			}
+			std::printf( "rows %d: %d inputs x %d layers, hash %016llx\n", rows, check, ( LAYERS + 6 ) / 7, static_cast<unsigned long long>( hash ) );
+			continue;
+		}
 		for ( int i = 0; i < 5; ++i ) run();
 		CUDA_CHECK( cudaStreamSynchronize( stream ) );
 		const int iters = 50;

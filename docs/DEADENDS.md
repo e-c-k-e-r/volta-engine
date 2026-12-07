@@ -147,6 +147,8 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
   the hidden size x 64-expert tiles, a row's sums independent of the other rows), each tile's last block its rows' top-k, the last tile's a
   one-pass rank merge and the softmax. bench_router Q4=1: 9.9 against 12.3 us a layer at 1 row, 12.5 against 14.8 at 8, level at 4 and 16
   (~0.1 ms a step); the three ticketed stages cost what the second launch did.
+  Superseded by `router_fused` (logits on the tensor cores, the weights read once for all rows, one completion count, a sorted-then-knockout
+  top-k): bench_router runs at boost clocks, while in a forward the router runs at the power-capped clocks, ~1.7x its bench time.
 * **Qwen4-35B-A3B's shared expert cut over the ranks** (as GLM's and DeepSeek's; NVFP4 slices of 128 columns): 1-row step 6.28 -> 6.42 ms,
   8 rows 10.09 -> 10.27. Rank 0's whole shared expert on its side stream is already hidden: skipping it outright leaves the step at 6.33 / 10.09.
   The other ranks' all-reduce wait in a profile is mostly the first all-reduce of a forward (rank 0 samples the previous token first).
@@ -177,7 +179,7 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
 * **Decode router (softmax top-k) in one launch** (the last block of a row's k slices sums them in slice order, the last tile selects with
   one warp; routes bit-identical), also with the weight tile staged by the whole block, and a multi-row logits kernel (a block per tile and
   k slice for all rows): 14.5 -> 14.5-15.8 us a layer at 8 rows (bench_router Q4=1). The serial tail of sums and selection inside one call
-  costs what the second launch did.
+  costs what the second launch did. Superseded by `router_fused` (see the entry above).
 * **NVFP4 skinny kernel with a warp's groups prefetched** (codes, scales and activations of up to 8 groups loaded before the math): slower
   at every shape (8 rows, 2048 x 2048: 7.68 -> 8.81 us). At 16 rows the cost is the activation loads (each instruction touches 8 rows K x 2
   bytes apart; without them 16 rows cost what 8 do), which shared-memory staging or shuffles only move, the m8n8k4 operand needing each
