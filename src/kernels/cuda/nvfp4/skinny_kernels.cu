@@ -108,8 +108,17 @@ void LinearNVFP4::forward(
 			);
 		}
 	}
-	else if ( fused && m <= NVFP4_SKINNY_MAX_ROWS ) {
-		// Up to 32 rows: the decoded weights are reused across 3 or 4 row tiles of 8
+	else if ( fused && m <= 32 && n > 512 && ( k / 16 ) % 8 == 0 && ( n <= 2560 || ( m > 24 && n <= 6144 ) ) ) {
+		// 17 to 32 rows (a joint verify of several slots' blocks): the split-K kernel with four row tiles, every decoded weight fragment reused by
+		// 32 rows, where the unsplit kernel below leaves the GPU short of column tiles (bench_kernels at 32 rows: Qwen4 qkv 46.9 -> 19.7 us, Flash-Next
+		// out 91.2 -> 35.9); wide outputs at up to 24 rows keep it
+		skinny_nvfp4_qpn2<8, 2, 4><<<grid, dim3( 32 * 8 ), 0, stream>>>(
+			codes_ptr, scales_ptr, x_ptr, y_ptr, n, k, m, gscale
+		);
+	}
+	else if ( fused && m <= NVFP4_SKINNY_MAX_ROWS && n > 512 ) {
+		// Up to 32 rows: the decoded weights are reused across 3 or 4 row tiles of 8 (a narrow output, e.g. one KV head's k_proj, has too few column
+		// tiles for either skinny kernel past 16 rows: the GEMM below, 19 against 35-116 us at 17-32 rows)
 		if ( m <= 24 ) {
 			skinny_nvfp4_qpn<3><<<grid, dim3( 128 ), 0, stream>>>(
 				codes_ptr, scales_ptr, x_ptr, y_ptr, n, k, m, gscale
