@@ -50,7 +50,7 @@ int main() {
 	t.gate_g = up( gg ); t.up_g = up( ug ); t.down_g = up( dg );
 	t.num_local = E; t.min_expert = 0; t.hidden = H; t.inter = I;
 	int fails = 0;
-	for ( int rows : { 1, 4 } ) {
+	for ( int rows : { 1, 4, 8, 16, 32 } ) {
 		std::vector<half> hx( static_cast<size_t>( rows ) * H ), hw( static_cast<size_t>( rows ) * topk );
 		std::vector<int> idx( static_cast<size_t>( rows ) * topk );
 		for ( auto& v : hx ) v = __float2half( rnd() * 2 );
@@ -91,7 +91,9 @@ int main() {
 		for ( size_t i = 0; i < cpu.size(); ++i ) { const double a = __half2float( gpu[i] ); num += ( a - cpu[i] ) * ( a - cpu[i] ); den += a * a; }
 		(void) gnum;
 		const double rel = std::sqrt( num / ( den + 1e-30 ) );
-		std::printf( "rows %d: CPU vs GPU relative error %.4g\n", rows, rel );
+		unsigned long long fnv = 1469598103934665603ull;   // the GPU output's bits (to compare builds)
+		for ( const half& v : gpu ) { uint16_t b; std::memcpy( &b, &v, 2 ); fnv = ( fnv ^ b ) * 1099511628211ull; }
+		std::printf( "rows %d: CPU vs GPU relative error %.4g, output hash %016llx\n", rows, rel, fnv );
 		if ( !( rel < 5e-3 ) ) ++fails;
 	}
 	std::printf( fails ? "%d FAILED\n" : "all passed\n", fails );

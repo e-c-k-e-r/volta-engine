@@ -185,6 +185,24 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
 * **Qwen4-35B-A3B decode / verify QSA attention on the tensor-core prefill kernel** (one block a row and KV head, all counts): 1K context
   1 / 8 rows 5.90 / 8.72 -> 5.97 / 8.78 ms, 8K 6.01 / 9.10 -> 6.27 / 9.29 (see the Flash-Next entry above: the decode kernel's nsys time is
   the profiler's).
+* **Qwen4-35B-A3B GDN decode / verify rows in fewer launches** (bit-identical to the conv, l2 norm, recurrence and gated-norm kernels;
+  `.agents/wip/gdn_verify_rows_fused.patch`). One kernel, every block recomputing its k head's q / k conv and norms: 8 rows 27 -> 31 us
+  (the 32-fold recomputation); two kernels (the conv and norms with every row and channel in parallel, then the recurrence with the gated
+  norm done by the last block of each head): 27 -> 21 us standalone, but bench_decode 8 rows 8.62 -> 8.65 ms, also with the conv launched
+  before the wait for the side stream's gates. Launching each of those GDN kernels twice costs 1.17 ms a forward, which made them look like
+  the largest lever.
+* **NVFP4 routed experts without the dispatch launch** (each expert's blocks list their routes themselves; block row y is local expert y,
+  bit-identical): bench_decode 8 rows 8.62 -> 8.88 ms. The down kernel's 4096 blocks each scan the routes before the empty ones can leave.
+* **qwen4_exp side streams at the highest stream priority** (so the shared expert's kernels start ahead of the routed experts' waiting
+  blocks): bench_decode 1 / 8 / 16 rows level (5.80 / 8.58 / 11.09 ms). An nsys node trace shows the side kernels queued behind the expert
+  grids, but the node tracing changes that scheduling.
+* **The DFlash2 drafter's per-round context ingest inside its block graph** (a graph per ingested row count, positions and ring slots read
+  from the device; 37 launches a round): Qwen4-35B-A3B serving C = 1 / 2 / 4 / 8 level (435.5 / 638.7 / 732.0 / 872.2 against 435.8 / 598.3 /
+  732.8 / 869.9 tok/s, the C = 2 pair within run-to-run noise). The launches overlap the GPU's own work.
+* **The drafter's FP16 GEMV with its weight loop unrolled** (several weight loads of a lane in flight): slower at the Qwen4-35B-A3B drafter's
+  shapes (8 rows, 512 x 2048 10.1 -> 12.6 us, 2048 x 1536 14.2 -> 17.8 us; bench_f16_gemv).
+* **Adaptive DFlash2 block depth on Qwen4-35B-A3B at one client** (code, code, prose; tok/s): `spec_depth_rate` 456 / 411 / 210 against
+  436 / 417 / 209, `spec_depth` 0.25 420 / 389 / 205. The verify's row cost is too flat for shorter blocks to pay.
 
 ## Prefill and multi-GPU balance
 
