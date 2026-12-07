@@ -74,6 +74,10 @@ void load_draft_config( const std::string& dir, pod::DFlashConfig& cfg ) {
 			cfg.num_target_layer_ids = n;
 		}
 	}
+	if ( j.contains( "specforge_artifact" ) && j["specforge_artifact"].is_object() ) {
+		const auto& a = j["specforge_artifact"];
+		cfg.tap_site_mix = a.contains( "format" ) && a["format"].is_string() && a["format"].get<std::string>() == "sglang";
+	}
 }
 
 bool DFlash2Runner::init( ModelCluster& mc, const std::string& draft_dir ) {
@@ -583,7 +587,7 @@ int DFlash2Runner::joint_max() const {
 }
 
 bool DFlash2Runner::joint() const {
-	return per_slot_ && mc_ != nullptr && mc_->spec_commit_always();
+	return per_slot_ && mc_ != nullptr && ( mc_->spec_commit_always() || mc_->spec_joint_rows() );
 }
 
 void DFlash2Runner::speculate_joint( int n, const int* slots, const int* anchors, const int* poss, const SamplingParams* const* sps, Rng* const* rngs, SpecResult* out ) {
@@ -592,7 +596,7 @@ void DFlash2Runner::speculate_joint( int n, const int* slots, const int* anchors
 	constexpr int kMaxJoint = pod::MAX_BATCH / 2;   // every block keeps its anchor and one draft token
 	ModelCluster& mc = *mc_;
 	const auto& meta = mc.metadata();
-	ENGINE_ASSERT( joint() && n >= 1 && n <= kMaxJoint, "DFlash2Runner::speculate_joint: needs per-slot contexts, the journaled commit and at most MAX_BATCH / 2 slots" );
+	ENGINE_ASSERT( joint() && n >= 1 && n <= kMaxJoint, "DFlash2Runner::speculate_joint: needs per-slot contexts, a joint commit (journaled or per-row snapshots) and at most MAX_BATCH / 2 slots" );
 	prof_cur_ = &prof_joint_;
 	prof_last_ = SpecProfile::DRAFT;
 	prof_t0_ = impl::now_ms();
@@ -692,7 +696,9 @@ void DFlash2Runner::speculate_joint( int n, const int* slots, const int* anchors
 		if ( spool ) for ( int t = 0; t <= res.accepted; ++t ) TargetSpool::get().add( slots[i], poss[i] + 1 + t, cs[b + t] );
 		if ( res.accepted == act ) res.emitted[res.emitted_count++] = sampled ? sample_token( cs[b + act], *sps[i], *rngs[i] ) : vpred[b + act];
 		if ( res.accepted < act ) ++prof_joint_.commits;
-		mc.commit_spec_rows( slots[i], b, b + res.accepted );
+		// a journaled model replays the accepted rows every round; with per-row snapshots a whole accepted block is the slot's state already
+		if ( mc.spec_commit_always() ) mc.commit_spec_rows( slots[i], b, b + res.accepted );
+		else if ( res.accepted < act ) mc.commit_spec_row( slots[i], b + res.accepted );
 		res.next_pos = poss[i] + 1 + res.accepted;
 	}
 	mc.set_spec_snapshot( false );

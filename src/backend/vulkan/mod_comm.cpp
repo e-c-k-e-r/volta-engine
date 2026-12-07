@@ -4,6 +4,7 @@
 // buffer, and every rank writes the full result back. Eager execution only (the cluster turns graphs off for tp > 1 on this backend). All
 // ranks must call in lockstep, as with the NVLink ring.
 #include "engine/core/comm.h"
+#include "engine/backend/tiers.h"
 #include <cstdio>
 #include "engine/backend/runtime.h"
 #include "engine/backend/numeric.h"
@@ -183,6 +184,15 @@ void CollectiveRing::all_reduce_normed_add( pod::TensorView& y, pod::TensorView&
 	pod::TensorView* out, float eps, float constant_bias, backend::stream_t stream ) {
 	all_reduce( y, stream );
 	modules::Elementwise::add_normed( resid, y, w_post, eps, constant_bias, scale, stream, w_next != nullptr ? out : nullptr, w_next );
+}
+
+// Row-owned prefill (reduce-scatter / all-gather by row) runs on the NVLink path only; the models gate it to CUDA
+void CollectiveRing::reduce_scatter_rows( pod::TensorView&, int, backend::stream_t ) {
+	ENGINE_UNSUPPORTED( "CollectiveRing::reduce_scatter_rows" );
+}
+
+void CollectiveRing::all_gather_rows( void*, size_t, int, int, backend::stream_t ) {
+	ENGINE_UNSUPPORTED( "CollectiveRing::all_gather_rows" );
 }
 
 void init_4gpu_mesh( CollectiveRing rings[ENGINE_NUM_GPUS], void* staging_ptrs[ENGINE_NUM_GPUS], void* flag_ptrs[ENGINE_NUM_GPUS], size_t, int ranks ) {

@@ -151,7 +151,8 @@ norms, shared expert and collectives run once over every row, the routed experts
 sorted by expert into tiles of 64, an expert's weights decoded once per 32 of its rows; EXL3, GGUF and FP16 on their prefill kernels), and the
 GDN conv and scan, the QSA indexer, RoPE, the KV store, the attention and the PLE layer chunk by chunk. A row's results do not depend on the
 rows beside it, so the logits match chunk-by-chunk prefill up to the GEMMs' tile choice; the MTP head's prompt pass reads each chunk's streams
-afterwards. Not with a DFlash2 drafter (it reads every chunk's taps), images, a looped core, steering or `expert_cache` below 1.
+afterwards, and a DFlash2 drafter's taps are published for each chunk's rows from the window's. Not with images, a looped core, steering or
+`expert_cache` below 1.
 
 * Parallelism: `tp` 1, 2 or 4. GDN, attention and the dense projections are split over the ranks, the routed experts are placed whole (512 / `tp` per
   rank), the shared expert runs on rank 0 beside the routed ones, and the vocabulary is sharded for the head. The EXL3 conversion keeps 61 GB of
@@ -179,7 +180,8 @@ afterwards. Not with a DFlash2 drafter (it reads every chunk's taps), images, a 
   tokens per round). Concurrent requests speculate together: a round runs one draft chain for every speculating slot and verifies their blocks
   in one forward of up to 16 rows (`spec_joint`; with 4 slots the blocks are 4 rows). The DFlash2 drafter (`draft_model_dir` = `Qwen3.8-Flash-Next-DFlash2`, `configs/flash_next_dflash2.json`) drafts a block per round
   from the outputs of layers 5, 15, 25, 35 and 45 (each the mean of the four streams), kept in a per-slot ring of the last 2048 positions that
-  prefix-cache snapshots carry; it is tensor-parallel like the target. Greedy output equals plain decoding with either.
+  prefix-cache snapshots carry; it is tensor-parallel like the target, and the blocks of two concurrent slots are verified in one forward
+  (`spec_joint_max`). Greedy output equals plain decoding with either.
 * Context: decode attends the QSA selection through a sparse kernel, so it stays nearly flat in context; the 256K window with 2 slots fits.
   Prefill chunks past the budget run the sparse attention on consecutive rows together (`qsa_group`): a block takes the union of their
   selected keys once and masks each key to the rows that chose it.
@@ -222,7 +224,9 @@ BF16 experts, a BF16 n-gram table and the tokenizer / chat template under `token
 * **Speculation.** `speculator=mtp` with the checkpoint's own MTP block. Rounds can flip near-ties against plain greedy decoding (`test_mtp --max-gap 0.5`):
   verify blocks of 5 rows and more sum the gated residual's gate in split-K order (Flash-Next does from 3), and an EXL3 checkpoint's one-row projections run
   the int8 GEMV, which rounds the activations to int8, its verify blocks the FP16 tiles. A DFlash2 drafter (`draft_model_dir`, e.g.
-  `RadixArk/Qwen4-35B-A3B-Dflash2`: 2 KV heads, each held by two of the four GPUs) is tapped at the layers its `target_layer_ids` name.
+  `RadixArk/Qwen4-35B-A3B-Dflash2`: 2 KV heads, each held by two of the four GPUs) is tapped at the layers its `target_layer_ids` name, at the
+  boundary after each, in the form it was trained on: an SGLang / SpecForge export (`specforge_artifact.format` `sglang`, as RadixArk's) reads the
+  next layer's attention-site input (the mix of the streams that sublayer reads), other drafters (Flash-Next's) the mean of the streams.
 * **Context.** The 1M positions of the config fit at BF16 with one slot (11.1 GiB of buffers a GPU at TP=4, about 11 KB a token); the needle test passes at
   32K, 128K, 256K and 1M. QSA keeps the attention at about 2K tokens a row, but its indexer reads every pooled key: prefill and the selection grow with
   the context (see [PERFORMANCE.md](PERFORMANCE.md)).

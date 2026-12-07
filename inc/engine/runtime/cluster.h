@@ -162,6 +162,7 @@ public:
 	void commit_spec_row( int slot, int row );
 	void commit_spec_rows( int slot, int first_row, int last_row );
 	bool spec_commit_always() const;
+	bool spec_joint_rows() const;
 	bool has_spec_state() const;
 
 	// Speculative decoding (DFlash2). The round itself lives in DFlash2Runner.

@@ -160,6 +160,7 @@ public:
 		const int* d_tokens = nullptr );
 	void mtp_save_hist( int src_row, int rows, int dst_row, backend::stream_t stream = nullptr ) override;
 	bool mtp_joint() const override { return true; }
+	bool spec_joint_rows() const override { return true; }
 	void mtp_step_rows( const pod::BatchRows& rows, const int* tokens, int hidden_mode, int hist_row0, const int* out_rows, int n_out, backend::stream_t stream = nullptr ) override;
 	ENGINE_SPARSE_HEAD_HOOKS( sparse_, lm_head_, rank_ )
 	void mtp_gather_hist( const int* src_rows, int count, backend::stream_t stream = nullptr ) override;
@@ -216,7 +217,8 @@ private:
 	void loop_init( pod::MemoryArena& arena, int* extra_linear, int* extra_attn );
 	void loop_upload( backend::stream_t stream );
 	void core_passes( int m, backend::stream_t stream, int& linear_idx, int& attn_idx );
-	void publish_taps( int L, int m, backend::stream_t stream );
+	void publish_taps( int L, int m, backend::stream_t stream, bool site_input = false );
+	void publish_taps_window( int L, bool site_input, const pod::BatchRows* chunks, int n, const int* off, backend::stream_t stream );
 	void lora_site( const LoopLora& l, const void* x, void* y, int m, backend::stream_t stream, bool side );
 	// shared_deferred: rank 0 adds gate * sh_out_ inside the fused all-reduce (moe_forward left only the gate in sh_gate_)
 	void site_reduce( int m, const backend::half_t* next_norm, backend::stream_t stream, bool shared_deferred = false );
@@ -296,6 +298,8 @@ private:
 	pod::TensorView tap_tmp_;            // [MAX_ROWS, hidden] mean of the residual streams at a tapped layer
 	bool draft_taps_on_ = false;         // the tap ring exists (speculator is not the MTP head)
 	bool snap_taps_ = false;             // a drafter is attached: forwards publish taps and snapshots carry the ring rows
+	bool tap_site_mix_ = false;          // the drafter reads a layer boundary as the next layer's attention-site input (publish_taps)
+	bool tap_pass0_ = true;              // a looped core's later passes publish no taps
 	size_t tap_snapshot_bytes( int tokens ) const;
 	engine::modules::ExpertTier tier_;   // expert_cache < 1: resident experts' codes in device slots, the rest in pinned host memory
 	pod::MemoryArena host_arena_{};

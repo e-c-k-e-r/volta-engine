@@ -119,10 +119,12 @@ public:
 	enum class Speculation { None, Mtp, DFlash, Other };
 	void set_speculation( Speculation s ) { speculation_ = s; }
 	// A DFlash2 drafter's target_layer_ids (call before init()): a model taps these layers instead of its built-in ones (the drafter of another size of
-	// the architecture reads others); n == 0 keeps the built-in ones
-	void set_draft_taps( const int* layers, int n ) {
+	// the architecture reads others); n == 0 keeps the built-in ones. site_mix: the drafter reads a hyper-connection target's layer boundary as the
+	// next layer's attention-site input rather than the mean of the streams (DFlashConfig::tap_site_mix)
+	void set_draft_taps( const int* layers, int n, bool site_mix = false ) {
 		draft_taps_n_ = n < 0 ? 0 : ( n > 8 ? 8 : n );
 		for ( int i = 0; i < draft_taps_n_; ++i ) draft_taps_[i] = layers[i];
+		draft_tap_mix_ = site_mix;
 	}
 	// The checkpoint directory load_weights will read (call before init()): init checks its config.json against the layout the model implements
 	// (or reads the layout from it), and a model whose buffers depend on the checkpoint's format reads that here
@@ -302,6 +304,9 @@ public:
 		commit_spec_row( slot_id, last_row, stream );
 	}
 	virtual bool spec_commit_always() const { return false; }
+	// A joint verify (several slots' blocks in one batch) keeps the post-row state snapshot of every row whatever its slot: commit_spec_row takes a
+	// row of the whole batch, and a slot whose block is accepted whole is already at its state after its last row
+	virtual bool spec_joint_rows() const { return false; }
 	virtual bool has_spec_state() const { return false; }   // recurrent state a verify forward must publish per row and a round repairs (set_spec_snapshot / commit_spec_rows)
 	virtual void commit_spec_row( int slot_id, int row, backend::stream_t stream = nullptr ) { (void) slot_id; (void) row; (void) stream; ENGINE_ASSERT( false, "model has no speculative state slots" ); }
 
@@ -404,6 +409,7 @@ protected:
 	Speculation speculation_ = Speculation::DFlash;   // what a model allocates for when nobody says (standalone tests)
 	int draft_taps_[8] = {};                           // set_draft_taps: the drafter's target layers (draft_taps_n_ of them; 0: the model's own)
 	int draft_taps_n_ = 0;
+	bool draft_tap_mix_ = false;                       // set_draft_taps: site_mix
 };
 
 // Factory helper to instantiate models dynamically

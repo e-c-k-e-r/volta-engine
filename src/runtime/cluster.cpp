@@ -107,7 +107,7 @@ bool ModelCluster::init( const ClusterConfig& cfg ) {
 		if ( spec == Spec::DFlash ) {
 			pod::DFlashConfig dc;
 			load_draft_config( cfg.draft_model_dir, dc );
-			models_[d]->set_draft_taps( dc.target_layer_ids, dc.num_target_layer_ids );
+			models_[d]->set_draft_taps( dc.target_layer_ids, dc.num_target_layer_ids, dc.tap_site_mix );
 		}
 		models_[d]->set_model_dir( cfg.model_dir.c_str() );
 		if ( !models_[d]->init( d, arenas_[d], ( tp_ > 1 ) ? &rings_[d] : nullptr ) ) return false;
@@ -1122,6 +1122,10 @@ bool ModelCluster::has_spec_state() const {
 
 bool ModelCluster::spec_commit_always() const {
 	return models_[0] && models_[0]->spec_commit_always();
+}
+
+bool ModelCluster::spec_joint_rows() const {
+	return models_[0] && models_[0]->spec_joint_rows();
 }
 
 void ModelCluster::commit_spec_rows( int slot, int first_row, int last_row ) {

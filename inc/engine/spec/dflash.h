@@ -32,6 +32,9 @@ struct DFlashConfig {
 	int num_target_layers = 64;
 	int target_layer_ids[8] = { 5, 19, 33, 47, 61, 0, 0, 0 };
 	int num_target_layer_ids = 5;
+	// An SGLang / SpecForge export (specforge_artifact.format "sglang"): trained on SGLang's capture at the boundary after each target layer,
+	// which on a hyper-connection target is the next layer's attention-site input (the mix of the streams that sublayer reads), not their mean
+	bool tap_site_mix = false;
 	float rms_norm_eps = 1e-6f;
 	float conf_threshold = 0.25f;
 

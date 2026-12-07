@@ -248,9 +248,13 @@ bool Qwen4ExpPipeline::init( int device_id, pod::MemoryArena& arena, engine::com
 		for ( int t = 0; t < 5; ++t ) config_.tap_layers[t] = draft_taps_[t];
 	}
 	if ( speculation_ == Speculation::DFlash ) {
+		const int tap_opt = runtime::options().dflash2_tap;
+		tap_site_mix_ = tap_opt >= 0 ? tap_opt == 1 : draft_tap_mix_;
+		// the next layer's attention site reads the boundary after a tap layer as its mix: the last layer has none
+		const int last = tap_site_mix_ ? config_.num_layers - 1 : config_.num_layers;
 		for ( int t = 0; t < 5; ++t ) {
-			if ( config_.tap_layers[t] < 0 || config_.tap_layers[t] >= config_.num_layers ) {
-				LOG_ERROR( "Qwen4ExpPipeline: DFlash2 tap layer %d is outside the model's %d layers\n", config_.tap_layers[t], config_.num_layers );
+			if ( config_.tap_layers[t] < 0 || config_.tap_layers[t] >= last ) {
+				LOG_ERROR( "Qwen4ExpPipeline: DFlash2 tap layer %d is outside the model's %d layers\n", config_.tap_layers[t], last );
 				return false;
 			}
 		}
@@ -303,7 +307,7 @@ bool Qwen4ExpPipeline::init( int device_id, pod::MemoryArena& arena, engine::com
 	// Prefill window: with the routed experts all resident, consecutive chunks of a prompt run layer by layer, everything but the sequence's
 	// own kernels (GDN, the QSA indexer and attention, PLE) once over all their rows (NVFP4 experts on the tiled kernels: 8 chunks give
 	// Qwen4-35B-A3B 128 routes an expert; EXL3, GGUF and FP16 experts on their prefill kernels in passes over the window). Not with readers of every chunk's rows between layers (a
-	// looped core, steering, Hessians, traces, the route / QSA dumps and replays, training-input dumps)
+	// looped core, steering, Hessians, traces, the route / QSA dumps and replays, training-input dumps; a DFlash2 drafter's taps are published per chunk)
 	{
 		const auto& o = runtime::options();
 		const int pw = o.prefill_window < 0 ? 8 : o.prefill_window;
@@ -1978,6 +1982,7 @@ void Qwen4ExpPipeline::core_passes( int m, backend::stream_t stream, int& linear
 	if ( T > 1 ) backend::memcpy_async( loop_.anchor, streams_.data, bytes, backend::Copy::D2D, stream );
 	const int lin0 = linear_idx, attn0 = attn_idx;
 	for ( int p = 0; p < T; ++p ) {
+		tap_pass0_ = p == 0;   // the drafter was trained on the stock model's features: taps inside the core read pass 0
 		if ( p > 0 ) {
 			const auto& g = loop_.entry[p - 1];
 			engine::modules::Loop::entry_flat( loop_.anchor, loop_.sprev, streams_.ptr<float>(), loop_.norm_s, loop_.norm_a, loop_.ea, loop_.eb, g.gs, g.gm, loop_.scratch, m, hc, H,
@@ -2001,7 +2006,7 @@ void Qwen4ExpPipeline::core_passes( int m, backend::stream_t stream, int& linear
 			if ( !edits && !last ) next = layers_[L + 1].attn_hc.norm.ptr<const backend::half_t>();
 			else if ( !edits && last && L + 1 != config_.ple_layer ) next = layers_[L + 1].attn_hc.norm.ptr<const backend::half_t>();
 			mlp_site( lw, L, m, stream, next );
-			if ( p == 0 ) publish_taps( L, m, stream );   // the drafter was trained on the stock model's features: a tap inside the core reads pass 0
+			if ( p == 0 ) publish_taps( L, m, stream );
 			trace_rows( 600 + L, streams_.data, true, m, stream );
 		}
 		if ( p + 1 < T ) {
@@ -2010,6 +2015,7 @@ void Qwen4ExpPipeline::core_passes( int m, backend::stream_t stream, int& linear
 			if ( p == 0 && loop_.sfirst ) backend::memcpy_async( loop_.sfirst, streams_.data, bytes, backend::Copy::D2D, stream );
 		}
 	}
+	tap_pass0_ = true;   // the site after the core reads the last core layer's boundary off the looped streams
 	if ( T > 1 && loop_.cd_omega != 0.0f ) {   // the reference: pass 0's exit (loop_cd_ref first) or the previous pass's
 		flush_apply( m, stream );
 		engine::modules::Loop::loop_cd( streams_.ptr<float>(), loop_.sfirst ? loop_.sfirst : loop_.sprev, loop_.cd_omega, m, hc * H / loop_.cd_groups, loop_.cd_groups,
@@ -2092,7 +2098,15 @@ void Qwen4ExpPipeline::site_reduce( int m, const backend::half_t* next_norm, bac
 	}
 #endif
 	if ( row_own_ ) ring_->reduce_scatter_rows( y_, own_per_, stream );   // this rank's rows summed (it applies only those)
-	else ring_->all_reduce( y_, stream );
+	else if ( m <= pod::MAX_ROWS ) ring_->all_reduce( y_, stream );
+	else {
+		// a prefill window's rows without row ownership: pieces of a chunk's rows, which one staging slot holds
+		for ( int r0 = 0; r0 < m; r0 += pod::MAX_ROWS ) {
+			pod::TensorView part = pod::make_tensor_2d( y_.ptr<backend::half_t>() + static_cast<size_t>( r0 ) * config_.hidden_size, pod::DType::FP16,
+				MIN( pod::MAX_ROWS, m - r0 ), config_.hidden_size );
+			ring_->all_reduce( part, stream );
+		}
+	}
 }
 
 void Qwen4ExpPipeline::attn_site( const Qwen4ExpLayerWeights& lw, int idx, int L, int m, backend::stream_t stream, const backend::half_t* next_norm ) {
@@ -2101,6 +2115,7 @@ void Qwen4ExpPipeline::attn_site( const Qwen4ExpLayerWeights& lw, int idx, int L
 	hess_layer_ = L >= 0 ? L : config_.num_layers;   // the MTP block (L < 0) accumulates under the layer index after the last one
 	hessian( hess_layer_, 0, mixed_.data, H, m, stream );
 	if ( L >= 0 ) trace_rows( 100 + L, mixed_.data, false, m, stream );
+	if ( L > 0 && tap_pass0_ ) publish_taps( L - 1, m, stream, true );   // the boundary after layer L - 1, as this site's mix
 	if ( lw.is_full_attention ) attention_forward( lw, idx, m, stream );
 	else gdn_forward( lw, idx, m, stream );
 	site_reduce( m, next_norm, stream );
@@ -2128,7 +2143,7 @@ void Qwen4ExpPipeline::own_rows( int m ) {
 #else
 	constexpr bool rows_on = false;   // the CUDA collectives only
 #endif
-	row_own_ = rows_on && ring_ != nullptr && tp_ > 1 && m > kGrDecodeRows && !snap_taps_ && !steer_.on() && !loop_.on;
+	row_own_ = rows_on && ring_ != nullptr && tp_ > 1 && m > kGrDecodeRows && !steer_.on() && !loop_.on;
 	if ( row_own_ ) {
 		own_per_ = ( m + tp_ - 1 ) / tp_;
 		own0_ = MIN( m, rank_ * own_per_ );
@@ -2139,7 +2154,8 @@ void Qwen4ExpPipeline::own_rows( int m ) {
 void Qwen4ExpPipeline::forward_body( int m, backend::stream_t stream ) {
 	const int H = config_.hidden_size, hc = config_.hc_mult;
 	apply_pending_ = false;
-	// Prefill chunks without readers of every row's streams mid-forward (drafter taps, steering, a looped core, layer traces / Hessians): row ownership.
+	// Prefill chunks without readers of every row's streams mid-forward (steering, a looped core, layer traces / Hessians): row ownership (drafter taps
+	// read the gathered mixed rows, or gather the streams first).
 	// Each rank mixes its own rows of every gated residual; the sublayer outputs are reduce-scattered by row (instead of all-reduced) and the mixed rows
 	// all-gathered (the same bytes over the links), the streams gathered whole before the PLE layer and after the last layer
 	own_rows( m );
@@ -2274,6 +2290,7 @@ void Qwen4ExpPipeline::forward_window( const int* tokens, const pod::BatchRows* 
 		}
 		const int idx = lw.is_full_attention ? attn_idx++ : linear_idx++;
 		gr_mix( lw.attn_hc, true, total, stream );
+		if ( L > 0 ) publish_taps_window( L - 1, true, chunks, n, off, stream );
 		if ( lw.is_full_attention ) attention_window( lw, idx, chunks, n, off, stream );
 		else gdn_window( lw, idx, chunks, n, off, stream );
 		site_reduce( total, nullptr, stream );
@@ -2296,6 +2313,7 @@ void Qwen4ExpPipeline::forward_window( const int* tokens, const pod::BatchRows* 
 		}
 		site_reduce( total, nullptr, stream );
 		defer_apply();
+		publish_taps_window( L, false, chunks, n, off, stream );
 	}
 	flush_apply( total, stream );
 	if ( row_own_ ) ring_->all_gather_rows( win_streams_, static_cast<size_t>( hc ) * H * sizeof( float ), total, own_per_, stream );
@@ -2419,20 +2437,65 @@ void Qwen4ExpPipeline::attention_window( const Qwen4ExpLayerWeights& lw, int att
 	engine::modules::Linear::forward( attn_out_, lw.o_proj, y_, stream );
 }
 
+// A window's DFlash2 taps (publish_taps over every chunk, each with its own rows): the attention-site mix over the window's rows (site_input), or
+// the mean of the streams after the layer
+void Qwen4ExpPipeline::publish_taps_window( int L, bool site_input, const pod::BatchRows* chunks, int n, const int* off, backend::stream_t stream ) {
+	if ( !snap_taps_ || site_input != tap_site_mix_ ) return;
+	bool any = false;
+	for ( int tap = 0; tap < 5; ++tap ) any = any || L == config_.tap_layers[tap];
+	if ( !any ) return;
+	const int H = config_.hidden_size, hc = config_.hc_mult, total = off[n];
+	if ( !site_input ) {
+		flush_apply( total, stream );
+		if ( row_own_ ) ring_->all_gather_rows( win_streams_, static_cast<size_t>( hc ) * H * sizeof( float ), total, own_per_, stream );
+	}
+	for ( int c = 0; c < n; ++c ) {
+		const int m = window_chunk( chunks[c], stream );
+		const size_t r0 = static_cast<size_t>( off[c] );
+		for ( int tap = 0; tap < 5; ++tap ) {
+			if ( L != config_.tap_layers[tap] ) continue;
+			int src0, dst0, cols;
+			if ( !draft_hooks_.tap_slice.span( tap, &src0, &dst0, &cols ) ) continue;
+			const backend::half_t* src = win_mixed_ + r0 * H;
+			if ( !site_input ) {
+				engine::spec::dflash_reduce_streams( win_streams_ + r0 * hc * H, tap_tmp_.ptr<backend::half_t>(), m, H, 0, stream );
+				src = tap_tmp_.ptr<const backend::half_t>();
+			}
+			engine::spec::dflash_publish_taps_slots( draft_.taps.ptr<backend::half_t>(), src, d_rows_, m, tap, draft_hooks_.tap_slice, draft_hooks_.taps_cap,
+				draft_hooks_.taps_slot_stride, stream );
+		}
+	}
+}
+
 void Qwen4ExpPipeline::window_select( int c ) {
 	if ( c < 0 || c >= win_n_ ) return;
 	streams_.data = win_streams_ + static_cast<size_t>( win_off_[c] ) * config_.hc_mult * config_.hidden_size;
 	set_rows( win_rows_[c] );
 }
 
-// DFlash2 taps: the completed output of the layer (the gated add of its MLP site applied), mean of the streams, into the slot's ring
-void Qwen4ExpPipeline::publish_taps( int L, int m, backend::stream_t stream ) {
-	if ( !snap_taps_ ) return;
+// DFlash2 taps into the slot's ring, the boundary after layer L as the drafter was trained on it: the mean of the streams (the completed output of
+// the layer, the gated add of its MLP site applied), or with tap_site_mix_ the next layer's attention-site input (site_input: the mixed rows that
+// sublayer reads; an SGLang / SpecForge capture). The drafter of the other kind reads its features off by a wide margin (Qwen4-35B-A3B's SpecForge
+// drafter: 2.8 against 4.4 tokens a round on code; Flash-Next's: 6.0 against 3.8).
+void Qwen4ExpPipeline::publish_taps( int L, int m, backend::stream_t stream, bool site_input ) {
+	if ( !snap_taps_ || site_input != tap_site_mix_ ) return;
 	const int H = config_.hidden_size;
+	bool any = false;
+	for ( int tap = 0; tap < 5; ++tap ) any = any || L == config_.tap_layers[tap];
+	if ( !any ) return;
+	if ( !site_input ) {
+		flush_apply( m, stream );   // on every rank, so the ranks' streams take the same path to the next site
+		if ( row_own_ ) ring_->all_gather_rows( streams_.data, static_cast<size_t>( config_.hc_mult ) * H * sizeof( float ), m, own_per_, stream );
+	}
 	for ( int tap = 0; tap < 5; ++tap ) {
 		if ( L != config_.tap_layers[tap] ) continue;
-		flush_apply( m, stream );   // on every rank, so the ranks' streams take the same path to the next site
 		int src0, dst0, n;
+		if ( site_input ) {   // the mixed rows are every row's, gathered by gr_mix under row ownership
+			if ( !draft_hooks_.tap_slice.span( tap, &src0, &dst0, &n ) ) continue;
+			engine::spec::dflash_publish_taps_slots( draft_.taps.ptr<backend::half_t>(), mixed_.ptr<const backend::half_t>(), d_rows_,
+				m, tap, draft_hooks_.tap_slice, draft_hooks_.taps_cap, draft_hooks_.taps_slot_stride, stream );
+			continue;
+		}
 		if ( !draft_hooks_.tap_slice.span( tap, &src0, &dst0, &n ) ) continue;   // a sharded ring keeps none of this tap here
 		engine::spec::dflash_reduce_streams( streams_.ptr<const float>(), tap_tmp_.ptr<backend::half_t>(), m, H, 0, stream );
 		engine::spec::dflash_publish_taps_slots( draft_.taps.ptr<backend::half_t>(), tap_tmp_.ptr<const backend::half_t>(), d_rows_,

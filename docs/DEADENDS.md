@@ -5,10 +5,6 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
 
 ## Speculation and drafting
 
-* **Qwen4-35B-A3B with RadixArk's DFlash2 drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`) instead of its MTP head**, EXL3 5 bpw target, bench_serve
-  natural8k (256 tokens): greedy one stream 153 against 158 tok/s, T=1 149 against 155, four streams 277 against 385 aggregate (qwen4_exp drafts for
-  one slot at a time). 2.7-3.8 tokens a round (bench_accept: 2.72 on the EXL3 target, 2.86 on BF16; a GSM8K-style prompt 4.2), a round ~19 ms against
-  MTP's ~16. The drafter loads (`speculator=dflash2`, `draft_model_dir`); MTP stays Qwen4's speculator.
 * **Drafter adaptation (LoRA on the DFlash2 drafter), first attempt, GLM.** Trained on recorded Claude Code sessions (Claude's text, not the
   served model's) with 768-position contexts and served through an unmerged adapter path. +20% tokens per round live on agent turns, but
   decode tok/s was flat: the adapter added 2-5% to every round, and the survival-based depth controller answered the higher acceptance with
