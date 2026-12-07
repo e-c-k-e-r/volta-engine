@@ -172,6 +172,11 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
   that sums one output tile's routes of every expert in one block (no partial buffer or completion count): 8 rows 90 us, 16 rows 124. The
   imbalance it would remove is measurable (the HC site after the experts waits ~10 us a layer at 8 rows), but a rank's ~57 expert slices
   cost more than its ~16 whole experts of the same bytes.
+  Measured again after the fused router (its last block building the dispatch), in the forward (bench_decode, Qwen4 NVFP4): with the
+  gate / up kernel at three blocks a multiprocessor and a narrow-slice down kernel (a warp a 32-column tile and expert over all of K, the
+  tile's last warp summing the routes), 8 rows 7.51 -> 7.69 ms, 4 rows 6.81 -> 7.01, 1 row 5.51 -> 5.69. With balanced experts rank 0 becomes
+  the late rank (its shared expert's side stream, join and gated add: the other ranks wait ~8 us a layer at the next site); without any shared
+  expert (timing only) the sliced forward is still 7.49 against the expert-parallel one's 7.41 ms.
 * **Qwen4-35B-A3B's shared expert sliced over the ranks** (`shared_slice`, as GLM / DeepSeek): every rank's side stream then carries the
   latency-bound chain of four small projections beside the router and the experts. bench_decode 1 / 8 / 16 rows 5.89 / 8.67 / 11.55 ->
   6.00 / 8.86 / 11.71 ms. Without the shared expert at all (timing only) the forward is 0.21-0.24 ms shorter, the bound for fusing it into
