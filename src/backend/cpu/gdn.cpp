@@ -137,6 +137,10 @@ void GDN::rows_fused( const pod::TensorView&, const pod::TensorView&, const pod:
 	ENGINE_UNSUPPORTED( "GDN::rows_fused" );
 }
 size_t GDN::rows_journal_row_bytes( int, int, int ) { return 0; }
+bool GDN::in_proj_nvfp4( const pod::TensorView&, const pod::LinearWeight&, pod::TensorView&, const pod::LinearWeight&, pod::TensorView&, const pod::TensorView&,
+	const pod::TensorView&, const pod::TensorView&, const pod::TensorView&, pod::TensorView&, pod::TensorView&, int, int, int, backend::stream_t ) {
+	return false;
+}
 void GDN::rows_replay( float*, size_t, size_t, int, int, const unsigned char*, size_t, size_t, int, int, int, int, backend::stream_t ) {
 	ENGINE_UNSUPPORTED( "GDN::rows_replay" );
 }

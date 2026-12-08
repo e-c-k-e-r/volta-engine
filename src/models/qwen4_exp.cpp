@@ -1579,26 +1579,31 @@ void Qwen4ExpPipeline::gdn_forward( const Qwen4ExpLayerWeights& lw, int linear_i
 	const int k_heads = lin_k_heads_, v_heads = lin_v_heads_, channels = lin_channels_;
 	// Decode rows: the z projection and the gate projections read only the normed input, so they run on the side stream beside the qkv projection, conv and
 	// l2 norm; the recurrent step waits for both (with gdn_rows_fused the gate projections run on a second side stream, and the one launch of the conv, norms
-	// and recurrence waits for all three). The trellis projections share one workspace per device, so only NVFP4 / FP16 weights overlap
+	// and recurrence waits for all three; NVFP4 qkv and z: one launch of all the projections, no side streams). The trellis projections share one workspace
+	// per device, so only NVFP4 / FP16 weights overlap
 	static const bool overlap_on = runtime::options().hessian_dir.empty();
-	const bool overlap = overlap_on && side_stream_ != nullptr && m <= pod::MAX_BATCH && !lw.in_proj_z.shares_workspace() && !lw.in_proj_qkv.shares_workspace();
-	backend::stream_t sk = overlap ? side_stream_ : stream;
-	if ( overlap ) backend::stream_fork( stream, sk );
 	// Decode / verify rows: gates, conv, norms, recurrence and gated norm in one launch after the projections (gdn_rows_fused)
 	const bool rows_fused = gdn_counters_ != nullptr && !seq_rows( m ) && m <= engine::modules::GDN::kRowsFusedMax;
+	pod::TensorView gate_rows = pod::make_tensor_2d( gdn_gate_.ptr<float>(), pod::DType::FP32, m, v_heads );
+	pod::TensorView beta_rows = pod::make_tensor_2d( gdn_beta_.ptr<float>(), pod::DType::FP32, m, v_heads );
+	const pod::TensorView& in_a = lora_ && lora_->in_a.data ? lora_->in_a : lw.in_proj_a;
+	const pod::TensorView& in_b = lora_ && lora_->in_b.data ? lora_->in_b : lw.in_proj_b;
+	// fused rows of NVFP4 projections: qkv, z and the gate projections in one launch (no side streams to fork and join)
+	const bool in_proj_one = rows_fused && !lora_ && engine::modules::GDN::in_proj_nvfp4( mixed_, lw.in_proj_qkv, qkv_buf_, lw.in_proj_z, z_buf_, in_a, in_b,
+		lw.A_log, lw.dt_bias, gate_rows, beta_rows, v_heads, config_.hidden_size, m, stream );
+	const bool overlap = !in_proj_one && overlap_on && side_stream_ != nullptr && m <= pod::MAX_BATCH && !lw.in_proj_z.shares_workspace() &&
+		!lw.in_proj_qkv.shares_workspace();
+	backend::stream_t sk = overlap ? side_stream_ : stream;
+	if ( overlap ) backend::stream_fork( stream, sk );
 	// not overlapped (the trellis projections share a workspace): z and qkv of the normed input in one launch at decode rows
-	bool fused2 = false;
-	if ( !overlap && !lora_ ) {
+	bool fused2 = in_proj_one;
+	if ( !fused2 && !overlap && !lora_ ) {
 		const pod::LinearWeight* ws[2] = { &lw.in_proj_z, &lw.in_proj_qkv };
 		pod::TensorView* outs[2] = { &z_buf_, &qkv_buf_ };
 		fused2 = trellis_multi( mixed_, 2, ws, outs, stream );
 	}
 	if ( !fused2 ) engine::modules::Linear::forward( mixed_, lw.in_proj_z, z_buf_, sk );
 	if ( lora_ ) lora_site( lora_->z, mixed_.data, z_buf_.data, m, sk, true );
-	pod::TensorView gate_rows = pod::make_tensor_2d( gdn_gate_.ptr<float>(), pod::DType::FP32, m, v_heads );
-	pod::TensorView beta_rows = pod::make_tensor_2d( gdn_beta_.ptr<float>(), pod::DType::FP32, m, v_heads );
-	const pod::TensorView& in_a = lora_ && lora_->in_a.data ? lora_->in_a : lw.in_proj_a;
-	const pod::TensorView& in_b = lora_ && lora_->in_b.data ? lora_->in_b : lw.in_proj_b;
 	// fused rows: the gate projections on a second side stream beside both projections (else in the fused launch)
 	const bool gates_side = rows_fused && overlap && side_stream2_ != nullptr;
 	if ( gates_side ) {
@@ -1626,7 +1631,7 @@ void Qwen4ExpPipeline::gdn_forward( const Qwen4ExpLayerWeights& lw, int linear_i
 			config_.linear_head_dim, config_.hidden_size, m, d_rows_, state_.slot_conv_floats, state_.slot_gdn_floats, conv_snap, state_.slot_conv_floats, gdn_snap,
 			state_.slot_gdn_floats, snap_rows, state_.d_snap_on, gdn_counters_,
 			state_.gdn_journal ? state_.gdn_journal + static_cast<size_t>( linear_idx ) * verify_rows_ * state_.journal_row_stride : nullptr, state_.journal_row_stride,
-			gates_side ? &gate_rows : nullptr, gates_side ? &beta_rows : nullptr, stream );
+			gates_side || in_proj_one ? &gate_rows : nullptr, gates_side || in_proj_one ? &beta_rows : nullptr, stream );
 	}
 	else {
 		if ( seq_rows( m ) ) {

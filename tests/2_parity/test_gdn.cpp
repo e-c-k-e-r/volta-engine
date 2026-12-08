@@ -1,5 +1,6 @@
 #include "engine/core/arena.h"
 #include "engine/modules/gdn.h"
+#include "engine/modules/linear.h"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include "test_util.h"
@@ -234,6 +235,35 @@ int main() {
 		}
 		float* gate = static_cast<float*>( dev( static_cast<size_t>( R ) * fv * 4 ) );
 		float* beta = static_cast<float*>( dev( static_cast<size_t>( R ) * fv * 4 ) );
+		// NVFP4 qkv and z projections for in_proj_nvfp4: packed nibbles [n, hid / 2], block scales [n, hid / 16] (E4M3 bytes 0.0625 to 1.75)
+		const int nz = fv * d;
+		unsigned char* qkv_codes = static_cast<unsigned char*>( dev( static_cast<size_t>( ch ) * hid / 2 ) );
+		unsigned char* qkv_scales = static_cast<unsigned char*>( dev( static_cast<size_t>( ch ) * hid / 16 ) );
+		unsigned char* z_codes = static_cast<unsigned char*>( dev( static_cast<size_t>( nz ) * hid / 2 ) );
+		unsigned char* z_scales = static_cast<unsigned char*>( dev( static_cast<size_t>( nz ) * hid / 16 ) );
+		half* proj_out[4];
+		for ( int k = 0; k < 4; ++k ) proj_out[k] = static_cast<half*>( dev( static_cast<size_t>( R ) * ch * 2 ) );
+		float* gate2 = static_cast<float*>( dev( static_cast<size_t>( R ) * fv * 4 ) );
+		float* beta2 = static_cast<float*>( dev( static_cast<size_t>( R ) * fv * 4 ) );
+		{
+			auto bytes = [&]( size_t n, int lo, int span ) {
+				std::vector<unsigned char> v( n );
+				for ( auto& e : v ) e = static_cast<unsigned char>( lo + static_cast<int>( ( rnd() + 1.0f ) * 0.5f * span ) % span );
+				return v;
+			};
+			auto v = bytes( static_cast<size_t>( ch ) * hid / 2, 0, 256 );
+			up( qkv_codes, v.data(), v.size() );
+			v = bytes( static_cast<size_t>( ch ) * hid / 16, 0x20, 0x20 );
+			up( qkv_scales, v.data(), v.size() );
+			v = bytes( static_cast<size_t>( nz ) * hid / 2, 0, 256 );
+			up( z_codes, v.data(), v.size() );
+			v = bytes( static_cast<size_t>( nz ) * hid / 16, 0x20, 0x20 );
+			up( z_scales, v.data(), v.size() );
+		}
+		const pod::LinearWeight wqkv = pod::LinearWeight::make_nvfp4( pod::make_tensor_2d( qkv_codes, pod::DType::UINT8, ch, hid / 2 ),
+			pod::make_tensor_2d( qkv_scales, pod::DType::UINT8, ch, hid / 16 ), 0.03f );
+		const pod::LinearWeight wz = pod::LinearWeight::make_nvfp4( pod::make_tensor_2d( z_codes, pod::DType::UINT8, nz, hid / 2 ),
+			pod::make_tensor_2d( z_scales, pod::DType::UINT8, nz, hid / 16 ), 0.02f );
 		int* snap_on = static_cast<int*>( dev( 4 ) );
 		int* counters = static_cast<int*>( dev( ( fv + fk ) * 4 ) );
 		const size_t jrow = GDN::rows_journal_row_bytes( fk, fv, d );
@@ -361,6 +391,33 @@ int main() {
 				std::printf( "    [rows_fused %d rows] %-16s %s (%zu bytes differ over %d replays)\n", rows, "journal replay", diff == 0 ? "identical" : "DIFFERS", diff, rows );
 				ENGINE_ASSERT( diff == 0, "GDN::rows_replay differs from the snapshots" );
 				CUDA_CHECK( cudaMemcpy( state[2], state[0], S * st_floats * 4, cudaMemcpyDeviceToDevice ) );
+			}
+			// in_proj_nvfp4: the qkv and z projections and the gates of one launch equal to two LinearNVFP4 launches and project_gates
+			{
+				pod::TensorView pq[2] = { pod::make_tensor_2d( proj_out[0], pod::DType::FP16, rows, ch ), pod::make_tensor_2d( proj_out[1], pod::DType::FP16, rows, ch ) };
+				pod::TensorView pz[2] = { pod::make_tensor_2d( proj_out[2], pod::DType::FP16, rows, nz ), pod::make_tensor_2d( proj_out[3], pod::DType::FP16, rows, nz ) };
+				pod::TensorView tg2 = pod::make_tensor_2d( gate2, pod::DType::FP32, rows, fv );
+				pod::TensorView tb2 = pod::make_tensor_2d( beta2, pod::DType::FP32, rows, fv );
+				engine::modules::Linear::forward( tx, wqkv, pq[0], stream );
+				engine::modules::Linear::forward( tx, wz, pz[0], stream );
+				ENGINE_ASSERT( GDN::in_proj_nvfp4( tx, wqkv, pq[1], wz, pz[1], twa, twb, tal, tdt, tg2, tb2, fv, hid, rows, stream ), "GDN::in_proj_nvfp4 declined" );
+				CUDA_CHECK( cudaStreamSynchronize( stream ) );
+				const Cmp pc[] = {
+					{ "in_proj qkv", proj_out[0], proj_out[1], static_cast<size_t>( rows ) * ch * 2 },
+					{ "in_proj z", proj_out[2], proj_out[3], static_cast<size_t>( rows ) * nz * 2 },
+					{ "in_proj gate", gate, gate2, static_cast<size_t>( rows ) * fv * 4 },
+					{ "in_proj beta", beta, beta2, static_cast<size_t>( rows ) * fv * 4 },
+				};
+				for ( const Cmp& c : pc ) {
+					const auto ha = down( c.a, c.bytes ), hb = down( c.b, c.bytes );
+					size_t diff = 0, nonzero = 0;
+					for ( size_t i = 0; i < c.bytes; ++i ) {
+						diff += ha[i] != hb[i];
+						nonzero += ha[i] != 0;
+					}
+					std::printf( "    [in_proj %d rows] %-16s %s (%zu of %zu bytes differ)\n", rows, c.name, diff == 0 ? "identical" : "DIFFERS", diff, c.bytes );
+					ENGINE_ASSERT( diff == 0 && nonzero > c.bytes / 4, "GDN::in_proj_nvfp4 differs from the separate launches" );
+				}
 			}
 			const auto hc = down( counters, ( fv + fk ) * 4 );
 			for ( size_t i = 0; i < hc.size(); ++i ) ENGINE_ASSERT( hc[i] == 0, "GDN::rows_fused left a counter set" );

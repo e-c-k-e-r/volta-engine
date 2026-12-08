@@ -7,6 +7,11 @@
 #include <mma.h>
 #include <cmath>
 
+#if !defined(USE_ROCM)
+#include "engine/modules/linear.h"
+#include "../../../kernels/cuda/nvfp4/nvfp4_skinny.cuh"
+#endif
+
 namespace engine::modules {
 
 namespace {
@@ -14,43 +19,42 @@ namespace {
 using engine::math::warp_sum;
 namespace wmma = nvcuda::wmma;
 
-__global__ void project_gates_kernel(
-	const half* __restrict__ norm_hidden,
+// One row's a / b gate projections of one v head by 256 threads (tid) of the block: a thread's elements tid + 256 j in order, the warp butterfly,
+// warp 0 of the 256 sums the 8 warp totals (s_a / s_b: 8 floats each of the 256's own). All threads of the block call it (it holds a barrier);
+// write false: the barrier only
+__device__ __forceinline__ void project_gates_row(
+	const half* __restrict__ x_row,
 	const half* __restrict__ in_proj_a,
 	const half* __restrict__ in_proj_b,
 	const half* __restrict__ A_log,
 	const half* __restrict__ dt_bias,
-	float* __restrict__ gate_out,
-	float* __restrict__ beta_out,
-	int num_v_heads,
-	int hidden_size
+	float* __restrict__ gate_row,
+	float* __restrict__ beta_row,
+	int head,
+	int hidden_size,
+	int tid,
+	float* s_a,
+	float* s_b,
+	bool write
 ) {
-	int head = blockIdx.x;
-	int tid = threadIdx.x;
-	if ( head >= num_v_heads ) return;
-	// Rows ride blockIdx.y: row r reads norm_hidden[r] and writes gate/beta[r].
-	norm_hidden += static_cast<size_t>( blockIdx.y ) * hidden_size;
-	gate_out += static_cast<size_t>( blockIdx.y ) * num_v_heads;
-	beta_out += static_cast<size_t>( blockIdx.y ) * num_v_heads;
-
 	const half* a_row = in_proj_a + head * hidden_size;
 	const half* b_row = in_proj_b + head * hidden_size;
 
 	float dot_a = 0.0f;
 	float dot_b = 0.0f;
 
-	#pragma unroll 8
-	for ( int i = tid; i < hidden_size; i += blockDim.x ) {
-		float x_val = __half2float( norm_hidden[i] );
-		dot_a = fmaf( __half2float( a_row[i] ), x_val, dot_a );
-		dot_b = fmaf( __half2float( b_row[i] ), x_val, dot_b );
+	if ( write ) {
+		#pragma unroll 8
+		for ( int i = tid; i < hidden_size; i += 256 ) {
+			float x_val = __half2float( x_row[i] );
+			dot_a = fmaf( __half2float( a_row[i] ), x_val, dot_a );
+			dot_b = fmaf( __half2float( b_row[i] ), x_val, dot_b );
+		}
 	}
 
 	dot_a = warp_sum( dot_a );
 	dot_b = warp_sum( dot_b );
 
-	__shared__ float s_a[8];
-	__shared__ float s_b[8];
 	int warp_id = tid >> 5;
 	int lane_id = tid & 31;
 
@@ -60,10 +64,9 @@ __global__ void project_gates_kernel(
 	}
 	__syncthreads();
 
-	if ( warp_id == 0 ) {
-		int num_warps = ( blockDim.x + 31 ) >> 5;
-		float total_a = ( lane_id < num_warps ) ? s_a[lane_id] : 0.0f;
-		float total_b = ( lane_id < num_warps ) ? s_b[lane_id] : 0.0f;
+	if ( warp_id == 0 && write ) {
+		float total_a = ( lane_id < 8 ) ? s_a[lane_id] : 0.0f;
+		float total_b = ( lane_id < 8 ) ? s_b[lane_id] : 0.0f;
 
 		#pragma unroll
 		for ( int mask = 4; mask > 0; mask >>= 1 ) {
@@ -80,11 +83,56 @@ __global__ void project_gates_kernel(
 			float sp = ( val > 20.0f ) ? val : log1pf( expf( val ) );
 			float gate_val = -expf( a_val ) * sp;
 
-			gate_out[head] = gate_val;
-			beta_out[head] = beta_val;
+			gate_row[head] = gate_val;
+			beta_row[head] = beta_val;
 		}
 	}
 }
+
+// 256 threads a block, a block per (v head, row)
+__global__ void project_gates_kernel(
+	const half* __restrict__ norm_hidden,
+	const half* __restrict__ in_proj_a,
+	const half* __restrict__ in_proj_b,
+	const half* __restrict__ A_log,
+	const half* __restrict__ dt_bias,
+	float* __restrict__ gate_out,
+	float* __restrict__ beta_out,
+	int num_v_heads,
+	int hidden_size
+) {
+	__shared__ float s_a[8];
+	__shared__ float s_b[8];
+	// Rows ride blockIdx.y: row r reads norm_hidden[r] and writes gate/beta[r].
+	project_gates_row( norm_hidden + static_cast<size_t>( blockIdx.y ) * hidden_size, in_proj_a, in_proj_b, A_log, dt_bias,
+		gate_out + static_cast<size_t>( blockIdx.y ) * num_v_heads, beta_out + static_cast<size_t>( blockIdx.y ) * num_v_heads, blockIdx.x, hidden_size,
+		threadIdx.x, s_a, s_b, true );
+}
+
+// in_proj_nvfp4's blocks past the projection tiles: block b runs v head b % num_v_heads of blockDim / 256 consecutive rows, one a 256 threads
+struct GatesTail {
+	const half* x;
+	const half* in_proj_a;
+	const half* in_proj_b;
+	const half* A_log;
+	const half* dt_bias;
+	float* gate;
+	float* beta;
+	int num_v_heads;
+	int hidden_size;
+	int rows;
+
+	__device__ void operator()( int b ) const {
+		__shared__ float s_a[2][8];
+		__shared__ float s_b[2][8];
+		const int part = threadIdx.x >> 8;
+		const int head = b % num_v_heads, row = ( b / num_v_heads ) * ( blockDim.x >> 8 ) + part;
+		const bool write = row < rows;
+		const size_t r = write ? row : 0;
+		project_gates_row( x + r * hidden_size, in_proj_a, in_proj_b, A_log, dt_bias, gate + r * num_v_heads, beta + r * num_v_heads, head, hidden_size,
+			threadIdx.x & 255, s_a[part], s_b[part], write );
+	}
+};
 
 __global__ void causal_conv1d_silu_kernel(
 	half* __restrict__ qkv,
@@ -3047,6 +3095,49 @@ void GDN::recurrent_step_kda_fused(
 		eps,
 		slot
 	);
+}
+
+bool GDN::in_proj_nvfp4(
+	const pod::TensorView& norm_hidden,
+	const pod::LinearWeight& in_proj_qkv,
+	pod::TensorView& qkv,
+	const pod::LinearWeight& in_proj_z,
+	pod::TensorView& z,
+	const pod::TensorView& in_proj_a,
+	const pod::TensorView& in_proj_b,
+	const pod::TensorView& A_log,
+	const pod::TensorView& dt_bias,
+	pod::TensorView& gate_out,
+	pod::TensorView& beta_out,
+	int num_v_heads,
+	int hidden_size,
+	int rows,
+	cudaStream_t stream
+) {
+#if defined(USE_ROCM)
+	return false;
+#else
+	const pod::LinearWeight* w[2] = { &in_proj_qkv, &in_proj_z };
+	for ( const auto* l : w ) {
+		if ( l->type != pod::QuantType::NVFP4 || l->w0.ndim != 2 || l->w0.shape[1] * 2 != hidden_size ) return false;
+	}
+	// the 8- and 16-row skinny kernels of LinearNVFP4::forward at this width (16 K slices of 512 threads, 2 gate rows a block)
+	if ( rows < 1 || rows > kRowsFusedMax || ( hidden_size / 16 ) % 16 != 0 ) return false;
+	const int nq = static_cast<int>( in_proj_qkv.w0.shape[0] ), nz = static_cast<int>( in_proj_z.w0.shape[0] );
+	ENGINE_ASSERT( nq % 32 == 0 && nz % 32 == 0 && qkv.shape[1] >= nq && z.shape[1] >= nz && norm_hidden.shape[1] >= hidden_size,
+		"GDN::in_proj_nvfp4: output narrower than the weight" );
+	NVFP4Multi p{};
+	p.seg[0] = { in_proj_qkv.w0.ptr<const uint8_t>(), in_proj_qkv.w1.ptr<const uint8_t>(), qkv.ptr<half>(), nq, in_proj_qkv.alpha };
+	p.seg[1] = { in_proj_z.w0.ptr<const uint8_t>(), in_proj_z.w1.ptr<const uint8_t>(), z.ptr<half>(), nz, in_proj_z.alpha };
+	p.count = 2;
+	const half* x = norm_hidden.ptr<const half>();
+	const GatesTail tail{ x, in_proj_a.ptr<const half>(), in_proj_b.ptr<const half>(), A_log.ptr<const half>(), dt_bias.ptr<const half>(), gate_out.ptr<float>(),
+		beta_out.ptr<float>(), num_v_heads, hidden_size, rows };
+	const int blocks = ( nq + nz ) / 32 + num_v_heads * ( ( rows + 1 ) / 2 );
+	if ( rows <= 8 ) skinny_nvfp4_multi<16, 2, 1><<<blocks, 512, 0, stream>>>( p, x, hidden_size, rows, tail );
+	else skinny_nvfp4_multi<16, 2, 2><<<blocks, 512, 0, stream>>>( p, x, hidden_size, rows, tail );
+	return true;
+#endif
 }
 
 size_t GDN::rows_journal_row_bytes( int num_k_heads, int num_v_heads, int head_dim ) {

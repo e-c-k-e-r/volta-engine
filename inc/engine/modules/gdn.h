@@ -5,6 +5,10 @@
 #include "engine/core/batch.h"
 #include "engine/backend/types.h"
 
+namespace pod {
+struct LinearWeight;
+}
+
 namespace engine::modules {
 
 struct GDN {
@@ -308,6 +312,26 @@ struct GDN {
 		size_t journal_row_stride,
 		const pod::TensorView* gate,          // not null: [rows, v_heads] gate and beta from project_gates (the gate inputs and weights unread)
 		const pod::TensorView* beta,
+		backend::stream_t stream
+	);
+	// The input projections of decode / verify rows in one launch when qkv and z are NVFP4 projections of the normed input: the qkv and z
+	// tiles of the skinny NVFP4 kernel and the a / b gate projections (bit-identical to LinearNVFP4::forward of each and project_gates).
+	// False when it does not apply (other formats, backends or widths, above kRowsFusedMax rows): nothing launched
+	static bool in_proj_nvfp4(
+		const pod::TensorView& norm_hidden,   // [rows, hidden_size]
+		const pod::LinearWeight& in_proj_qkv,
+		pod::TensorView& qkv,
+		const pod::LinearWeight& in_proj_z,
+		pod::TensorView& z,
+		const pod::TensorView& in_proj_a,
+		const pod::TensorView& in_proj_b,
+		const pod::TensorView& A_log,
+		const pod::TensorView& dt_bias,
+		pod::TensorView& gate_out,            // [rows, num_v_heads] FP32
+		pod::TensorView& beta_out,
+		int num_v_heads,
+		int hidden_size,
+		int rows,
 		backend::stream_t stream
 	);
 	// Bytes of a journal row; rows_replay applies rows [first_row, first_row + nrows) of the journal to a slot's state in every linear layer
