@@ -60,6 +60,13 @@ struct CollectiveRing {
 	bool all_reduce_hc_collapse_norm( pod::TensorView& y, float* streams, float* post, float* comb, const float* fn, const float* base, const float* scale,
 		const backend::half_t* norm_w, backend::half_t* norm_out, float* inv_rms, float* mix_logits, float* pre, int sinkhorn_iters, float hc_eps, float norm_eps,
 		float norm_bias, backend::stream_t stream = nullptr );
+	// DeepSeek-V4.1 decode at tp 4 (hidden 5120, up to pod::MAX_BATCH rows): all_reduce_hc_apply, then the next sublayer's
+	// HyperConnection::collapse_lagged_norm over the new streams (its fn, base, scale and norm weight, the input collapsed with pre_in, the new pre
+	// into pre; post and comb become the next site's, post scaled by post_scale), in one kernel and bit-identical to the pair. Returns false
+	// (nothing launched) when the shape or the configuration does not fit.
+	bool all_reduce_hc_lagged_norm( pod::TensorView& y, float* streams, float* post, float* comb, const float* fn, const float* base, const float* scale,
+		const float* pre_in, const backend::half_t* norm_w, backend::half_t* norm_out, float* inv_rms, float* mix_logits, float* pre, int sinkhorn_iters,
+		float hc_eps, float norm_eps, float post_scale, backend::stream_t stream = nullptr );
 
 	void all_reduce_gated_norm(
 		pod::TensorView& y,

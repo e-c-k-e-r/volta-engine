@@ -235,7 +235,11 @@ private:
 	SteerHost steer_;
 	void trace( int tag, int m, backend::stream_t stream );
 	void trace_tensor( int tag, const pod::TensorView& t, int m, int cols, backend::stream_t stream );   // debug: <trace_layers>.t
-	void reduce_update( pod::TensorView& y, int m, backend::stream_t stream, int trace_tag = -1 );   // all-reduce + mHC post-step
+	// all-reduce + mHC post-step; with `next` (the sublayer whose hc_input follows) also that sublayer's mixes and input in the same kernel when the
+	// shape allows (CollectiveRing::all_reduce_hc_lagged_norm); the hc_input that follows then returns at once (its caller still flips pre_cur_)
+	struct HcNext { const pod::TensorView* fn; const pod::TensorView* base; const pod::TensorView* scale; const pod::TensorView* norm; };
+	void reduce_update( pod::TensorView& y, int m, backend::stream_t stream, int trace_tag = -1, const HcNext* next = nullptr );
+	bool hc_input_done_ = false;   // the next hc_input ran inside reduce_update's kernel
 	void hc_input( const pod::TensorView& fn, const pod::TensorView& base, const pod::TensorView& scale, pod::TensorView& pre_view, const pod::TensorView& norm, float eps,
 		int m, backend::stream_t stream );   // mHC mixes + the lagged-pre input norm
 

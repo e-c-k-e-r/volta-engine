@@ -2473,6 +2473,10 @@ void DeepseekV41Pipeline::shift_rows( int k ) {
 void DeepseekV41Pipeline::hc_input( const pod::TensorView& fn, const pod::TensorView& base, const pod::TensorView& scale, pod::TensorView& pre_view,
 	const pod::TensorView& norm, float eps, int m, backend::stream_t stream ) {
 	const int H = config_.hidden_size;
+	if ( hc_input_done_ ) {   // the reduce_update before ran it
+		hc_input_done_ = false;
+		return;
+	}
 	if ( engine::modules::HyperConnection::collapse_lagged_norm( streams_.ptr<const float>(), fn.ptr<const float>(), base.ptr<const float>(), scale.ptr<const float>(),
 		pre_[pre_cur_], norm.ptr<const backend::half_t>(), norm_x_.ptr<backend::half_t>(), mhc_post_.ptr<float>(), mhc_comb_.ptr<float>(), mhc_inv_rms_.ptr<float>(),
 		mhc_mix_.ptr<float>(), pre_view.ptr<float>(), H, config_.hc_sinkhorn_iters, config_.hc_eps, eps, kOutScale, stream, m ) )
@@ -2609,7 +2613,8 @@ void DeepseekV41Pipeline::attention( int layer, DeepseekV41LayerWeights& lw, int
 	lin_fwd( woa_cat_, lw.wo_b, attn_out_, fp8_scratch_, stream );
 	if ( lora_ ) lora_site( lora_->wo_b, woa_cat_, attn_out_, m, stream );
 	trace_tensor( 7000 + layer, o_g_, m, gl_ * DSV4::GROUP_HEADS * DSV4::HD, stream );
-	reduce_update( attn_out_, m, stream, 2000 + layer );
+	const HcNext ffn_hc = { &lw.hc_ffn_fn, &lw.hc_ffn_base, &lw.hc_ffn_scale, &lw.ffn_norm };
+	reduce_update( attn_out_, m, stream, 2000 + layer, &ffn_hc );
 }
 
 void DeepseekV41Pipeline::ffn( int layer, DeepseekV41LayerWeights& lw, int m, backend::stream_t stream ) {
@@ -2628,7 +2633,13 @@ void DeepseekV41Pipeline::ffn( int layer, DeepseekV41LayerWeights& lw, int m, ba
 		ffn_experts( lw, m, stream );
 		ffn_back( lw, m, stream );
 	}
-	reduce_update( moe_out_, m, stream, 5000 + layer );
+	// the next layer's attention pre-step when nothing runs on the streams in between (no Engram there, no steering) and the layer loop goes on
+	// plainly (no looped core, no truncation step)
+	const bool plain_next = layer + 1 < config_.num_layers && &lw == &layers_[layer] && layers_[layer + 1].engram < 0 && !steer_.on() && !loop_.on &&
+		!( layer + 1 == trunc_layer_ && trunc_k0_ > 0 );
+	const HcNext attn_hc = plain_next ? HcNext{ &layers_[layer + 1].hc_attn_fn, &layers_[layer + 1].hc_attn_base, &layers_[layer + 1].hc_attn_scale,
+		&layers_[layer + 1].attn_norm } : HcNext{};
+	reduce_update( moe_out_, m, stream, 5000 + layer, plain_next ? &attn_hc : nullptr );
 }
 
 bool DeepseekV41Pipeline::moe_fused( const DeepseekV41LayerWeights& lw, int m ) const {
@@ -2838,10 +2849,16 @@ void DeepseekV41Pipeline::ffn_back( DeepseekV41LayerWeights& lw, int m, backend:
 // A sublayer output's all-reduce and the mHC post-step. Decode-sized rows take the one kernel that reduces y and applies the post-step
 // (all_reduce_hc_apply, bit for bit HyperConnection::update after the reduction; y is not written back), prefill chunks the two launches,
 // with the reduced output traced under trace_tag when trace_layers is on
-void DeepseekV41Pipeline::reduce_update( pod::TensorView& y, int m, backend::stream_t stream, int trace_tag ) {
+void DeepseekV41Pipeline::reduce_update( pod::TensorView& y, int m, backend::stream_t stream, int trace_tag, const HcNext* next ) {
 #if ENGINE_BACKEND_CUDA
 	if ( ring_ && m <= pod::MAX_BATCH && runtime::options().hc_fuse ) {
 		pod::TensorView v = pod::make_tensor_2d( y.data, y.dtype, m, config_.hidden_size );
+		if ( next != nullptr && ring_->all_reduce_hc_lagged_norm( v, streams_.ptr<float>(), mhc_post_.ptr<float>(), mhc_comb_.ptr<float>(), next->fn->ptr<const float>(),
+				next->base->ptr<const float>(), next->scale->ptr<const float>(), pre_[pre_cur_], next->norm->ptr<const backend::half_t>(), norm_x_.ptr<backend::half_t>(),
+				mhc_inv_rms_.ptr<float>(), mhc_mix_.ptr<float>(), pre_[pre_cur_ ^ 1], config_.hc_sinkhorn_iters, config_.hc_eps, config_.norm_eps, kOutScale, stream ) ) {
+			hc_input_done_ = true;
+			return;
+		}
 		ring_->all_reduce_hc_apply( v, streams_.ptr<float>(), mhc_post_.ptr<const float>(), mhc_comb_.ptr<const float>(), stream );
 		return;
 	}

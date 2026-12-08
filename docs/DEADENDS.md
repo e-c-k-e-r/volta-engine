@@ -205,6 +205,12 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
 * **The fused HC site prefetching the next sublayer's weights into L2** (the GDN input projections or q / k / v after the MoE, the router after
   attention; prefetch.global.L2 spread over the grid while the site waits): bench_decode 8 rows 7.068 -> 7.093 ms, 1 row 5.102 -> 5.088.
   The hook's own code cost the site ~0.07-0.1 ms a forward with the prefetch off (the site's code is fetched cold at every launch).
+* **DeepSeek-V4.1's fused HC site leaving the next site's comb (the Sinkhorn, one thread) to its own kernel on a side stream beside the
+  sublayer:** bench_decode 8 rows 27.55 -> 28.12 ms (the Sinkhorn inside the site; site off 27.79), 1 row level. An nsys node trace shows
+  ~5 ms a forward of idle gaps from the per-site fork and join, more than the ~6 us a site the Sinkhorn costs on the site's path.
+* **Warming a fused site's tail code with a dummy pass in an idle warp while the site waits** (DeepSeek's finalize as one `__noinline__`
+  function, called once on stale partials before the exchange completes): the dummy pass took ~15 us, the real one got slower (8 -> 9.4 us,
+  the call's spills), 1 row 15.96 -> 16.70 ms.
 * **Qwen4-35B-A3B decode / verify QSA attention on the tensor-core prefill kernel** (one block a row and KV head, all counts): 1K context
   1 / 8 rows 5.90 / 8.72 -> 5.97 / 8.78 ms, 8K 6.01 / 9.10 -> 6.27 / 9.29 (see the Flash-Next entry above: the decode kernel's nsys time is
   the profiler's).

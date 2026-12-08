@@ -417,11 +417,15 @@ int main() {
 		std::printf( "    -> fused post-step PASS (bit-identical on all ranks).\n" );
 	}
 
-	// Test 4b: the whole GLM site in one kernel (all_reduce_hc_collapse_norm) against all_reduce_hc_apply + HyperConnection::collapse_norm: the
-	// streams, the normed row, the next site's post and comb, inv_rms, the mix logits and pre must be bit-identical on every rank
-	if ( R == 4 ) {
-		std::printf( "[*] Test 4b: AllReduce + post-step + next pre-step and norm in one kernel (GLM decode, hidden 4096)...\n" );
-		const int H = 4096, HC = 4, M = 24;
+	// Test 4b: the whole site in one kernel against all_reduce_hc_apply followed by the next sublayer's pre-step: GLM's (hidden 4096,
+	// all_reduce_hc_collapse_norm against HyperConnection::collapse_norm) and DeepSeek-V4.1's lagged form (hidden 5120, all_reduce_hc_lagged_norm
+	// against HyperConnection::collapse_lagged_norm: the input collapsed with the previous pre, post scaled). The streams, the normed row, the next
+	// site's post and comb, inv_rms, the mix logits and pre must be bit-identical on every rank
+	for ( int form = 0; form < 2 && R == 4; ++form ) {
+		const bool lagged = form == 1;
+		std::printf( "[*] Test 4b: AllReduce + post-step + next pre-step and norm in one kernel (%s decode, hidden %d)...\n", lagged ? "DeepSeek-V4.1" : "GLM", lagged ? 5120 : 4096 );
+		const int H = lagged ? 5120 : 4096, HC = 4, M = 24;
+		const float post_scale = 0.75f;
 		std::mt19937 rng( 7 );
 		std::normal_distribution<float> nd( 0.0f, 1.0f );
 		std::vector<float> h_fn( static_cast<size_t>( M ) * HC * H ), h_base( M ), h_scale( 3 );
@@ -437,6 +441,8 @@ int main() {
 			for ( auto& e : h_x ) e = nd( rng );
 			for ( auto& e : h_post ) e = 2.0f / ( 1.0f + std::exp( -nd( rng ) ) );
 			for ( auto& e : h_comb ) e = 0.25f + 0.1f * nd( rng );
+			std::vector<float> h_pin( static_cast<size_t>( rows4 ) * HC );
+			for ( auto& e : h_pin ) e = 1.0f / ( 1.0f + std::exp( -nd( rng ) ) );
 			for ( int d = 0; d < R; ++d ) {
 				h_y[d].resize( ny );
 				for ( auto& e : h_y[d] ) e = float_to_half( 0.5f * nd( rng ) );
@@ -458,6 +464,7 @@ int main() {
 					float* base = static_cast<float*>( up( h_base.data(), h_base.size() * 4 ) );
 					float* scale = static_cast<float*>( up( h_scale.data(), h_scale.size() * 4 ) );
 					half* nw = static_cast<half*>( up( h_nw.data(), h_nw.size() * 2 ) );
+					float* pin = static_cast<float*>( up( h_pin.data(), h_pin.size() * 4 ) );
 					void* bufs[2][7];
 					for ( int p = 0; p < 2; ++p ) {
 						bufs[p][0] = up( h_x.data(), nx * 4 );
@@ -468,10 +475,15 @@ int main() {
 						bufs[p][5] = up( nullptr, static_cast<size_t>( rows4 ) * HC * 4 );
 						bufs[p][6] = up( nullptr, ny * 2 );
 					}
-					const bool ok = rings[d].all_reduce_hc_collapse_norm( ty1, static_cast<float*>( bufs[0][0] ), static_cast<float*>( bufs[0][1] ), static_cast<float*>( bufs[0][2] ),
-						fn, base, scale, reinterpret_cast<const engine::backend::half_t*>( nw ), static_cast<engine::backend::half_t*>( bufs[0][6] ), static_cast<float*>( bufs[0][3] ),
-						static_cast<float*>( bufs[0][4] ), static_cast<float*>( bufs[0][5] ), 20, 1e-6f, 1e-5f, 0.0f, streams[d] );
-					ENGINE_ASSERT( ok, "Test 4b: all_reduce_hc_collapse_norm declined the GLM shape" );
+					using hf = engine::backend::half_t;
+					const bool ok = lagged
+						? rings[d].all_reduce_hc_lagged_norm( ty1, static_cast<float*>( bufs[0][0] ), static_cast<float*>( bufs[0][1] ), static_cast<float*>( bufs[0][2] ), fn, base,
+							scale, pin, reinterpret_cast<const hf*>( nw ), static_cast<hf*>( bufs[0][6] ), static_cast<float*>( bufs[0][3] ), static_cast<float*>( bufs[0][4] ),
+							static_cast<float*>( bufs[0][5] ), 20, 1e-6f, 1e-6f, post_scale, streams[d] )
+						: rings[d].all_reduce_hc_collapse_norm( ty1, static_cast<float*>( bufs[0][0] ), static_cast<float*>( bufs[0][1] ), static_cast<float*>( bufs[0][2] ), fn, base,
+							scale, reinterpret_cast<const hf*>( nw ), static_cast<hf*>( bufs[0][6] ), static_cast<float*>( bufs[0][3] ), static_cast<float*>( bufs[0][4] ),
+							static_cast<float*>( bufs[0][5] ), 20, 1e-6f, 1e-5f, 0.0f, streams[d] );
+					ENGINE_ASSERT( ok, "Test 4b: the fused site declined the shape" );
 					rings[d].all_reduce_hc_apply( ty2, static_cast<float*>( bufs[1][0] ), static_cast<const float*>( bufs[1][1] ), static_cast<const float*>( bufs[1][2] ), streams[d] );
 					pod::TensorView t_x = pod::make_tensor_2d( static_cast<float*>( bufs[1][0] ), pod::DType::FP32, rows4, HC * H );
 					pod::TensorView t_fn = pod::make_tensor_2d( fn, pod::DType::FP32, M, HC * H );
@@ -484,8 +496,12 @@ int main() {
 					pod::TensorView t_inv = pod::make_tensor_2d( bufs[1][3], pod::DType::FP32, rows4, 1 );
 					pod::TensorView t_mix = pod::make_tensor_2d( bufs[1][4], pod::DType::FP32, rows4, M );
 					pod::TensorView t_pre = pod::make_tensor_2d( bufs[1][5], pod::DType::FP32, rows4, HC );
-					ENGINE_ASSERT( engine::modules::HyperConnection::collapse_norm( t_x, t_fn, t_base, t_scale, t_nw, t_n, t_post, t_comb, t_inv, t_mix, t_pre, H, 20, 1e-6f, 1e-5f,
-						0.0f, streams[d], rows4 ), "Test 4b: collapse_norm declined the GLM shape" );
+					ENGINE_ASSERT( lagged
+						? engine::modules::HyperConnection::collapse_lagged_norm( static_cast<const float*>( bufs[1][0] ), fn, base, scale, pin, reinterpret_cast<const hf*>( nw ),
+							static_cast<hf*>( bufs[1][6] ), static_cast<float*>( bufs[1][1] ), static_cast<float*>( bufs[1][2] ), static_cast<float*>( bufs[1][3] ),
+							static_cast<float*>( bufs[1][4] ), static_cast<float*>( bufs[1][5] ), H, 20, 1e-6f, 1e-6f, post_scale, streams[d], rows4 )
+						: engine::modules::HyperConnection::collapse_norm( t_x, t_fn, t_base, t_scale, t_nw, t_n, t_post, t_comb, t_inv, t_mix, t_pre, H, 20, 1e-6f, 1e-5f,
+							0.0f, streams[d], rows4 ), "Test 4b: the module's pre-step declined the shape" );
 					CUDA_CHECK( cudaStreamSynchronize( streams[d] ) );
 					for ( int p = 0; p < 2; ++p ) {
 						Out& o = p == 0 ? fused[d] : split[d];
@@ -500,7 +516,7 @@ int main() {
 						CUDA_CHECK( cudaMemcpy( o.n.data(), bufs[p][6], ny * 2, cudaMemcpyDeviceToHost ) );
 						for ( void* b : bufs[p] ) (void) cudaFree( b );
 					}
-					(void) cudaFree( fn ); (void) cudaFree( base ); (void) cudaFree( scale ); (void) cudaFree( nw );
+					(void) cudaFree( fn ); (void) cudaFree( base ); (void) cudaFree( scale ); (void) cudaFree( nw ); (void) cudaFree( pin );
 				} );
 			}
 			for ( int d = 0; d < R; ++d ) workers[d].join();
@@ -522,7 +538,7 @@ int main() {
 				bad[4], bad[5], bad[6] ); std::fflush( stdout );
 			size_t any = 0;
 			for ( size_t v : bad ) any += v;
-			ENGINE_ASSERT( any == 0, "Fused mHC site is not bit-identical to all_reduce_hc_apply + collapse_norm" );
+			ENGINE_ASSERT( any == 0, "Fused mHC site is not bit-identical to all_reduce_hc_apply + the module's pre-step" );
 		}
 		std::printf( "    -> fused mHC site PASS (bit-identical on all ranks).\n" );
 	}

@@ -170,9 +170,14 @@ void CollectiveRing::all_reduce_hc_apply( pod::TensorView& y, float* streams, co
 	modules::HyperConnection::update( streams, streams, y.ptr<const backend::half_t>(), post, comb, y.shape[1], stream, y.shape[0] );
 }
 
-// The fused mHC site is the NVLink path's kernel: here the post-step and the collapse stay two calls
+// The fused mHC sites are the NVLink path's kernels: here the post-step and the collapse stay two calls
 bool CollectiveRing::all_reduce_hc_collapse_norm( pod::TensorView&, float*, float*, float*, const float*, const float*, const float*, const backend::half_t*,
 	backend::half_t*, float*, float*, float*, int, float, float, float, backend::stream_t ) {
+	return false;
+}
+
+bool CollectiveRing::all_reduce_hc_lagged_norm( pod::TensorView&, float*, float*, float*, const float*, const float*, const float*, const float*,
+	const backend::half_t*, backend::half_t*, float*, float*, float*, int, float, float, float, backend::stream_t ) {
 	return false;
 }
 

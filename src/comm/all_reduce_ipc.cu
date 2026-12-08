@@ -1732,7 +1732,7 @@ void all_reduce_hc_apply_ll_kernel(
 // pre), beside the rows' warps. The site runs once a launch and is fetched cold, so its code is kept small (one copy of the mix sums,
 // 2680 instructions with both passes over 16 rows: the first form, a warp a row throughout, took 4528 and gained half as much).
 static constexpr int kHcmHidden = 4096, kHcmMix = 24, kHcmThreads = 288;
-__device__ float g_hcm_part[pod::MAX_BATCH * ( kHcmMix + 1 ) * 128];   // [row][mix][chunk (64)][half (2)]
+__device__ float g_hcm_part[pod::MAX_BATCH * ( kHcmMix + 1 ) * 128];   // [row][mix][chunk (64, DeepSeek 40)][half (2)]
 __device__ __align__( 16 ) half g_hcm_col[pod::MAX_BATCH * kHcmHidden];   // the collapsed rows, fp16 as the norm reads them
 
 // hcx_grid_barrier over the block's first 256 threads (named barrier 1), warp 8 running on
@@ -1755,19 +1755,20 @@ __device__ __forceinline__ void hcm_grid_barrier_rows( uint32_t* local_flags, in
 	asm volatile( "bar.sync 1, 256;" ::: "memory" );
 }
 
-// Mix m of row r from the half-chunk partials, in hc_mix_finalize_body's order: a chunk is ( 0 + half 0 ) + half 1, warp w of the finalize sums
-// the chunks w, w + 8, .., and the mix is the warps' sums in order
+// Mix m of row r from the half-chunk partials ([row][mix][chunk (NCH)][half (2)]), in hc_mix_finalize_body's order: a chunk is ( 0 + half 0 ) + half 1,
+// warp w of the finalize sums the chunks w, w + 8, .., and the mix is the warps' sums in order
+template <int NCH>
 __device__ __forceinline__ float hcm_mix( int r, int m ) {
-	const float4* p = reinterpret_cast<const float4*>( g_hcm_part + ( static_cast<size_t>( r ) * ( kHcmMix + 1 ) + m ) * 128 );
-	float4 v[32];
+	const float4* p = reinterpret_cast<const float4*>( g_hcm_part + ( static_cast<size_t>( r ) * ( kHcmMix + 1 ) + m ) * 2 * NCH );
+	float4 v[NCH / 2];
 	#pragma unroll
-	for ( int j = 0; j < 32; ++j ) v[j] = __ldcg( p + j );
+	for ( int j = 0; j < NCH / 2; ++j ) v[j] = __ldcg( p + j );
 	float mix = 0.0f;
 	#pragma unroll
 	for ( int w = 0; w < 8; ++w ) {
 		float s = 0.0f;
 		#pragma unroll
-		for ( int j = 0; j < 8; ++j ) {
+		for ( int j = 0; w + 8 * j < NCH; ++j ) {
 			const float4 q = v[( w + 8 * j ) >> 1];
 			s += ( w & 1 ) ? ( 0.0f + q.z ) + q.w : ( 0.0f + q.x ) + q.y;
 		}
@@ -1942,7 +1943,7 @@ void hcm_site_kernel( int rank, const void* __restrict__ p0, const void* __restr
 	for ( int k = 0; k < ntask; ++k ) {
 		const int r = row_warp ? warp + 8 * k : b;
 		if ( r >= rows ) break;
-		const float mix = lane <= ( row_warp ? HC : M ) ? hcm_mix( r, row_warp && lane == HC ? M : lane ) : 0.0f;
+		const float mix = lane <= ( row_warp ? HC : M ) ? hcm_mix<64>( r, row_warp && lane == HC ? M : lane ) : 0.0f;
 		const float rmr = rsqrtf( __shfl_sync( 0xffffffffu, mix, row_warp ? HC : M ) / static_cast<float>( row_len ) + rms_eps );
 		const float pl = lane < HC ? engine::math::sigmoid( fmaf( mix * rmr, scale[0], base[lane] ) ) + hc_eps : 0.0f;
 		if ( !row_warp ) {
@@ -2014,6 +2015,253 @@ void hcm_site_kernel( int rank, const void* __restrict__ p0, const void* __restr
 		*reinterpret_cast<uint2*>( norm_out + static_cast<size_t>( r ) * D + d ) = *reinterpret_cast<const uint2*>( oh );
 		__syncwarp();
 	}
+}
+
+// ---- Fused mHC site for DeepSeek-V4.1 decode and verify rows (tp 4, hidden 5120) ----
+// The lagged form of the site above: the all-reduce and the post-step, then the next sublayer's mixes (its post, comb, inv_rms, mix logits and
+// new pre) and its input, the RMSNorm of the new streams collapsed with the previous sublayer's pre (pre_in), as HyperConnection::
+// collapse_lagged_norm computes them, bit for bit. hc_lagged_norm_kernel's chunks are 512 wide and its thread t sums the columns 4 t and
+// 256 + 4 t of a chunk, so a block takes the 128-wide slices 128 h and 256 + 128 h of chunk c (lane j the columns 4 j of both): column set
+// cs = b % 20 (c = cs / 2, h = cs % 2), and the two blocks of a set split the partials by streams (b / 20: streams 0-1 or 2-3). Both reduce
+// the rows; the first sends them, writes the collapsed rows and, after the grid barrier (the other block reads the old streams), the new
+// streams. The collapse needs no mix of this site: the rows' warps write the collapsed rows (fp32) with the new streams, and one grid barrier
+// hands the partials and the rows over. Then block r takes row r: warps 0-7 its norm (the rms_norm thread order: thread t the elements
+// t + 256 k in order, the block's sum), warp 8 its mixes and the next site's outputs. The mixing matrix (48 KB of a block) is prefetched into
+// L2 once this rank's rows are sent and read into registers after the exchange.
+static constexpr int kHclHidden = 5120, kHclChunks = 40, kHclSets = kHclHidden / 256;
+__device__ __align__( 16 ) float g_hcl_col[pod::MAX_BATCH * kHclHidden];   // the rows collapsed with pre_in
+
+template <int NR>
+__global__ __launch_bounds__( kHcmThreads, 1 )
+void hcl_site_kernel( int rank, const void* __restrict__ p0, const void* __restrict__ p1, const void* __restrict__ p2, const void* __restrict__ p3,
+	uint32_t* __restrict__ f0, uint32_t* __restrict__ f1, uint32_t* __restrict__ f2, uint32_t* __restrict__ f3, const half* __restrict__ y,
+	float* __restrict__ x, float* post, float* comb, const float* __restrict__ fn, const float* __restrict__ base, const float* __restrict__ scale,
+	const float* __restrict__ pre_in, const half* __restrict__ norm_w, half* __restrict__ norm_out, float* __restrict__ inv_rms_buf,
+	float* __restrict__ mix_logits_buf, float* __restrict__ pre_buf, int rows, int sinkhorn_iters, float rms_eps, float hc_eps, float norm_eps,
+	float post_scale ) {
+	constexpr int D = kHclHidden, HC = 4, M = kHcmMix, K = ( pod::MAX_BATCH + 7 ) / 8, row_len = HC * D, h4 = D / 4, NCH = kHclChunks;
+	const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, b = blockIdx.x, cs = b % kHclSets, gh = b / kHclSets, c = cs >> 1, ch = cs & 1;
+	const int da = 512 * c + 128 * ch + lane * 4;   // the lane's columns: da .. da + 3 and da + 256 ..
+	const bool row_warp = warp < 8, lead = gh == 0;
+	const void* peer_slots[4] = { p0, p1, p2, p3 };
+	uint32_t* const my_flags = rank == 0 ? f0 : rank == 1 ? f1 : rank == 2 ? f2 : f3;
+	const uint32_t seq = ar_next_seq( my_flags ), stage = seq & 3;
+	const uint8_t* own_slots = static_cast<const uint8_t*>( rank == 0 ? p0 : rank == 1 ? p1 : rank == 2 ? p2 : p3 );
+	auto own_line = [&]( int q ) { return reinterpret_cast<const uint4*>( own_slots + ( (size_t) stage * 4 + q ) * IPC_SLOT_BYTES ); };
+	extern __shared__ float4 s_dyn4[];   // the new streams of this block's columns [row][HC][slice (2)][32]
+	__shared__ float s_mix[32];
+	__shared__ float s_ss[8];
+
+	// this rank's y to every peer first (the lead blocks), then the block's fn slices into L2 (24 mixes x 2 streams x 2 slices of 512 bytes,
+	// 4 lines each), the peers' lines, the streams, post, comb and pre_in
+	uint2 mine[K][2];
+	#pragma unroll
+	for ( int k = 0; k < K; ++k ) {
+		const int r = warp + 8 * k;
+		if ( row_warp && r < rows ) {
+			#pragma unroll
+			for ( int sl = 0; sl < 2; ++sl ) {
+				const int d = da + 256 * sl;
+				mine[k][sl] = *reinterpret_cast<const uint2*>( y + static_cast<size_t>( r ) * D + d );
+				if ( !lead ) continue;
+				#pragma unroll
+				for ( int p = 0; p < NR; ++p ) {
+					if ( p == rank ) continue;
+					uint4* dst = reinterpret_cast<uint4*>( static_cast<uint8_t*>( const_cast<void*>( peer_slots[p] ) ) + ( (size_t) stage * 4 + rank ) * IPC_SLOT_BYTES );
+					ll_store( dst + static_cast<size_t>( r ) * h4 + d / 4, mine[k][sl].x, mine[k][sl].y, seq );
+				}
+			}
+		}
+	}
+	for ( int i = tid; i < M * 2 * 2 * 4; i += kHcmThreads ) {
+		const int m = i >> 4, g = 2 * gh + ( ( i >> 3 ) & 1 ), sl = ( i >> 2 ) & 1, q = i & 3;
+		asm volatile( "prefetch.global.L2 [%0];" :: "l"( fn + static_cast<size_t>( m ) * row_len + g * D + 512 * c + 128 * ch + 256 * sl + 32 * q ) );
+	}
+	uint4 lv[K][NR][2];   // [k][offset][slice]: the lines of rank ( rank + offset ) % NR
+	float4 xv[K][HC][2];
+	float post_r[K][HC], comb_r[K][HC][HC], pin[K][HC];
+	#pragma unroll
+	for ( int k = 0; k < K; ++k ) {
+		const int r = warp + 8 * k;
+		#pragma unroll
+		for ( int o = 0; o < NR; ++o ) lv[k][o][0] = lv[k][o][1] = make_uint4( 0, seq, 0, seq );
+		if ( !row_warp || r >= rows ) continue;
+		#pragma unroll
+		for ( int o = 1; o < NR; ++o ) {
+			#pragma unroll
+			for ( int sl = 0; sl < 2; ++sl ) lv[k][o][sl] = hcx_ll_read( own_line( ( rank + o ) % NR ) + static_cast<size_t>( r ) * h4 + ( da + 256 * sl ) / 4 );
+		}
+		#pragma unroll
+		for ( int g = 0; g < HC; ++g ) {
+			#pragma unroll
+			for ( int sl = 0; sl < 2; ++sl ) xv[k][g][sl] = *reinterpret_cast<const float4*>( x + ( static_cast<size_t>( r ) * HC + g ) * D + da + 256 * sl );
+		}
+		#pragma unroll
+		for ( int h = 0; h < HC; ++h ) {
+			post_r[k][h] = post[static_cast<size_t>( r ) * HC + h];
+			pin[k][h] = pre_in[static_cast<size_t>( r ) * HC + h];
+			#pragma unroll
+			for ( int g = 0; g < HC; ++g ) comb_r[k][h][g] = comb[( static_cast<size_t>( r ) * HC + h ) * HC + g];
+		}
+	}
+	bool ready = true;
+	#pragma unroll
+	for ( int k = 0; k < K; ++k ) {
+		#pragma unroll
+		for ( int o = 1; o < NR; ++o ) ready = ready && lv[k][o][0].y == seq && lv[k][o][0].w == seq && lv[k][o][1].y == seq && lv[k][o][1].w == seq;
+	}
+	if ( !__syncthreads_and( ready ) ) {
+		if ( tid < NR && tid != rank ) hcx_probe( own_line( tid ) + static_cast<size_t>( rows - 1 ) * h4 + ( da - lane * 4 + 256 + 124 ) / 4, seq );
+		__syncthreads();
+		#pragma unroll
+		for ( int k = 0; k < K; ++k ) {
+			const int r = warp + 8 * k;
+			if ( !row_warp || r >= rows ) continue;
+			for ( ;; ) {
+				bool all = true;
+				#pragma unroll
+				for ( int o = 1; o < NR; ++o ) {
+					#pragma unroll
+					for ( int sl = 0; sl < 2; ++sl ) {
+						if ( lv[k][o][sl].y != seq || lv[k][o][sl].w != seq ) {
+							lv[k][o][sl] = hcx_ll_read( own_line( ( rank + o ) % NR ) + static_cast<size_t>( r ) * h4 + ( da + 256 * sl ) / 4 );
+							all = all && lv[k][o][sl].y == seq && lv[k][o][sl].w == seq;
+						}
+					}
+				}
+				if ( all ) break;
+				__nanosleep( 200 );
+			}
+		}
+	}
+	// the sums (own row first, then the peers in rank order from this one) rounded to fp16, the post-step (all_reduce_hc_apply_ll_kernel's), and the
+	// rows collapsed with pre_in as hc_lagged_norm_kernel's norm block computes them (the lead blocks write the collapsed rows; the new streams go
+	// to global memory only after the grid barrier, as the other block of the set reads the old ones)
+	float4* s_x = s_dyn4;
+	#pragma unroll
+	for ( int k = 0; k < K; ++k ) {
+		const int r = warp + 8 * k;
+		if ( !row_warp || r >= rows ) continue;
+		float4 xn[HC][2];
+		#pragma unroll
+		for ( int sl = 0; sl < 2; ++sl ) {
+			const half* own = reinterpret_cast<const half*>( &mine[k][sl] );
+			float yk[4];
+			#pragma unroll
+			for ( int q = 0; q < 4; ++q ) {
+				float sum = __half2float( own[q] );
+				#pragma unroll
+				for ( int o = 1; o < NR; ++o ) {
+					const uint2 v = make_uint2( lv[k][o][sl].x, lv[k][o][sl].z );
+					sum += __half2float( reinterpret_cast<const half*>( &v )[q] );
+				}
+				yk[q] = __half2float( __float2half_rn( sum ) );
+			}
+			const float xg[4][4] = { { xv[k][0][sl].x, xv[k][0][sl].y, xv[k][0][sl].z, xv[k][0][sl].w }, { xv[k][1][sl].x, xv[k][1][sl].y, xv[k][1][sl].z, xv[k][1][sl].w },
+				{ xv[k][2][sl].x, xv[k][2][sl].y, xv[k][2][sl].z, xv[k][2][sl].w }, { xv[k][3][sl].x, xv[k][3][sl].y, xv[k][3][sl].z, xv[k][3][sl].w } };
+			#pragma unroll
+			for ( int h = 0; h < HC; ++h ) {
+				float o[4];
+				#pragma unroll
+				for ( int q = 0; q < 4; ++q ) {
+					o[q] = post_r[k][h] * yk[q];
+					#pragma unroll
+					for ( int g = 0; g < HC; ++g ) o[q] = fmaf( comb_r[k][g][h], xg[g][q], o[q] );
+				}
+				xn[h][sl] = make_float4( o[0], o[1], o[2], o[3] );
+				s_x[( ( r * HC + h ) * 2 + sl ) * 32 + lane] = xn[h][sl];
+			}
+			if ( !lead ) continue;
+			const float p0 = pin[k][0], p1 = pin[k][1], p2 = pin[k][2], p3 = pin[k][3];
+			float4 cv;
+			cv.x = p0 * xn[0][sl].x + p1 * xn[1][sl].x + p2 * xn[2][sl].x + p3 * xn[3][sl].x;
+			cv.y = p0 * xn[0][sl].y + p1 * xn[1][sl].y + p2 * xn[2][sl].y + p3 * xn[3][sl].y;
+			cv.z = p0 * xn[0][sl].z + p1 * xn[1][sl].z + p2 * xn[2][sl].z + p3 * xn[3][sl].z;
+			cv.w = p0 * xn[0][sl].w + p1 * xn[1][sl].w + p2 * xn[2][sl].w + p3 * xn[3][sl].w;
+			*reinterpret_cast<float4*>( g_hcl_col + static_cast<size_t>( r ) * D + da + 256 * sl ) = cv;
+		}
+	}
+	ar_retire_n( my_flags, seq, gridDim.x );   // (its barrier also hands the streams to the block)
+
+	// the partials of the block's two streams: lane j's value of a mix as hc_mix_partials_split_body's thread computes it over its two columns,
+	// summed over the 32 lanes in that warp's shuffle tree; warp w the mixes 3 w .. 3 w + 2 of every row (warp 0 also the sum of squares)
+	if ( row_warp ) {
+		float4 wf[3][2][2];
+		#pragma unroll
+		for ( int i = 0; i < 3; ++i ) {
+			#pragma unroll
+			for ( int gl = 0; gl < 2; ++gl ) {
+				#pragma unroll
+				for ( int sl = 0; sl < 2; ++sl ) wf[i][gl][sl] = __ldg( reinterpret_cast<const float4*>( fn + static_cast<size_t>( 3 * warp + i ) * row_len + ( 2 * gh + gl ) * D + da + 256 * sl ) );
+			}
+		}
+		const int wr = hcx_halved_base<8, 16>( lane ), wg = 2 * gh + ( wr >> 2 ), wi = wr & 3;
+		const int wm = wi < 3 ? 3 * warp + wi : ( warp == 0 ? M : -1 );
+		#pragma unroll 1
+		for ( int r = 0; r < rows; ++r ) {
+			float v[8];
+			#pragma unroll
+			for ( int gl = 0; gl < 2; ++gl ) {
+				const float4 sa = s_x[( ( r * HC + 2 * gh + gl ) * 2 + 0 ) * 32 + lane], sb = s_x[( ( r * HC + 2 * gh + gl ) * 2 + 1 ) * 32 + lane];
+				#pragma unroll
+				for ( int i = 0; i < 3; ++i ) {
+					const float4 wa = wf[i][gl][0], wb = wf[i][gl][1];
+					v[gl * 4 + i] = ( 0.0f + fmaf( sa.x, wa.x, fmaf( sa.y, wa.y, fmaf( sa.z, wa.z, sa.w * wa.w ) ) ) ) + fmaf( sb.x, wb.x, fmaf( sb.y, wb.y, fmaf( sb.z, wb.z, sb.w * wb.w ) ) );
+				}
+				float q = 0.0f;
+				if ( warp == 0 ) {
+					q = fmaf( sa.x, sa.x, q ); q = fmaf( sa.y, sa.y, q ); q = fmaf( sa.z, sa.z, q ); q = fmaf( sa.w, sa.w, q );
+					q = fmaf( sb.x, sb.x, q ); q = fmaf( sb.y, sb.y, q ); q = fmaf( sb.z, sb.z, q ); q = fmaf( sb.w, sb.w, q );
+				}
+				v[gl * 4 + 3] = q;
+			}
+			hcx_halve<8, 16>( v, lane );
+			if ( ( lane & 3 ) == 0 && wm >= 0 ) g_hcm_part[( ( static_cast<size_t>( r ) * ( M + 1 ) + wm ) * NCH + wg * ( NCH / HC ) + c ) * 2 + ch] = v[0];
+		}
+	}
+	hcx_grid_barrier( my_flags, HCX_BAR );
+	if ( lead && row_warp ) {   // the new streams
+		for ( int i = tid; i < rows * HC * 2 * 32; i += 256 ) {
+			const int l = i & 31, sl = ( i >> 5 ) & 1, rh = i >> 6;
+			*reinterpret_cast<float4*>( x + static_cast<size_t>( rh ) * D + 512 * c + 128 * ch + 4 * l + 256 * sl ) = s_x[i];
+		}
+	}
+	if ( b >= rows ) return;
+	const int r = b;
+
+	if ( !row_warp ) {
+		// warp 8: row r's mixes and the next site's post, comb, inv_rms, mix logits and pre (hc_mix_finalize_body's, post then scaled by post_scale)
+		const float mix = lane <= M ? hcm_mix<NCH>( r, lane ) : 0.0f;
+		s_mix[lane] = mix;
+		__syncwarp();
+		const float rmr = rsqrtf( s_mix[M] / static_cast<float>( row_len ) + rms_eps );
+		if ( lane == 0 ) inv_rms_buf[r] = rmr;
+		if ( lane < M ) mix_logits_buf[r * M + lane] = mix;
+		if ( lane < HC ) {
+			if ( pre_buf != nullptr ) pre_buf[r * HC + lane] = engine::math::sigmoid( fmaf( mix * rmr, scale[0], base[lane] ) ) + hc_eps;
+			post[r * HC + lane] = 2.0f * engine::math::sigmoid( fmaf( s_mix[HC + lane] * rmr, scale[1], base[HC + lane] ) ) * post_scale;
+		}
+		if ( lane == 0 ) engine::mhc::sinkhorn_row<HC>( s_mix + 2 * HC, rmr, scale[2], base + 2 * HC, hc_eps, sinkhorn_iters, comb + static_cast<size_t>( r ) * HC * HC );
+		return;
+	}
+	// warps 0-7: row r's norm, thread t the elements t + 256 k
+	constexpr int PER = D / 256;
+	float cv[PER], wv[PER];
+	#pragma unroll
+	for ( int k = 0; k < PER; ++k ) {
+		cv[k] = __ldcg( g_hcl_col + static_cast<size_t>( r ) * D + tid + 256 * k );
+		wv[k] = __half2float( norm_w[tid + 256 * k] );
+	}
+	float ss = 0.0f;
+	#pragma unroll
+	for ( int k = 0; k < PER; ++k ) ss += cv[k] * cv[k];
+	ss = engine::math::warp_sum( ss );
+	if ( lane == 0 ) s_ss[warp] = ss;
+	asm volatile( "bar.sync 1, 256;" ::: "memory" );
+	ss = engine::math::warp_sum( lane < 8 ? s_ss[lane] : 0.0f );
+	const float inv = rsqrtf( ss / D + norm_eps );
+	#pragma unroll
+	for ( int k = 0; k < PER; ++k ) norm_out[static_cast<size_t>( r ) * D + tid + 256 * k] = __float2half_rn( cv[k] * inv * wv[k] );
 }
 
 // Decode-sized rows take the LL exchange (its lines need twice the data's bytes of a slot)
@@ -2282,6 +2530,31 @@ bool CollectiveRing::all_reduce_hc_collapse_norm( pod::TensorView& y, float* str
 		static_cast<uint32_t*>( sync_flags[0] ), static_cast<uint32_t*>( sync_flags[1] ), static_cast<uint32_t*>( sync_flags[2] ), static_cast<uint32_t*>( sync_flags[3] ),
 		y.ptr<const half>(), streams, post, comb, fn, base, scale, reinterpret_cast<const half*>( norm_w ), reinterpret_cast<half*>( norm_out ), inv_rms, mix_logits,
 		pre, rows, sinkhorn_iters, 1e-5f, hc_eps, norm_eps, norm_bias );
+	return true;
+#else
+	return false;
+#endif
+}
+
+bool CollectiveRing::all_reduce_hc_lagged_norm( pod::TensorView& y, float* streams, float* post, float* comb, const float* fn, const float* base,
+	const float* scale, const float* pre_in, const backend::half_t* norm_w, backend::half_t* norm_out, float* inv_rms, float* mix_logits, float* pre,
+	int sinkhorn_iters, float hc_eps, float norm_eps, float post_scale, cudaStream_t stream ) {
+#if AR_LL
+	static const bool on = runtime::options().hc_site;
+	const int rows = y.shape[0], hidden_size = y.shape[1];
+	if ( !on || nranks != 4 || hidden_size != kHclHidden || rows < 1 || rows > pod::MAX_BATCH || !ll_rows( rows, hidden_size ) ) return false;
+	const size_t smem = static_cast<size_t>( pod::MAX_BATCH ) * 4 * 2 * 32 * sizeof( float4 );   // the new streams of a block's columns
+	static bool attr[16] = {};
+	int dev = 0;
+	cudaGetDevice( &dev );
+	if ( !attr[dev & 15] ) {
+		cudaFuncSetAttribute( hcl_site_kernel<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>( smem ) );
+		attr[dev & 15] = true;
+	}
+	hcl_site_kernel<4><<<2 * kHclSets, kHcmThreads, smem, stream>>>( rank, peer_ptrs[0], peer_ptrs[1], peer_ptrs[2], peer_ptrs[3],
+		static_cast<uint32_t*>( sync_flags[0] ), static_cast<uint32_t*>( sync_flags[1] ), static_cast<uint32_t*>( sync_flags[2] ), static_cast<uint32_t*>( sync_flags[3] ),
+		y.ptr<const half>(), streams, post, comb, fn, base, scale, pre_in, reinterpret_cast<const half*>( norm_w ), reinterpret_cast<half*>( norm_out ), inv_rms,
+		mix_logits, pre, rows, sinkhorn_iters, 1e-5f, hc_eps, norm_eps, post_scale );
 	return true;
 #else
 	return false;
