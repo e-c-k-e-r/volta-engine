@@ -170,8 +170,14 @@ bool run_case( engine::comm::CollectiveRing* rings, int hidden, int rank_total, 
 			std::memcmp( got_mixed[d].data(), got_mixed[0].data(), got_mixed[d].size() * sizeof( half ) ) == 0;
 	}
 	const bool ok = wx < 1e-5 && wp < 1e-4 && wm < 4e-3 * mmax && same && alone;
-	std::printf( "  hidden %d rank %d rows %d: streams max rel %.2g, post max abs %.2g, mixed max abs %.2g (|ref| max %.3g), ranks %s, last row alone %s  %s\n", hidden,
-		rank_total, rows, wx, wp, wm, mmax, same ? "bit-identical" : "DIFFER", alone ? "same" : "DIFFERS", ok ? "ok" : "FAIL" );
+	// FNV-1a over rank 0's streams, post and mixed (the inputs come from a fixed seed): equal hashes across builds = the same bits
+	unsigned long long bits = 1469598103934665603ull;
+	auto fnv = [&]( const void* p, size_t n ) { for ( size_t i = 0; i < n; ++i ) bits = ( bits ^ static_cast<const unsigned char*>( p )[i] ) * 1099511628211ull; };
+	fnv( got_x[0].data(), got_x[0].size() * sizeof( float ) );
+	fnv( got_post[0].data(), got_post[0].size() * sizeof( float ) );
+	fnv( got_mixed[0].data(), got_mixed[0].size() * sizeof( half ) );
+	std::printf( "  hidden %d rank %d rows %d: streams max rel %.2g, post max abs %.2g, mixed max abs %.2g (|ref| max %.3g), ranks %s, last row alone %s, bits %016llx  %s\n",
+		hidden, rank_total, rows, wx, wp, wm, mmax, same ? "bit-identical" : "DIFFER", alone ? "same" : "DIFFERS", bits, ok ? "ok" : "FAIL" );
 	return ok;
 }
 
