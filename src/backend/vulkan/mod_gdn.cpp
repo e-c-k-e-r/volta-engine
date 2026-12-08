@@ -2,6 +2,7 @@
 // recurrence, gated norm) and the single-row conv / recurrence forms composed from the rows kernels. The KDA forms stay weak stubs (stubs_gdn.cpp).
 #include "mod_common.h"
 #include "engine/modules/gdn.h"
+#include "engine/backend/tiers.h"
 #include <cmath>
 
 namespace engine::modules {
@@ -172,6 +173,17 @@ void GDN::recurrent_step_chunked(
 	vki::launch( "gdn_chunk_prep", p, stream, num_v_heads, chunks );
 	vki::launch( "gdn_chunk_scan", p, stream, num_v_heads, 128 / 16 );
 	vki::launch( "gdn_chunk_out", p, stream, num_v_heads, chunks, 128 / 32 );
+}
+
+bool GDN::rows_fused_supported( int, int ) { return false; }
+void GDN::rows_fused( const pod::TensorView&, const pod::TensorView&, const pod::TensorView&, const pod::TensorView&, const pod::TensorView&, const pod::TensorView&,
+	float*, const pod::TensorView&, float*, const pod::TensorView&, const pod::TensorView&, pod::TensorView&, int, int, int, int, int, const pod::BatchRows*, size_t,
+	size_t, float*, size_t, float*, size_t, int, const int*, int*, unsigned char*, size_t, const pod::TensorView*, const pod::TensorView*, backend::stream_t ) {
+	ENGINE_UNSUPPORTED( "GDN::rows_fused" );
+}
+size_t GDN::rows_journal_row_bytes( int, int, int ) { return 0; }
+void GDN::rows_replay( float*, size_t, size_t, int, int, const unsigned char*, size_t, size_t, int, int, int, int, backend::stream_t ) {
+	ENGINE_UNSUPPORTED( "GDN::rows_replay" );
 }
 
 void GDN::gated_rmsnorm(

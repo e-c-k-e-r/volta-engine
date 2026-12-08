@@ -290,10 +290,17 @@ bool Qwen4ExpPipeline::init( int device_id, pod::MemoryArena& arena, engine::com
 	state_.slot_conv_floats = static_cast<size_t>( linear_layers ) * lin_channels_ * 3;
 	state_.conv_history = static_cast<float*>( engine::core::arena_alloc( arena, static_cast<size_t>( S ) * state_.slot_conv_floats * sizeof( float ) ) );
 	backend::memset_sync( state_.conv_history, 0, static_cast<size_t>( S ) * state_.slot_conv_floats * sizeof( float ) );
-	// Only with a speculator: nothing else commits a row's state
+	// Only with a speculator: nothing else commits a row's state. Where every verify forward runs the GDN rows in one launch (gdn_rows_fused, the
+	// blocks within its rows; not with MTP, whose runner commits only partial accepts) the verify leaves the state as it was and journals the rows
 	if ( speculation_ != Speculation::None ) {
 		verify_rows_ = MIN( MAX( runtime::options().spec_verify_rows, pod::MAX_BATCH ), pod::MAX_VERIFY );
-		state_.gdn_snap = static_cast<float*>( engine::core::arena_alloc( arena, static_cast<size_t>( verify_rows_ ) * state_.slot_gdn_floats * sizeof( float ) ) );
+		const bool journal = runtime::options().gdn_rows_fused && engine::modules::GDN::rows_fused_supported( config_.hidden_size, config_.linear_head_dim ) &&
+			verify_rows_ <= engine::modules::GDN::kRowsFusedMax && runtime::options().speculator != "mtp";
+		if ( journal ) {
+			state_.journal_row_stride = engine::modules::GDN::rows_journal_row_bytes( lin_k_heads_, lin_v_heads_, config_.linear_head_dim );
+			state_.gdn_journal = static_cast<unsigned char*>( engine::core::arena_alloc( arena, static_cast<size_t>( linear_layers ) * verify_rows_ * state_.journal_row_stride, 128 ) );
+		}
+		else state_.gdn_snap = static_cast<float*>( engine::core::arena_alloc( arena, static_cast<size_t>( verify_rows_ ) * state_.slot_gdn_floats * sizeof( float ) ) );
 		state_.conv_snap = static_cast<float*>( engine::core::arena_alloc( arena, static_cast<size_t>( verify_rows_ ) * state_.slot_conv_floats * sizeof( float ) ) );
 	}
 	state_.d_snap_on = static_cast<int*>( engine::core::arena_alloc( arena, sizeof( int ) ) );
@@ -479,6 +486,11 @@ bool Qwen4ExpPipeline::init( int device_id, pod::MemoryArena& arena, engine::com
 	{
 		const size_t chunk_bytes = engine::modules::GDN::recurrent_step_chunked_scratch_bytes( R, lin_k_heads_, lin_v_heads_ );
 		if ( chunk_bytes > 0 ) gdn_chunk_scratch_ = engine::core::arena_alloc( arena, chunk_bytes );
+	}
+	if ( runtime::options().gdn_rows_fused && engine::modules::GDN::rows_fused_supported( config_.hidden_size, config_.linear_head_dim ) ) {
+		const size_t bytes = static_cast<size_t>( lin_v_heads_ + lin_k_heads_ ) * sizeof( int );
+		gdn_counters_ = static_cast<int*>( engine::core::arena_alloc( arena, bytes ) );
+		backend::memset_sync( gdn_counters_, 0, bytes );
 	}
 	int z_shape[2] = { RW, lin_v_heads_ * config_.linear_head_dim };
 	z_buf_ = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, z_shape, 2 );
@@ -1566,11 +1578,14 @@ void Qwen4ExpPipeline::attention_forward( const Qwen4ExpLayerWeights& lw, int at
 void Qwen4ExpPipeline::gdn_forward( const Qwen4ExpLayerWeights& lw, int linear_idx, int m, backend::stream_t stream ) {
 	const int k_heads = lin_k_heads_, v_heads = lin_v_heads_, channels = lin_channels_;
 	// Decode rows: the z projection and the gate projections read only the normed input, so they run on the side stream beside the qkv projection, conv and
-	// l2 norm; the recurrent step waits for both. The trellis projections share one workspace per device, so only NVFP4 / FP16 weights overlap
+	// l2 norm; the recurrent step waits for both (with gdn_rows_fused the gate projections run on a second side stream, and the one launch of the conv, norms
+	// and recurrence waits for all three). The trellis projections share one workspace per device, so only NVFP4 / FP16 weights overlap
 	static const bool overlap_on = runtime::options().hessian_dir.empty();
 	const bool overlap = overlap_on && side_stream_ != nullptr && m <= pod::MAX_BATCH && !lw.in_proj_z.shares_workspace() && !lw.in_proj_qkv.shares_workspace();
 	backend::stream_t sk = overlap ? side_stream_ : stream;
 	if ( overlap ) backend::stream_fork( stream, sk );
+	// Decode / verify rows: gates, conv, norms, recurrence and gated norm in one launch after the projections (gdn_rows_fused)
+	const bool rows_fused = gdn_counters_ != nullptr && !seq_rows( m ) && m <= engine::modules::GDN::kRowsFusedMax;
 	// not overlapped (the trellis projections share a workspace): z and qkv of the normed input in one launch at decode rows
 	bool fused2 = false;
 	if ( !overlap && !lora_ ) {
@@ -1582,7 +1597,15 @@ void Qwen4ExpPipeline::gdn_forward( const Qwen4ExpLayerWeights& lw, int linear_i
 	if ( lora_ ) lora_site( lora_->z, mixed_.data, z_buf_.data, m, sk, true );
 	pod::TensorView gate_rows = pod::make_tensor_2d( gdn_gate_.ptr<float>(), pod::DType::FP32, m, v_heads );
 	pod::TensorView beta_rows = pod::make_tensor_2d( gdn_beta_.ptr<float>(), pod::DType::FP32, m, v_heads );
-	engine::modules::GDN::project_gates( mixed_, lora_ && lora_->in_a.data ? lora_->in_a : lw.in_proj_a, lora_ && lora_->in_b.data ? lora_->in_b : lw.in_proj_b, lw.A_log, lw.dt_bias, gate_rows, beta_rows, v_heads, config_.hidden_size, sk, m );
+	const pod::TensorView& in_a = lora_ && lora_->in_a.data ? lora_->in_a : lw.in_proj_a;
+	const pod::TensorView& in_b = lora_ && lora_->in_b.data ? lora_->in_b : lw.in_proj_b;
+	// fused rows: the gate projections on a second side stream beside both projections (else in the fused launch)
+	const bool gates_side = rows_fused && overlap && side_stream2_ != nullptr;
+	if ( gates_side ) {
+		backend::stream_fork( stream, side_stream2_ );
+		engine::modules::GDN::project_gates( mixed_, in_a, in_b, lw.A_log, lw.dt_bias, gate_rows, beta_rows, v_heads, config_.hidden_size, side_stream2_, m );
+	}
+	else if ( !rows_fused ) engine::modules::GDN::project_gates( mixed_, in_a, in_b, lw.A_log, lw.dt_bias, gate_rows, beta_rows, v_heads, config_.hidden_size, sk, m );
 	if ( !fused2 ) engine::modules::Linear::forward( mixed_, lw.in_proj_qkv, qkv_buf_, stream );
 	if ( lora_ ) lora_site( lora_->qkv, mixed_.data, qkv_buf_.data, m, stream, false );
 
@@ -1596,27 +1619,38 @@ void Qwen4ExpPipeline::gdn_forward( const Qwen4ExpLayerWeights& lw, int linear_i
 	pod::TensorView out_rows = pod::make_tensor_2d( gdn_out_.ptr<backend::half_t>(), pod::DType::FP16, m, v_heads * 128 );
 	pod::TensorView z_rows = pod::make_tensor_2d( z_buf_.ptr<backend::half_t>(), pod::DType::FP16, m, v_heads * 128 );
 
-	if ( seq_rows( m ) ) {
-		pod::TensorView conv_rows = pod::make_tensor_2d( conv_out_.ptr<backend::half_t>(), pod::DType::FP16, m, channels );
-		engine::modules::GDN::causal_conv1d_silu_tiled( qkv_rows, conv_rows, hist, lw.conv1d_w, channels, m, d_rows_, state_.slot_conv_floats, stream );
-		qkv_rows = conv_rows;
+	if ( rows_fused ) {
+		if ( overlap ) backend::stream_join( stream, sk );
+		if ( gates_side ) backend::stream_join( stream, side_stream2_ );
+		engine::modules::GDN::rows_fused( mixed_, in_a, in_b, lw.A_log, lw.dt_bias, qkv_rows, hist, lw.conv1d_w, layer_state, z_rows, lw.linear_norm, out_rows, k_heads, v_heads,
+			config_.linear_head_dim, config_.hidden_size, m, d_rows_, state_.slot_conv_floats, state_.slot_gdn_floats, conv_snap, state_.slot_conv_floats, gdn_snap,
+			state_.slot_gdn_floats, snap_rows, state_.d_snap_on, gdn_counters_,
+			state_.gdn_journal ? state_.gdn_journal + static_cast<size_t>( linear_idx ) * verify_rows_ * state_.journal_row_stride : nullptr, state_.journal_row_stride,
+			gates_side ? &gate_rows : nullptr, gates_side ? &beta_rows : nullptr, stream );
 	}
 	else {
-		engine::modules::GDN::causal_conv1d_silu_rows( qkv_rows, hist, lw.conv1d_w, channels, m, d_rows_, state_.slot_conv_floats,
-			conv_snap, state_.slot_conv_floats, snap_rows, state_.d_snap_on, stream );
+		if ( seq_rows( m ) ) {
+			pod::TensorView conv_rows = pod::make_tensor_2d( conv_out_.ptr<backend::half_t>(), pod::DType::FP16, m, channels );
+			engine::modules::GDN::causal_conv1d_silu_tiled( qkv_rows, conv_rows, hist, lw.conv1d_w, channels, m, d_rows_, state_.slot_conv_floats, stream );
+			qkv_rows = conv_rows;
+		}
+		else {
+			engine::modules::GDN::causal_conv1d_silu_rows( qkv_rows, hist, lw.conv1d_w, channels, m, d_rows_, state_.slot_conv_floats,
+				conv_snap, state_.slot_conv_floats, snap_rows, state_.d_snap_on, stream );
+		}
+		engine::modules::GDN::l2_norm_heads( qkv_rows, k_heads, config_.linear_head_dim, stream, false, m, channels );
+		if ( overlap ) backend::stream_join( stream, sk );
+		if ( seq_rows( m ) && runtime::options().gdn_chunked ) {
+			engine::modules::GDN::recurrent_step_chunked( layer_state, qkv_rows, gate_rows, beta_rows, out_rows, k_heads, v_heads, config_.linear_head_dim, m, d_rows_,
+				state_.slot_gdn_floats, gdn_chunk_scratch_, stream );
+		}
+		else {
+			engine::modules::GDN::recurrent_step_rows( layer_state, qkv_rows, gate_rows, beta_rows, out_rows, k_heads, v_heads, config_.linear_head_dim, m, d_rows_,
+				state_.slot_gdn_floats, gdn_snap, state_.slot_gdn_floats, snap_rows, state_.d_snap_on, stream );
+		}
+		// Sigmoid-gated RMSNorm (the KDA flavor): rmsnorm(out) * w * sigmoid(z)
+		engine::modules::GDN::gated_rmsnorm( out_rows, z_rows, lw.linear_norm, v_heads, config_.linear_head_dim, stream, true, m );
 	}
-	engine::modules::GDN::l2_norm_heads( qkv_rows, k_heads, config_.linear_head_dim, stream, false, m, channels );
-	if ( overlap ) backend::stream_join( stream, sk );
-	if ( seq_rows( m ) && runtime::options().gdn_chunked ) {
-		engine::modules::GDN::recurrent_step_chunked( layer_state, qkv_rows, gate_rows, beta_rows, out_rows, k_heads, v_heads, config_.linear_head_dim, m, d_rows_,
-			state_.slot_gdn_floats, gdn_chunk_scratch_, stream );
-	}
-	else {
-		engine::modules::GDN::recurrent_step_rows( layer_state, qkv_rows, gate_rows, beta_rows, out_rows, k_heads, v_heads, config_.linear_head_dim, m, d_rows_,
-			state_.slot_gdn_floats, gdn_snap, state_.slot_gdn_floats, snap_rows, state_.d_snap_on, stream );
-	}
-	// Sigmoid-gated RMSNorm (the KDA flavor): rmsnorm(out) * w * sigmoid(z)
-	engine::modules::GDN::gated_rmsnorm( out_rows, z_rows, lw.linear_norm, v_heads, config_.linear_head_dim, stream, true, m );
 	hessian( hess_layer_, 2, gdn_out_.data, v_heads * 128, m, stream );
 	engine::modules::Linear::forward( gdn_out_, lw.out_proj, y_, stream );
 	if ( lora_ ) lora_site( lora_->out, gdn_out_.data, y_.data, m, stream, false );
@@ -2608,8 +2642,28 @@ void Qwen4ExpPipeline::set_spec_snapshot( bool on, backend::stream_t stream ) {
 	backend::memcpy_async( state_.d_snap_on, &v, sizeof( int ), backend::Copy::H2D, stream );
 }
 
+void Qwen4ExpPipeline::commit_spec_rows( int slot_id, int first_row, int last_row, backend::stream_t stream ) {
+	ENGINE_ASSERT( slot_id >= 0 && slot_id < config_.max_slots && first_row >= 0 && last_row >= first_row && last_row < verify_rows_,
+		"Qwen4ExpPipeline::commit_spec_rows: out of range" );
+	if ( !state_.gdn_journal ) {
+		commit_spec_row( slot_id, last_row, stream );   // the snapshots hold every row of a joint verify
+		return;
+	}
+	backend::set_device( rank_ );
+	// The slot's GDN state is still the one before its rows: apply them from the journal; the conv history after the last one is its snapshot
+	const int layers = static_cast<int>( state_.slot_gdn_floats / ( static_cast<size_t>( lin_v_heads_ ) * 128 * 128 ) );
+	engine::modules::GDN::rows_replay( state_.gdn_states, state_.slot_gdn_floats, static_cast<size_t>( lin_v_heads_ ) * 128 * 128, layers, slot_id, state_.gdn_journal,
+		static_cast<size_t>( verify_rows_ ) * state_.journal_row_stride, state_.journal_row_stride, first_row, last_row - first_row + 1, lin_k_heads_, lin_v_heads_, stream );
+	backend::memcpy_async( state_.conv_history + static_cast<size_t>( slot_id ) * state_.slot_conv_floats, state_.conv_snap + static_cast<size_t>( last_row ) * state_.slot_conv_floats,
+		state_.slot_conv_floats * sizeof( float ), backend::Copy::D2D, stream );
+}
+
 void Qwen4ExpPipeline::commit_spec_row( int slot_id, int row, backend::stream_t stream ) {
 	ENGINE_ASSERT( slot_id >= 0 && slot_id < config_.max_slots && row >= 0 && row < verify_rows_, "Qwen4ExpPipeline::commit_spec_row: out of range" );
+	if ( state_.gdn_journal ) {
+		commit_spec_rows( slot_id, 0, row, stream );
+		return;
+	}
 	backend::set_device( rank_ );
 	backend::memcpy_async( state_.gdn_states + static_cast<size_t>( slot_id ) * state_.slot_gdn_floats, state_.gdn_snap + static_cast<size_t>( row ) * state_.slot_gdn_floats,
 		state_.slot_gdn_floats * sizeof( float ), backend::Copy::D2D, stream );

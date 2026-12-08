@@ -200,7 +200,11 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
   (the 32-fold recomputation); two kernels (the conv and norms with every row and channel in parallel, then the recurrence with the gated
   norm done by the last block of each head): 27 -> 21 us standalone, but bench_decode 8 rows 8.62 -> 8.65 ms, also with the conv launched
   before the wait for the side stream's gates. Launching each of those GDN kernels twice costs 1.17 ms a forward, which made them look like
-  the largest lever.
+  the largest lever. Superseded by `gdn_rows_fused`: one launch pays once its gate projections leave the critical path (on a second side
+  stream beside the qkv and z projections) and the verify journals its rows instead of writing per-row state snapshots.
+* **Unrolled row loops in a once-per-layer fused kernel** (the GDN rows kernel with its gate, conv and norm row loops unrolled, ~2700
+  instructions a warp): ncu stall sampling puts the time in instruction fetch ("no instruction"), as the code runs once a launch and the
+  instruction caches are cold after the layer's other kernels; with runtime row loops the same kernel ran 39 -> 30 us (8 rows, ncu).
 * **NVFP4 routed experts without the dispatch launch** (each expert's blocks list their routes themselves; block row y is local expert y,
   bit-identical): bench_decode 8 rows 8.62 -> 8.88 ms. The down kernel's 4096 blocks each scan the routes before the empty ones can leave.
 * **qwen4_exp side streams at the highest stream priority** (so the shared expert's kernels start ahead of the routed experts' waiting

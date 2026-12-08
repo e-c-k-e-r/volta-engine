@@ -3,6 +3,7 @@
 // cpu_kernels.h first: the Slang prelude defines int4, which the backend shim only declares when the prelude is absent
 #include "cpu_kernels.h"
 #include "engine/modules/gdn.h"
+#include "engine/backend/tiers.h"
 #include <cmath>
 
 namespace engine::modules {
@@ -127,6 +128,17 @@ void GDN::recurrent_step_chunked(
 	backend::stream_t stream
 ) {
 	recurrent_step_rows( gdn_state, qkv, gate, beta, attn_out, num_k_heads, num_v_heads, head_dim, rows, d_rows, slot_stride, nullptr, 0, 0, nullptr, stream );
+}
+
+bool GDN::rows_fused_supported( int, int ) { return false; }
+void GDN::rows_fused( const pod::TensorView&, const pod::TensorView&, const pod::TensorView&, const pod::TensorView&, const pod::TensorView&, const pod::TensorView&,
+	float*, const pod::TensorView&, float*, const pod::TensorView&, const pod::TensorView&, pod::TensorView&, int, int, int, int, int, const pod::BatchRows*, size_t,
+	size_t, float*, size_t, float*, size_t, int, const int*, int*, unsigned char*, size_t, const pod::TensorView*, const pod::TensorView*, backend::stream_t ) {
+	ENGINE_UNSUPPORTED( "GDN::rows_fused" );
+}
+size_t GDN::rows_journal_row_bytes( int, int, int ) { return 0; }
+void GDN::rows_replay( float*, size_t, size_t, int, int, const unsigned char*, size_t, size_t, int, int, int, int, backend::stream_t ) {
+	ENGINE_UNSUPPORTED( "GDN::rows_replay" );
 }
 
 void GDN::gated_rmsnorm(

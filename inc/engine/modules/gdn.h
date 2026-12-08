@@ -267,6 +267,55 @@ struct GDN {
 		const pod::SlotRef& slot = {}
 	);
 
+	// Decode / verify rows of a GDN layer with the sigmoid-gated norm in one launch: the a / b gate projections of the normed input, the
+	// causal conv, the q / k l2 norms, the recurrence (and its snapshots) and the gated RMS norm, bit-identical to project_gates,
+	// causal_conv1d_silu_rows, l2_norm_heads, recurrent_step_rows and gated_rmsnorm( use_sigmoid ). A slot's rows are consecutive; qkv is
+	// only read (the conv outputs stay in the kernel). counters: num_v_heads + num_k_heads ints of device memory, zero, left zero. journal (not
+	// null): while *snap_on is set, each row's normed k, v, exp( gate ) and beta go to journal + row * journal_row_stride instead of the state
+	// snapshots, and the slot states are left as they were before the rows (rows_replay applies them). Where
+	// rows_fused_supported() is false (CPU, Vulkan, other shapes) or above kRowsFusedMax rows the models run the five kernels.
+	static constexpr int kRowsFusedMax = 16;
+	static bool rows_fused_supported( int hidden_size, int head_dim );
+	static void rows_fused(
+		const pod::TensorView& norm_hidden,   // [rows, hidden_size]
+		const pod::TensorView& in_proj_a,
+		const pod::TensorView& in_proj_b,
+		const pod::TensorView& A_log,
+		const pod::TensorView& dt_bias,
+		const pod::TensorView& qkv,           // [rows, (2 * k_heads + v_heads) * head_dim], before the conv
+		float* conv_history,                  // layer base; slot s at + s * conv_slot_stride
+		const pod::TensorView& conv_weights,
+		float* gdn_state,                     // layer base; slot s at + s * state_slot_stride
+		const pod::TensorView& z,             // [rows, v_heads * head_dim]
+		const pod::TensorView& norm_weight,
+		pod::TensorView& attn_out,            // [rows, v_heads * head_dim]
+		int num_k_heads,
+		int num_v_heads,
+		int head_dim,
+		int hidden_size,
+		int rows,
+		const pod::BatchRows* d_rows,
+		size_t conv_slot_stride,
+		size_t state_slot_stride,
+		float* conv_snap,
+		size_t conv_snap_stride,
+		float* state_snap,
+		size_t state_snap_stride,
+		int snap_rows,
+		const int* snap_on,
+		int* counters,
+		unsigned char* journal,
+		size_t journal_row_stride,
+		const pod::TensorView* gate,          // not null: [rows, v_heads] gate and beta from project_gates (the gate inputs and weights unread)
+		const pod::TensorView* beta,
+		backend::stream_t stream
+	);
+	// Bytes of a journal row; rows_replay applies rows [first_row, first_row + nrows) of the journal to a slot's state in every linear layer
+	// (layer l at gdn_state + l * layer_stride, its journal at journal + l * journal_layer_stride), bit-identical to the rows having stepped it
+	static size_t rows_journal_row_bytes( int num_k_heads, int num_v_heads, int head_dim );
+	static void rows_replay( float* gdn_state, size_t slot_stride, size_t layer_stride, int layers, int slot, const unsigned char* journal, size_t journal_layer_stride,
+		size_t journal_row_stride, int first_row, int nrows, int num_k_heads, int num_v_heads, backend::stream_t stream );
+
 	static void gated_rmsnorm(
 		pod::TensorView& attn_out,
 		const pod::TensorView& z,

@@ -39,6 +39,7 @@ __global__ void project_gates_kernel(
 	float dot_a = 0.0f;
 	float dot_b = 0.0f;
 
+	#pragma unroll 8
 	for ( int i = tid; i < hidden_size; i += blockDim.x ) {
 		float x_val = __half2float( norm_hidden[i] );
 		dot_a = fmaf( __half2float( a_row[i] ), x_val, dot_a );
@@ -469,6 +470,428 @@ __global__ void gated_rmsnorm_kernel(
 	}
 
 	head_out[tid] = __float2half_rn( val * inv_rms * gamma * gate_val );
+}
+
+// GDN::rows_fused: a block takes 16 columns (value channels) of one v head, two a warp, with every step's arithmetic and sum order as in
+// project_gates_kernel, causal_conv1d_silu_rows_kernel, l2_norm_heads_kernel, recurrent_step_rows_kernel and gated_rmsnorm_kernel.
+// Every block of a v head recomputes its k head's q / k conv and norms and, unless project_gates gave them, its gates. Every block of a k
+// head reads the q / k channels' conv history, so the last of them writes it; the last block of a v head runs the gated norm of the head's rows.
+struct GdnRowsArgs {
+	const half* x;          // [rows, hidden] normed input of the gate projections
+	const half* wa;
+	const half* wb;
+	const half* A_log;
+	const half* dt_bias;
+	const half* qkv;        // [rows, channels] before the conv
+	float* hist;
+	const half* conv_w;
+	float* state;
+	const half* z;
+	const half* norm_w;
+	half* out;
+	int h_k, h_v, hidden, rows, head_dim;
+	float scale;
+	const pod::BatchRows* d_rows;
+	size_t hist_stride, state_stride;
+	float* conv_snap;
+	size_t conv_snap_stride;
+	float* state_snap;
+	size_t state_snap_stride;
+	int snap_rows;
+	const int* snap_on;
+	int* counters;
+	unsigned char* journal;   // with *snap_on: the rows' k, v, exp( gate ), beta instead of the state snapshots, the state left as it was
+	size_t journal_row_stride;
+	const float* gate;        // not null: [rows, h_v] gate and beta from project_gates (else the block computes them)
+	const float* beta;
+};
+
+constexpr int kGdnRowsCols = 16;     // columns a block
+constexpr int kGdnGateElems = 8;     // gate projection elements a thread: hidden 2048 over 256 threads
+
+// Conv state of one channel (causal_conv1d_silu_rows_kernel's registers)
+struct GdnConvChan {
+	float w0, w1, w2, w3, v0, v1, v2;
+	int cur;
+};
+
+__device__ __forceinline__ GdnConvChan gdn_conv_chan( const GdnRowsArgs& p, int c, int slot0 ) {
+	GdnConvChan k;
+	const uint2 wv = *reinterpret_cast<const uint2*>( p.conv_w + static_cast<size_t>( c ) * 4 );
+	const half* wh = reinterpret_cast<const half*>( &wv );
+	k.w0 = __half2float( wh[0] );
+	k.w1 = __half2float( wh[1] );
+	k.w2 = __half2float( wh[2] );
+	k.w3 = __half2float( wh[3] );
+	const float* h = p.hist + static_cast<size_t>( slot0 ) * p.hist_stride + static_cast<size_t>( c ) * 3;
+	k.v0 = h[0];
+	k.v1 = h[1];
+	k.v2 = h[2];
+	k.cur = slot0;
+	return k;
+}
+
+// Row m of a channel's conv: the half-rounded output. hist_owner: the history at a slot change, snap: the row's snapshot
+__device__ __forceinline__ float gdn_conv_row( const GdnRowsArgs& p, GdnConvChan& k, int c, int m, int slot, float in_val, bool hist_owner, bool snap ) {
+	if ( slot != k.cur ) {
+		if ( hist_owner ) {
+			float* h = p.hist + static_cast<size_t>( k.cur ) * p.hist_stride;
+			h[c * 3 + 0] = k.v0;
+			h[c * 3 + 1] = k.v1;
+			h[c * 3 + 2] = k.v2;
+		}
+		const float* h = p.hist + static_cast<size_t>( slot ) * p.hist_stride;
+		k.v0 = h[c * 3 + 0];
+		k.v1 = h[c * 3 + 1];
+		k.v2 = h[c * 3 + 2];
+		k.cur = slot;
+	}
+	float sum = k.v0 * k.w0 + k.v1 * k.w1 + k.v2 * k.w2 + in_val * k.w3;
+	float silu = engine::math::silu( sum );
+	k.v0 = k.v1;
+	k.v1 = k.v2;
+	k.v2 = in_val;
+	if ( snap && m < p.snap_rows ) {
+		float* sp = p.conv_snap + m * p.conv_snap_stride;
+		sp[c * 3 + 0] = k.v0;
+		sp[c * 3 + 1] = k.v1;
+		sp[c * 3 + 2] = k.v2;
+	}
+	return __half2float( __float2half_rn( silu ) );
+}
+
+// The kernel walks the rows in runtime loops (a launch runs its code once, so unrolled row loops stall on instruction fetches); the work of a
+// row that does not depend on the state (the l2 norms) runs a warp a row
+template <int TM>
+__global__ void __launch_bounds__( 256 ) gdn_rows_fused_kernel( const GdnRowsArgs p ) {
+	__shared__ half s_in[TM][256 + kGdnRowsCols];   // raw inputs of the k head's q / k channels and the block's v channels; then the conv outputs
+	__shared__ half s_v[TM][kGdnRowsCols];
+	__shared__ float s_pa[TM][8], s_pb[TM][8];
+	__shared__ float s_g[TM], s_b[TM];
+	__shared__ int s_slot[TM];
+	__shared__ int s_last, s_hist_last;
+	const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+	const int head = blockIdx.y, ratio = p.h_v / p.h_k, kh = head / ratio;
+	const int channels = ( 2 * p.h_k + p.h_v ) * 128;
+	const int rows = p.rows;
+	const int col0 = blockIdx.x * kGdnRowsCols + warp * 2;
+	const bool snap_on = *p.snap_on != 0;
+	const bool conv_snap = snap_on && p.conv_snap != nullptr;
+
+	// 1. Loads: the warp's two state columns of the first slot, the conv weights / history of the thread's q or k channel (threads 0-127 q,
+	// 128-255 k) and of one of the block's v channels (threads 0-15), the raw inputs into shared memory, the gate projections' weights
+	const int slot0 = p.d_rows->slot[0];
+	if ( tid < rows ) s_slot[tid] = p.d_rows->slot[tid];
+	float s0[4], s1[4];
+	{
+		const float* st = p.state + static_cast<size_t>( slot0 ) * p.state_stride + ( static_cast<size_t>( head ) * 128 + col0 ) * 128 + lane;
+		#pragma unroll
+		for ( int r = 0; r < 4; ++r ) {
+			s0[r] = st[r * 32];
+			s1[r] = st[128 + r * 32];
+		}
+	}
+	const int c_qk = tid < 128 ? kh * 128 + tid : p.h_k * 128 + kh * 128 + ( tid - 128 );
+	const bool has_v = tid < kGdnRowsCols;
+	const int c_v = 2 * p.h_k * 128 + head * 128 + blockIdx.x * kGdnRowsCols + tid;
+	GdnConvChan kq = gdn_conv_chan( p, c_qk, slot0 ), kv{};
+	if ( has_v ) kv = gdn_conv_chan( p, c_v, slot0 );
+	#pragma unroll 4
+	for ( int m = 0; m < rows; ++m ) {
+		s_in[m][tid] = p.qkv[static_cast<size_t>( m ) * channels + c_qk];
+		if ( has_v ) s_in[m][256 + tid] = p.qkv[static_cast<size_t>( m ) * channels + c_v];
+	}
+	const bool gates_in = p.gate != nullptr;
+	if ( gates_in && tid < rows ) {
+		s_g[tid] = p.gate[tid * p.h_v + head];
+		s_b[tid] = p.beta[tid * p.h_v + head];
+	}
+	float ga[kGdnGateElems], gb[kGdnGateElems], xn[kGdnGateElems];
+	if ( !gates_in ) {
+		#pragma unroll
+		for ( int j = 0; j < kGdnGateElems; ++j ) {
+			ga[j] = __half2float( p.wa[static_cast<size_t>( head ) * p.hidden + tid + 256 * j] );
+			gb[j] = __half2float( p.wb[static_cast<size_t>( head ) * p.hidden + tid + 256 * j] );
+			xn[j] = __half2float( p.x[tid + 256 * j] );
+		}
+	}
+
+	// 2. Gate projections (project_gates_kernel: a thread's elements tid + 256 j in order, the warp butterfly, the warp totals in step 4), the
+	// next row's inputs in flight
+	#pragma unroll 1
+	for ( int m = 0; m < ( gates_in ? 0 : rows ); ++m ) {
+		float xc[kGdnGateElems];
+		#pragma unroll
+		for ( int j = 0; j < kGdnGateElems; ++j ) xc[j] = xn[j];
+		if ( m + 1 < rows ) {
+			#pragma unroll
+			for ( int j = 0; j < kGdnGateElems; ++j ) xn[j] = __half2float( p.x[static_cast<size_t>( m + 1 ) * p.hidden + tid + 256 * j] );
+		}
+		float dot_a = 0.0f, dot_b = 0.0f;
+		#pragma unroll
+		for ( int j = 0; j < kGdnGateElems; ++j ) {
+			dot_a = fmaf( ga[j], xc[j], dot_a );
+			dot_b = fmaf( gb[j], xc[j], dot_b );
+		}
+		dot_a = warp_sum( dot_a );
+		dot_b = warp_sum( dot_b );
+		if ( lane == 0 ) {
+			s_pa[m][warp] = dot_a;
+			s_pb[m][warp] = dot_b;
+		}
+	}
+	__syncthreads();   // s_in, s_slot
+
+	// 3. The conv of every row (q / k channel: its snapshots by one block of the k head, its history in step 6; v channel)
+	{
+		const bool qk_snap = conv_snap && blockIdx.x == 0 && head % ratio == 0;
+		#pragma unroll 2
+		for ( int m = 0; m < rows; ++m ) {
+			const int slot = s_slot[m];
+			const float y = gdn_conv_row( p, kq, c_qk, m, slot, __half2float( s_in[m][tid] ), false, qk_snap );
+			if ( has_v ) s_v[m][tid] = __float2half_rn( gdn_conv_row( p, kv, c_v, m, slot, __half2float( s_in[m][256 + tid] ), true, conv_snap ) );
+			s_in[m][tid] = __float2half_rn( y );   // exact: y is half-rounded
+		}
+		if ( has_v ) {
+			float* h = p.hist + static_cast<size_t>( kv.cur ) * p.hist_stride + static_cast<size_t>( c_v ) * 3;
+			h[0] = kv.v0;
+			h[1] = kv.v1;
+			h[2] = kv.v2;
+		}
+	}
+	__syncthreads();   // also: this block's reads of the q / k history are done
+	if ( tid == 0 ) {
+		const int prev = atomicAdd( p.counters + p.h_v + kh, 1 );
+		s_hist_last = prev == static_cast<int>( gridDim.x ) * ratio - 1;
+		if ( s_hist_last ) p.counters[p.h_v + kh] = 0;
+	}
+
+	// 4. A warp a row: the l2-normed q / k in place (block_sum<4>: butterflies over 32 consecutive channels, ( w0 + w2 ) + ( w1 + w3 )); every
+	// row's gate and beta
+	#pragma unroll 1
+	for ( int m = warp; m < rows; m += 8 ) {
+		float y[8], sq[8];
+		#pragma unroll
+		for ( int g = 0; g < 8; ++g ) {
+			y[g] = __half2float( s_in[m][g * 32 + lane] );
+			sq[g] = warp_sum( y[g] * y[g] );
+		}
+		const float inv_q = rsqrtf( ( sq[0] + sq[2] ) + ( sq[1] + sq[3] ) + 1e-6f );
+		const float inv_k = rsqrtf( ( sq[4] + sq[6] ) + ( sq[5] + sq[7] ) + 1e-6f );
+		#pragma unroll
+		for ( int g = 0; g < 8; ++g ) s_in[m][g * 32 + lane] = __float2half_rn( y[g] * ( g < 4 ? inv_q : inv_k ) );
+	}
+	if ( !gates_in && tid < rows ) {
+		const float* pa = s_pa[tid];
+		const float* pb = s_pb[tid];
+		const float total_a = ( ( pa[0] + pa[4] ) + ( pa[2] + pa[6] ) ) + ( ( pa[1] + pa[5] ) + ( pa[3] + pa[7] ) );
+		const float total_b = ( ( pb[0] + pb[4] ) + ( pb[2] + pb[6] ) ) + ( ( pb[1] + pb[5] ) + ( pb[3] + pb[7] ) );
+		float beta_val = engine::math::sigmoid( total_b );
+		float dt_val = ( p.dt_bias != nullptr ) ? __half2float( p.dt_bias[head] ) : 0.0f;
+		float a_val = ( p.A_log != nullptr ) ? __half2float( p.A_log[head] ) : -2.0f;
+		float val = total_a + dt_val;
+		float sp = ( val > 20.0f ) ? val : log1pf( expf( val ) );
+		s_g[tid] = -expf( a_val ) * sp;
+		s_b[tid] = beta_val;
+	}
+	__syncthreads();
+
+	// Journal mode: each row's normed k (one block of the k head), v (each block its columns), exp( gate ) and beta (one block of the v head)
+	const bool journal = snap_on && p.journal != nullptr;
+	if ( journal ) {
+		#pragma unroll 1
+		for ( int m = 0; m < rows; ++m ) {
+			unsigned char* jr = p.journal + m * p.journal_row_stride;
+			if ( tid >= 128 && blockIdx.x == 0 && head % ratio == 0 ) reinterpret_cast<half*>( jr )[kh * 128 + tid - 128] = s_in[m][tid];
+			if ( has_v ) reinterpret_cast<half*>( jr )[p.h_k * 128 + head * 128 + blockIdx.x * kGdnRowsCols + tid] = s_v[m][tid];
+			if ( tid == 0 && blockIdx.x == 0 ) {
+				float* jg = reinterpret_cast<float*>( jr + static_cast<size_t>( p.h_k + p.h_v ) * 256 );
+				jg[head] = expf( s_g[m] );
+				jg[p.h_v + head] = s_b[m];
+			}
+		}
+	}
+
+	// 5. The recurrence of the warp's two columns (journal mode: the state is not written). Row m's output sum and row m + 1's k sum both read
+	// the state after row m, so their butterflies run together (each sum as recurrent_step_rows_kernel takes it)
+	const bool do_snap = snap_on && p.state_snap != nullptr && !journal;
+	int cur = slot0;
+	auto dot4 = [&]( const float ( &st )[4], const float ( &v )[4] ) {
+		float acc = 0.0f;
+		#pragma unroll
+		for ( int r = 0; r < 4; ++r ) {
+			acc += st[r] * v[r];
+		}
+		return acc;
+	};
+	auto load_k = [&]( int m, float ( &k_reg )[4] ) {
+		#pragma unroll
+		for ( int r = 0; r < 4; ++r ) k_reg[r] = __half2float( s_in[m][128 + r * 32 + lane] );
+	};
+	float k_reg[4];
+	load_k( 0, k_reg );
+	float kv0 = warp_sum( dot4( s0, k_reg ) ), kv1 = warp_sum( dot4( s1, k_reg ) );
+	#pragma unroll 1
+	for ( int m = 0; m < rows; ++m ) {
+		float q_reg[4];
+		#pragma unroll
+		for ( int r = 0; r < 4; ++r ) q_reg[r] = __half2float( s_in[m][r * 32 + lane] );
+		const float g_val = expf( s_g[m] ), b_val = s_b[m];
+		const float d0 = ( __half2float( s_v[m][warp * 2] ) - g_val * kv0 ) * b_val;
+		const float d1 = ( __half2float( s_v[m][warp * 2 + 1] ) - g_val * kv1 ) * b_val;
+		#pragma unroll
+		for ( int r = 0; r < 4; ++r ) {
+			s0[r] = g_val * s0[r] + k_reg[r] * d0;
+			s1[r] = g_val * s1[r] + k_reg[r] * d1;
+		}
+		const float a0 = dot4( s0, q_reg ), a1 = dot4( s1, q_reg );
+		// the next row's k sums on this state (same slot), else after its state is loaded
+		const bool next = m + 1 < rows;
+		const bool same = next && s_slot[m + 1] == cur;
+		float n0 = 0.0f, n1 = 0.0f;
+		if ( next ) {
+			load_k( m + 1, k_reg );
+			if ( same ) {
+				n0 = dot4( s0, k_reg );
+				n1 = dot4( s1, k_reg );
+			}
+		}
+		const float o0 = warp_sum( a0 ), o1 = warp_sum( a1 );
+		n0 = warp_sum( n0 );
+		n1 = warp_sum( n1 );
+		if ( lane == 0 ) {
+			half* o = p.out + static_cast<size_t>( m ) * p.h_v * 128 + head * 128 + col0;
+			o[0] = __float2half_rn( o0 * p.scale );
+			o[1] = __float2half_rn( o1 * p.scale );
+		}
+		if ( do_snap && m < p.snap_rows ) {
+			float* sp = p.state_snap + m * p.state_snap_stride + ( static_cast<size_t>( head ) * 128 + col0 ) * 128 + lane;
+			#pragma unroll
+			for ( int r = 0; r < 4; ++r ) {
+				sp[r * 32] = s0[r];
+				sp[128 + r * 32] = s1[r];
+			}
+		}
+		if ( next && !same ) {
+			const int slot = s_slot[m + 1];
+			if ( !journal ) {
+				float* st = p.state + static_cast<size_t>( cur ) * p.state_stride + ( static_cast<size_t>( head ) * 128 + col0 ) * 128 + lane;
+				#pragma unroll
+				for ( int r = 0; r < 4; ++r ) {
+					st[r * 32] = s0[r];
+					st[128 + r * 32] = s1[r];
+				}
+			}
+			const float* ld = p.state + static_cast<size_t>( slot ) * p.state_stride + ( static_cast<size_t>( head ) * 128 + col0 ) * 128 + lane;
+			#pragma unroll
+			for ( int r = 0; r < 4; ++r ) {
+				s0[r] = ld[r * 32];
+				s1[r] = ld[128 + r * 32];
+			}
+			cur = slot;
+			n0 = warp_sum( dot4( s0, k_reg ) );
+			n1 = warp_sum( dot4( s1, k_reg ) );
+		}
+		kv0 = n0;
+		kv1 = n1;
+	}
+	if ( !journal ) {
+		float* st = p.state + static_cast<size_t>( cur ) * p.state_stride + ( static_cast<size_t>( head ) * 128 + col0 ) * 128 + lane;
+		#pragma unroll
+		for ( int r = 0; r < 4; ++r ) {
+			st[r * 32] = s0[r];
+			st[128 + r * 32] = s1[r];
+		}
+	}
+
+	// 6. The k head's last block to have read the q / k history writes it: each slot run's last three inputs (from the old history for a run of
+	// fewer than three rows)
+	if ( s_hist_last ) {
+		int st = 0;
+		#pragma unroll 1
+		for ( int e = 0; e < rows; ++e ) {
+			if ( e > 0 && s_slot[e] != s_slot[e - 1] ) st = e;
+			if ( e < rows - 1 && s_slot[e + 1] == s_slot[e] ) continue;
+			float* h = p.hist + static_cast<size_t>( s_slot[e] ) * p.hist_stride + static_cast<size_t>( c_qk ) * 3;
+			float n[3];
+			#pragma unroll
+			for ( int j = 0; j < 3; ++j ) {
+				const int src = e - 2 + j;
+				n[j] = src >= st ? __half2float( p.qkv[static_cast<size_t>( src ) * channels + c_qk] ) : h[3 - ( st - src )];
+			}
+			h[0] = n[0];
+			h[1] = n[1];
+			h[2] = n[2];
+		}
+	}
+
+	// 7. The head's last block: the sigmoid-gated RMS norm of every row (gated_rmsnorm_kernel's sums: four warp butterflies, ( w0 + w2 ) + ( w1 + w3 ))
+	__threadfence();
+	__syncthreads();
+	if ( tid == 0 ) {
+		const int prev = atomicAdd( p.counters + head, 1 );
+		s_last = prev == static_cast<int>( gridDim.x ) - 1;
+		if ( s_last ) p.counters[head] = 0;
+	}
+	__syncthreads();
+	if ( !s_last ) return;
+	__threadfence();
+	#pragma unroll 1
+	for ( int m = warp; m < rows; m += 8 ) {
+		half* o = p.out + static_cast<size_t>( m ) * p.h_v * 128 + head * 128;
+		const half* zr = p.z + static_cast<size_t>( m ) * p.h_v * 128 + head * 128;
+		float val[4], sq[4], zv[4], gamma[4];
+		#pragma unroll
+		for ( int j = 0; j < 4; ++j ) {
+			val[j] = __half2float( __ldcg( o + j * 32 + lane ) );
+			zv[j] = __half2float( zr[j * 32 + lane] );
+			gamma[j] = ( p.norm_w != nullptr ) ? __half2float( p.norm_w[j * 32 + lane] ) : 1.0f;
+		}
+		#pragma unroll
+		for ( int j = 0; j < 4; ++j ) sq[j] = warp_sum( val[j] * val[j] );
+		const float inv_rms = rsqrtf( ( ( sq[0] + sq[2] ) + ( sq[1] + sq[3] ) ) / static_cast<float>( p.head_dim ) + 1e-6f );
+		#pragma unroll
+		for ( int j = 0; j < 4; ++j ) {
+			float gate_val = engine::math::sigmoid( zv[j] );
+			o[j * 32 + lane] = __float2half_rn( val[j] * inv_rms * gamma[j] * gate_val );
+		}
+	}
+}
+
+// GDN::rows_replay: a warp a column of one v head and layer, the journal's rows stepped as gdn_rows_fused_kernel steps them (bit-identical states)
+__global__ void __launch_bounds__( 128 ) gdn_rows_replay_kernel( float* __restrict__ state, size_t slot_stride, size_t layer_stride, const unsigned char* __restrict__ journal,
+	size_t journal_layer_stride, size_t journal_row_stride, int slot, int first_row, int nrows, int h_k, int h_v ) {
+	const int head = blockIdx.x, lin = blockIdx.y, lane = threadIdx.x, col = blockIdx.z * blockDim.y + threadIdx.y;
+	const int kh = head / ( h_v / h_k );
+	float* st = state + static_cast<size_t>( slot ) * slot_stride + static_cast<size_t>( lin ) * layer_stride + ( static_cast<size_t>( head ) * 128 + col ) * 128 + lane;
+	float s[4];
+	#pragma unroll
+	for ( int r = 0; r < 4; ++r ) s[r] = st[r * 32];
+	const unsigned char* jl = journal + static_cast<size_t>( lin ) * journal_layer_stride;
+	#pragma unroll 1
+	for ( int i = 0; i < nrows; ++i ) {
+		const unsigned char* jr = jl + static_cast<size_t>( first_row + i ) * journal_row_stride;
+		const half* jk = reinterpret_cast<const half*>( jr ) + kh * 128;
+		const float* jg = reinterpret_cast<const float*>( jr + static_cast<size_t>( h_k + h_v ) * 256 );
+		float k_reg[4];
+		#pragma unroll
+		for ( int r = 0; r < 4; ++r ) k_reg[r] = __half2float( jk[r * 32 + lane] );
+		const float g_val = jg[head], b_val = jg[h_v + head];
+		const float v_val = __half2float( reinterpret_cast<const half*>( jr )[h_k * 128 + head * 128 + col] );
+		float kv_shard = 0.0f;
+		#pragma unroll
+		for ( int r = 0; r < 4; ++r ) {
+			kv_shard += s[r] * k_reg[r];
+		}
+		const float kv_col = warp_sum( kv_shard );
+		const float delta_col = ( v_val - g_val * kv_col ) * b_val;
+		#pragma unroll
+		for ( int r = 0; r < 4; ++r ) {
+			s[r] = g_val * s[r] + k_reg[r] * delta_col;
+		}
+	}
+	#pragma unroll
+	for ( int r = 0; r < 4; ++r ) st[r * 32] = s[r];
 }
 
 __global__ void project_kda_stage1_kernel(
@@ -2624,6 +3047,93 @@ void GDN::recurrent_step_kda_fused(
 		eps,
 		slot
 	);
+}
+
+size_t GDN::rows_journal_row_bytes( int num_k_heads, int num_v_heads, int head_dim ) {
+	return static_cast<size_t>( num_k_heads + num_v_heads ) * head_dim * sizeof( half ) + static_cast<size_t>( num_v_heads ) * 2 * sizeof( float );
+}
+
+void GDN::rows_replay( float* gdn_state, size_t slot_stride, size_t layer_stride, int layers, int slot, const unsigned char* journal, size_t journal_layer_stride,
+	size_t journal_row_stride, int first_row, int nrows, int num_k_heads, int num_v_heads, cudaStream_t stream ) {
+	if ( nrows <= 0 || layers <= 0 ) return;
+	gdn_rows_replay_kernel<<<dim3( num_v_heads, layers, 128 / 4 ), dim3( 32, 4 ), 0, stream>>>( gdn_state, slot_stride, layer_stride, journal, journal_layer_stride, journal_row_stride,
+		slot, first_row, nrows, num_k_heads, num_v_heads );
+}
+
+bool GDN::rows_fused_supported( int hidden_size, int head_dim ) { return hidden_size == 256 * kGdnGateElems && head_dim == 128; }
+
+void GDN::rows_fused(
+	const pod::TensorView& norm_hidden,
+	const pod::TensorView& in_proj_a,
+	const pod::TensorView& in_proj_b,
+	const pod::TensorView& A_log,
+	const pod::TensorView& dt_bias,
+	const pod::TensorView& qkv,
+	float* conv_history,
+	const pod::TensorView& conv_weights,
+	float* gdn_state,
+	const pod::TensorView& z,
+	const pod::TensorView& norm_weight,
+	pod::TensorView& attn_out,
+	int num_k_heads,
+	int num_v_heads,
+	int head_dim,
+	int hidden_size,
+	int rows,
+	const pod::BatchRows* d_rows,
+	size_t conv_slot_stride,
+	size_t state_slot_stride,
+	float* conv_snap,
+	size_t conv_snap_stride,
+	float* state_snap,
+	size_t state_snap_stride,
+	int snap_rows,
+	const int* snap_on,
+	int* counters,
+	unsigned char* journal,
+	size_t journal_row_stride,
+	const pod::TensorView* gate,
+	const pod::TensorView* beta,
+	cudaStream_t stream
+) {
+	ENGINE_ASSERT( rows_fused_supported( hidden_size, head_dim ) && rows >= 1 && rows <= kRowsFusedMax && num_k_heads > 0 && num_v_heads % num_k_heads == 0 && snap_on != nullptr &&
+		counters != nullptr, "GDN::rows_fused: a supported shape, 1 to kRowsFusedMax rows, v heads a multiple of k heads, a snapshot flag and counters" );
+	GdnRowsArgs p{};
+	p.x = norm_hidden.ptr<const half>();
+	p.wa = in_proj_a.ptr<const half>();
+	p.wb = in_proj_b.ptr<const half>();
+	p.A_log = A_log.ptr<const half>();
+	p.dt_bias = dt_bias.ptr<const half>();
+	p.qkv = qkv.ptr<const half>();
+	p.hist = conv_history;
+	p.conv_w = conv_weights.ptr<const half>();
+	p.state = gdn_state;
+	p.z = z.ptr<const half>();
+	p.norm_w = norm_weight.ptr<const half>();
+	p.out = attn_out.ptr<half>();
+	p.h_k = num_k_heads;
+	p.h_v = num_v_heads;
+	p.hidden = hidden_size;
+	p.rows = rows;
+	p.head_dim = head_dim;
+	p.scale = 1.0f / sqrtf( static_cast<float>( head_dim ) );
+	p.d_rows = d_rows;
+	p.hist_stride = conv_slot_stride;
+	p.state_stride = state_slot_stride;
+	p.conv_snap = conv_snap;
+	p.conv_snap_stride = conv_snap_stride;
+	p.state_snap = state_snap;
+	p.state_snap_stride = state_snap_stride;
+	p.snap_rows = snap_rows;
+	p.snap_on = snap_on;
+	p.counters = counters;
+	p.journal = journal;
+	p.journal_row_stride = journal_row_stride;
+	p.gate = gate != nullptr ? gate->ptr<const float>() : nullptr;
+	p.beta = beta != nullptr ? beta->ptr<const float>() : nullptr;
+	const dim3 grid( head_dim / kGdnRowsCols, num_v_heads );
+	if ( rows <= 8 ) gdn_rows_fused_kernel<8><<<grid, 256, 0, stream>>>( p );
+	else gdn_rows_fused_kernel<16><<<grid, 256, 0, stream>>>( p );
 }
 
 void GDN::gated_rmsnorm(

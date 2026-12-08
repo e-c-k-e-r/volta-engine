@@ -135,6 +135,8 @@ public:
 
 	void set_spec_snapshot( bool on, backend::stream_t stream = nullptr ) override;
 	void commit_spec_row( int slot_id, int row, backend::stream_t stream = nullptr ) override;
+	void commit_spec_rows( int slot_id, int first_row, int last_row, backend::stream_t stream = nullptr ) override;
+	bool spec_commit_always() const override { return state_.gdn_journal != nullptr; }
 	// MTP head (speculator=mtp): one full-attention block fed by the target's pre-collapse streams and the next token's embedding
 	// Image input: the checkpoint's Qwen3-VL tower (rank 0); inject_embeddings overwrites the embedding rows of the image placeholder tokens
 	bool inject_embeddings( const backend::half_t* host_rows, int dst_row, int rows, backend::stream_t stream = nullptr ) override;
@@ -335,7 +337,9 @@ private:
 	struct State {
 		float* gdn_states = nullptr;    // [slots, linear layers, v heads, 128, 128] fp32
 		float* conv_history = nullptr;  // [slots, linear layers, channels, 3] fp32
-		float* gdn_snap = nullptr;      // per-row post-state snapshots for speculation (kDraftM rows)
+		float* gdn_snap = nullptr;      // per-row post-state snapshots for speculation (verify_rows_ rows), or
+		unsigned char* gdn_journal = nullptr;   // with gdn_rows_fused: each row's GDN inputs, replayed at the commit ([linear layers][verify_rows_ rows])
+		size_t journal_row_stride = 0;
 		float* conv_snap = nullptr;
 		int* d_snap_on = nullptr;
 		float* gdn_checkpoint = nullptr;  // one-slot snapshot (checkpoint_state / rollback_state)
@@ -393,6 +397,7 @@ private:
 	// GDN buffers
 	pod::TensorView qkv_buf_, conv_out_, z_buf_, gdn_out_, gdn_gate_, gdn_beta_;
 	void* gdn_chunk_scratch_ = nullptr;   // GDN::recurrent_step_chunked scratch for prefill chunks
+	int* gdn_counters_ = nullptr;         // GDN::rows_fused counters (gdn_rows_fused)
 
 	Qwen4ExpGatedResidual final_mixer_;
 	pod::LinearWeight lm_head_;

@@ -24,6 +24,7 @@ void bench_model( const char* type, const char* dir, int steps ) {
 	cfg.model_type = type;
 	cfg.model_dir = dir;
 	if ( const char* tp = std::getenv( "BENCH_TP" ) ) cfg.tp = std::atoi( tp );   // BENCH_TP=1: one GPU, no collectives (CUDA_VISIBLE_DEVICES picks which)
+	cfg.spec_rows = std::getenv( "BENCH_SNAP" ) != nullptr;   // the verify snapshots (or journal) of a speculative round
 	ENGINE_ASSERT( mc.init( cfg ), "ModelCluster init failed" );
 	const auto& meta = mc.metadata();
 	const std::vector<int> prompt = { 15, 16, 17, 18, 19, 20, 21, 22 };
@@ -45,13 +46,20 @@ void bench_model( const char* type, const char* dir, int steps ) {
 		mc.forward( block, L, pos, 0 );
 		mc.sample( preds, L );
 		mc.rollback( 0 );
-		// nsys --capture-range=cudaProfilerApi records only these forwards (not the load, the graph warm-up or the prompt)
+		// nsys --capture-range=cudaProfilerApi records only these forwards (not the load, the graph warm-up or the prompt). BENCH_SNAP=1: as a
+		// speculative round (the per-row state snapshots or journal on, the slot committed to the middle row after)
+		const bool snap = std::getenv( "BENCH_SNAP" ) != nullptr && L > 1;
 		PROFILER_START();
 		auto t0 = std::chrono::steady_clock::now();
 		for ( int i = 0; i < n; ++i ) {
 			mc.checkpoint( 0 );
+			if ( snap ) mc.set_spec_snapshot( true );
 			mc.forward( block, L, pos, 0 );
 			mc.sample( preds, L );
+			if ( snap ) {
+				mc.commit_spec_rows( 0, 0, L / 2 );
+				mc.set_spec_snapshot( false );
+			}
 			mc.rollback( 0 );
 		}
 		const double ms = test::ms_since( t0 ) / n;
