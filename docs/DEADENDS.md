@@ -192,6 +192,16 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
 * **The fused HC site's down-projection partials on the tensor cores** (m8n8k4, FP16 hi / lo halves of the FP32 operand, the weights
   staged in shared memory): bench_decode 1 / 8 / 16 rows 5.89 / 8.66 / 11.53 -> 6.23 / 8.85 / 11.38 ms; the staging and the operand
   conversions cost more than the FMA chains at 1-8 rows.
+* **Qwen4-35B-A3B's routed shared expert owned per row** (the rank with the fewest of the row's own routes, so a row's MoE bits would not
+  depend on the other rows; `.agents/wip/shared_owner_per_row.patch`): bench_decode 8 rows 7.00 -> 7.32 ms (1 row level), served DFlash2
+  C=1 chat round 8.54 -> 9.04 ms. Several ranks read the shared expert and the busiest rank takes some of its rows. The owner stays the rank
+  with the fewest distinct experts over the batch (a decode row's MoE sums depend on the batch's routes; Qwen4's verify rows and one-row
+  decode differ in the last bits anyway).
+* **Balanced expert routes at decode rows** (timing bound: each row's routes remapped two a rank inside the ranks' own experts, as experts
+  replicated on every rank would allow): 8 rows 7.35 -> 7.58 ms (rows stop sharing experts), 1 row 5.17 -> 5.15. Expert-parallel imbalance
+  costs less than the sharing that balancing gives up.
+* **The NVFP4 expert kernels' one-trip loops and the fused router's sort rolled** (code size, after the HC site's cold-code fix): 8 rows level,
+  1 row 5.00 -> 5.07 ms. The router's serial tail and the slice sums need their unrolled loads in flight.
 * **Qwen4-35B-A3B decode / verify QSA attention on the tensor-core prefill kernel** (one block a row and KV head, all counts): 1K context
   1 / 8 rows 5.90 / 8.72 -> 5.97 / 8.78 ms, 8K 6.01 / 9.10 -> 6.27 / 9.29 (see the Flash-Next entry above: the decode kernel's nsys time is
   the profiler's).
