@@ -202,6 +202,9 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
   costs less than the sharing that balancing gives up.
 * **The NVFP4 expert kernels' one-trip loops and the fused router's sort rolled** (code size, after the HC site's cold-code fix): 8 rows level,
   1 row 5.00 -> 5.07 ms. The router's serial tail and the slice sums need their unrolled loads in flight.
+* **The fused HC site prefetching the next sublayer's weights into L2** (the GDN input projections or q / k / v after the MoE, the router after
+  attention; prefetch.global.L2 spread over the grid while the site waits): bench_decode 8 rows 7.068 -> 7.093 ms, 1 row 5.102 -> 5.088.
+  The hook's own code cost the site ~0.07-0.1 ms a forward with the prefetch off (the site's code is fetched cold at every launch).
 * **Qwen4-35B-A3B decode / verify QSA attention on the tensor-core prefill kernel** (one block a row and KV head, all counts): 1K context
   1 / 8 rows 5.90 / 8.72 -> 5.97 / 8.78 ms, 8K 6.01 / 9.10 -> 6.27 / 9.29 (see the Flash-Next entry above: the decode kernel's nsys time is
   the profiler's).
