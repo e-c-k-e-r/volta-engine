@@ -1149,9 +1149,11 @@ void hcx_site_kernel( int rank, const void* __restrict__ p0, const void* __restr
 }
 
 #if AR_LL
-// all_reduce_ring_kernel for decode rows over LL lines. Grid (rows, AR_LL_GROUPS): block (row, g) exchanges and sums its share of the row's
-// columns; the sums are the ring kernel's (own row first, then the peers in rank order from this one)
-constexpr int AR_LL_GROUPS = 4;
+constexpr int AR_LL_GROUPS = 4;   // all_reduce_rms_norm_ring_kernel's blocks a row over LL lines
+// all_reduce_ring_kernel for decode rows over LL lines (the fused HC site's exchange): grid hidden / 128 blocks, warp w the rows w and w + 8,
+// lane j the 4 columns d0 + 4 j of the block's 128. The rank's values go to every peer as LL lines, the peers' lines are read at once (one
+// thread a peer polls one line first when they are not all there) and summed as the ring kernel sums: own row first, then the peers in rank
+// order from this one
 template <int NR>
 __global__ __launch_bounds__( 256 )
 void all_reduce_ll_kernel(
@@ -1159,31 +1161,86 @@ void all_reduce_ll_kernel(
 	const void* __restrict__ p0, const void* __restrict__ p1, const void* __restrict__ p2, const void* __restrict__ p3,
 	uint32_t* __restrict__ f0, uint32_t* __restrict__ f1, uint32_t* __restrict__ f2, uint32_t* __restrict__ f3,
 	half* __restrict__ x,
-	int hidden_size
+	int hidden_size,
+	int rows
 ) {
-	const int row = blockIdx.x;
-	const size_t n4 = static_cast<size_t>( hidden_size ) / 8, per = ( n4 + gridDim.y - 1 ) / gridDim.y, u0 = blockIdx.y * per, u1 = min( n4, u0 + per );
+	const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, d0 = blockIdx.x * 128, d = d0 + lane * 4, h4 = hidden_size / 4;
 	const void* peer_slots[4] = { p0, p1, p2, p3 };
-	uint32_t* flags[4] = { f0, f1, f2, f3 };
-	const uint32_t seq = ar_next_seq( flags[rank] );
-	const uint32_t stage = seq & 3;
-	uint4* xr = reinterpret_cast<uint4*>( x + static_cast<size_t>( row ) * hidden_size );
-	ll_send<NR>( xr, peer_slots, rank, stage, row, n4, u0, u1, seq );
-	const uint4* lines[NR];
-	ll_lines<NR>( lines, peer_slots, rank, stage, row, n4 );
-	for ( size_t i = u0 + threadIdx.x; i < u1; i += blockDim.x ) {
-		__half hp[NR][8], h_sum[8];
-		ll_gather<NR>( hp, xr[i], lines, i, seq );
+	uint32_t* const my_flags = rank == 0 ? f0 : rank == 1 ? f1 : rank == 2 ? f2 : f3;
+	const uint32_t seq = ar_next_seq( my_flags ), stage = seq & 3;
+	const uint8_t* own_slots = static_cast<const uint8_t*>( rank == 0 ? p0 : rank == 1 ? p1 : rank == 2 ? p2 : p3 );
+	auto own_line = [&]( int q ) { return reinterpret_cast<const uint4*>( own_slots + ( (size_t) stage * 4 + q ) * IPC_SLOT_BYTES ); };
+	constexpr int K = ( pod::MAX_BATCH + 7 ) / 8;
+	uint2 mine[K];
+	uint4 lv[K][NR];   // [k][offset]: the line of rank ( rank + offset ) % NR
+	#pragma unroll
+	for ( int k = 0; k < K; ++k ) {
+		const int r = warp + 8 * k;
 		#pragma unroll
-		for ( int k = 0; k < 8; ++k ) {
-			float s = __half2float( hp[0][k] );
+		for ( int o = 0; o < NR; ++o ) lv[k][o] = make_uint4( 0, seq, 0, seq );
+		if ( r < rows ) {
+			mine[k] = *reinterpret_cast<const uint2*>( x + static_cast<size_t>( r ) * hidden_size + d );
 			#pragma unroll
-			for ( int r = 1; r < NR; ++r ) s += __half2float( hp[r][k] );
-			h_sum[k] = __float2half_rn( s );
+			for ( int p = 0; p < NR; ++p ) {
+				if ( p == rank ) continue;
+				uint4* dst = reinterpret_cast<uint4*>( static_cast<uint8_t*>( const_cast<void*>( peer_slots[p] ) ) + ( (size_t) stage * 4 + rank ) * IPC_SLOT_BYTES );
+				ll_store( dst + static_cast<size_t>( r ) * h4 + d / 4, mine[k].x, mine[k].y, seq );
+			}
 		}
-		xr[i] = *reinterpret_cast<uint4*>( h_sum );
 	}
-	ar_retire_n( flags[rank], seq, gridDim.x * gridDim.y );
+	#pragma unroll
+	for ( int k = 0; k < K; ++k ) {
+		const int r = warp + 8 * k;
+		if ( r >= rows ) continue;
+		#pragma unroll
+		for ( int o = 1; o < NR; ++o ) lv[k][o] = hcx_ll_read( own_line( ( rank + o ) % NR ) + static_cast<size_t>( r ) * h4 + d / 4 );
+	}
+	bool ready = true;
+	#pragma unroll
+	for ( int k = 0; k < K; ++k ) {
+		#pragma unroll
+		for ( int o = 1; o < NR; ++o ) ready = ready && lv[k][o].y == seq && lv[k][o].w == seq;
+	}
+	if ( !__syncthreads_and( ready ) ) {
+		if ( tid < NR && tid != rank ) hcx_probe( own_line( tid ) + static_cast<size_t>( rows - 1 ) * h4 + ( d0 + 124 ) / 4, seq );
+		__syncthreads();
+		#pragma unroll
+		for ( int k = 0; k < K; ++k ) {
+			const int r = warp + 8 * k;
+			if ( r >= rows ) continue;
+			for ( ;; ) {
+				bool all = true;
+				#pragma unroll
+				for ( int o = 1; o < NR; ++o ) {
+					if ( lv[k][o].y != seq || lv[k][o].w != seq ) {
+						lv[k][o] = hcx_ll_read( own_line( ( rank + o ) % NR ) + static_cast<size_t>( r ) * h4 + d / 4 );
+						all = all && lv[k][o].y == seq && lv[k][o].w == seq;
+					}
+				}
+				if ( all ) break;
+				__nanosleep( 200 );
+			}
+		}
+	}
+	#pragma unroll
+	for ( int k = 0; k < K; ++k ) {
+		const int r = warp + 8 * k;
+		if ( r >= rows ) continue;
+		const half* own = reinterpret_cast<const half*>( &mine[k] );
+		half h[4];
+		#pragma unroll
+		for ( int q = 0; q < 4; ++q ) {
+			float s = __half2float( own[q] );
+			#pragma unroll
+			for ( int o = 1; o < NR; ++o ) {
+				const uint2 v = make_uint2( lv[k][o].x, lv[k][o].z );
+				s += __half2float( reinterpret_cast<const half*>( &v )[q] );
+			}
+			h[q] = __float2half_rn( s );
+		}
+		*reinterpret_cast<uint2*>( x + static_cast<size_t>( r ) * hidden_size + d ) = *reinterpret_cast<const uint2*>( h );
+	}
+	ar_retire_n( my_flags, seq, gridDim.x );
 }
 #endif
 
@@ -1641,9 +1698,9 @@ void CollectiveRing::all_reduce(
 #if AR_LL
 	if ( ll_rows( rows, hidden_size ) ) {
 		auto ll = ( nranks == 2 ) ? all_reduce_ll_kernel<2> : all_reduce_ll_kernel<4>;
-		ll<<<dim3( rows, AR_LL_GROUPS ), dim3( 256 ), 0, stream>>>( rank, peer_ptrs[0], peer_ptrs[1], peer_ptrs[2], peer_ptrs[3],
+		ll<<<dim3( hidden_size / 128 ), dim3( 256 ), 0, stream>>>( rank, peer_ptrs[0], peer_ptrs[1], peer_ptrs[2], peer_ptrs[3],
 			static_cast<uint32_t*>( sync_flags[0] ), static_cast<uint32_t*>( sync_flags[1] ), static_cast<uint32_t*>( sync_flags[2] ), static_cast<uint32_t*>( sync_flags[3] ),
-			x_ptr, hidden_size );
+			x_ptr, hidden_size, rows );
 		return;
 	}
 #endif
