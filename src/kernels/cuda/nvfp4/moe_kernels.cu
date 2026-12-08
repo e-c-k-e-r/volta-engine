@@ -203,12 +203,22 @@ void nvfp4_moe_gate_up( NVFP4ExpertTable t, const half* __restrict__ x, const in
 			for ( int q = 0; q < RG; q++ ) nvfp4_step( cu[q], aw, bx[q] );
 		}
 #else
-		#pragma unroll 5
+		// the next group's weight codes and scales loaded at the top of a group's step (software pipelined, as the compiler kept each group's loads
+		// beside its MMAs: one latency a group); the MMAs in the same order
+		uint2 qg_n = __ldcs( gc + ( size_t ) g0 * 32 ), qu_n = __ldcs( uc + ( size_t ) g0 * 32 );
+		uint8_t sg_n = __ldcs( gs + ( size_t ) g0 * 32 ), su_n = __ldcs( us + ( size_t ) g0 * 32 );
+		#pragma unroll
 		for ( int g = g0; g < g0 + Gq; g++ ) {
-			const uint2 qg = __ldcs( gc + ( size_t ) g * 32 );
-			const uint2 qu = __ldcs( uc + ( size_t ) g * 32 );
-			const half2 scg = __hmul2( fp8e4m3_to_half2( __ldcs( gs + ( size_t ) g * 32 ) ), gmg );
-			const half2 scu = __hmul2( fp8e4m3_to_half2( __ldcs( us + ( size_t ) g * 32 ) ), gmu );
+			const uint2 qg = qg_n, qu = qu_n;
+			const uint8_t sgc = sg_n, suc = su_n;
+			if ( g + 1 < g0 + Gq ) {
+				qg_n = __ldcs( gc + ( size_t ) ( g + 1 ) * 32 );
+				qu_n = __ldcs( uc + ( size_t ) ( g + 1 ) * 32 );
+				sg_n = __ldcs( gs + ( size_t ) ( g + 1 ) * 32 );
+				su_n = __ldcs( us + ( size_t ) ( g + 1 ) * 32 );
+			}
+			const half2 scg = __hmul2( fp8e4m3_to_half2( sgc ), gmg );
+			const half2 scu = __hmul2( fp8e4m3_to_half2( suc ), gmu );
 			uint4 a01[RG], a23[RG];
 			#pragma unroll
 			for ( int q = 0; q < RG; q++ ) {
@@ -746,10 +756,8 @@ void NVFP4MoE::forward_rows( const NVFP4ExpertTable& t, const half* x, const int
 	CUDA_CHECK( cudaGetDevice( &device ) );
 	if ( !opted[device] ) {
 		CUDA_CHECK( cudaFuncSetAttribute( nvfp4_moe_gate_up<16, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304 ) );
-		CUDA_CHECK( cudaFuncSetAttribute( nvfp4_moe_gate_up<8, true, 1, 16>, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304 ) );
 		CUDA_CHECK( cudaFuncSetAttribute( nvfp4_moe_gate_up<16, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304 ) );
 		CUDA_CHECK( cudaFuncSetAttribute( nvfp4_moe_gate_up<16, true, 1, 16, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304 ) );
-		CUDA_CHECK( cudaFuncSetAttribute( nvfp4_moe_gate_up<8, true, 1, 16, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304 ) );
 		CUDA_CHECK( cudaFuncSetAttribute( nvfp4_moe_gate_up<16, false, 1, 16, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304 ) );
 #if !defined(USE_ROCM)
 		CUDA_CHECK( cudaFuncSetAttribute( nvfp4_moe_gate_up<16, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304 ) );
@@ -787,11 +795,6 @@ void NVFP4MoE::forward_rows( const NVFP4ExpertTable& t, const half* x, const int
 #endif
 	if ( gu_two )
 		nvfp4_moe_gate_up<16, true, 2><<<gu_grid, 512, MAX( MIN( rows, 16 ) * t.hidden * 2, 16 * 2 * 2 * 8 * 32 * 4 ), stream>>>( t, x, disp, route_idx, nullptr, topk, act_limit, h, rows );
-	else if ( rows > 2 && rows <= 16 )
-		// decode rows: 8 warps of two K slices each a block (the 16 slices summed in order: the bits of 16 warps), three blocks a multiprocessor
-		// where 16-warp blocks fit one at their register count
-		( sh ? nvfp4_moe_gate_up<8, true, 1, 16, true> : nvfp4_moe_gate_up<8, true, 1, 16> )<<<gu_grid, 256, 16 * 2 * 8 * 32 * 4, stream>>>( t, x, disp, route_idx, nullptr, topk,
-			act_limit, h, rows );
 	else
 		( sh ? nvfp4_moe_gate_up<16, true, 1, 16, true> : nvfp4_moe_gate_up<16, true> )<<<gu_grid, 512, MAX( MIN( rows, gu_rows ) * t.hidden * 2, 16 * 2 * 8 * 32 * 4 ), stream>>>(
 			t, x, disp, route_idx, nullptr, topk, act_limit, h, rows );
