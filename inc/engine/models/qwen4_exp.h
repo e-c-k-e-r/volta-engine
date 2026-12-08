@@ -254,7 +254,8 @@ private:
 	void attention_forward( const Qwen4ExpLayerWeights& lw, int attn_idx, int m, backend::stream_t stream );
 	void gdn_forward( const Qwen4ExpLayerWeights& lw, int linear_idx, int m, backend::stream_t stream );
 	// MoE sublayer: mixed_ in, this rank's partial result (routed experts of the rank, plus the shared expert on rank 0) in y_
-	void moe_forward( const Qwen4ExpLayerWeights& lw, int m, backend::stream_t stream, bool defer_shared = false );
+	// true: the shared expert ran as a route of the routed-expert kernels (moe_shared_routed), so the site adds no shared output
+	bool moe_forward( const Qwen4ExpLayerWeights& lw, int m, backend::stream_t stream, bool defer_shared = false );
 	// Its parts: the router (topk_idx_ / topk_w_ from mixed_) and rank 0's shared expert (sh_out_, or with defer_shared only its gate in sh_gate_)
 	void moe_route( const Qwen4ExpLayerWeights& lw, int m, backend::stream_t stream, engine::modules::MoERouter::Dispatch* dispatch = nullptr );
 	void shared_expert( const Qwen4ExpLayerWeights& lw, int m, backend::stream_t stream, bool defer_shared );
@@ -374,6 +375,8 @@ private:
 	// MoE buffers
 	int* topk_idx_ = nullptr;                 // [R, top_k]
 	backend::half_t* topk_w_ = nullptr;
+	int* sh_route_idx_ = nullptr;             // moe_shared_routed: [MAX_BATCH, top_k + 1] routes, the last a row's shared expert
+	backend::half_t* sh_route_w_ = nullptr;
 	pod::MoEScratch moe_scratch_;
 	backend::stream_t side_stream_ = nullptr;   // shared expert beside the fused MoE decode kernels; independent projections of the attention sublayers (CUDA)
 	backend::stream_t side_stream2_ = nullptr;  // the QSA indexer chain

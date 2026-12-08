@@ -44,6 +44,64 @@ void nvfp4_moe_dispatch( const int* __restrict__ route_idx, int n_routes, int mi
 	if ( threadIdx.x == 0 ) disp[0] = nact;
 }
 
+// The shared expert routed by the row kernels (NVFP4ExpertTable::sh_gate): true on the rank whose range of chosen experts (the routed slots of
+// every row) holds the fewest distinct ones, ties to the lowest rank. Every thread of the block calls it (barriers); s_m: 16 words of the
+// kernel's dynamic shared memory (512 experts at most), free again on return
+__device__ bool nvfp4_shared_owner( const NVFP4ExpertTable& t, const int* __restrict__ route_idx, int rows, int topk, unsigned* s_m ) {
+	const int nl = t.num_local - 1, words = nl * t.sh_ranks / 32, k = topk - 1;
+	if ( threadIdx.x < words ) s_m[threadIdx.x] = 0u;
+	__syncthreads();
+	for ( int i = threadIdx.x; i < rows * k; i += blockDim.x ) {
+		const int ex = route_idx[( i / k ) * topk + i % k];
+		atomicOr( &s_m[ex >> 5], 1u << ( ex & 31 ) );
+	}
+	__syncthreads();
+	const int wpr = nl / 32;
+	int best = 1 << 30, owner = 0;
+	for ( int rk = 0; rk < t.sh_ranks; ++rk ) {
+		int c = 0;
+		for ( int w = rk * wpr; w < ( rk + 1 ) * wpr; ++w ) c += __popc( s_m[w] );
+		if ( c < best ) {
+			best = c;
+			owner = rk;
+		}
+	}
+	__syncthreads();
+	return owner * nl == t.min_expert;
+}
+
+// The owner's shared-expert slot of every row (index local expert num_local - 1, weight sigmoid( x . sh_gate ): a warp a row), or the others' -1
+__device__ void nvfp4_shared_slot( const NVFP4ExpertTable& t, const half* __restrict__ x, int rows, int topk, bool own ) {
+	const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, K = t.hidden;
+	if ( !own ) {
+		if ( threadIdx.x < rows ) t.sh_idx[threadIdx.x * topk + topk - 1] = -1;
+		return;
+	}
+	for ( int r = warp; r < rows; r += blockDim.x >> 5 ) {
+		const uint4* xr = reinterpret_cast<const uint4*>( x + ( size_t ) r * K );
+		const uint4* wr = reinterpret_cast<const uint4*>( t.sh_gate );
+		float a = 0.0f;
+		#pragma unroll 4
+		for ( int c = lane; c < K / 8; c += 32 ) {
+			const uint4 xv = __ldg( xr + c ), wv = __ldg( wr + c );
+			const half2* xh = reinterpret_cast<const half2*>( &xv );
+			const half2* wh = reinterpret_cast<const half2*>( &wv );
+			#pragma unroll
+			for ( int q = 0; q < 4; ++q ) {
+				const float2 xf = __half22float2( xh[q] ), wf = __half22float2( wh[q] );
+				a = fmaf( xf.x, wf.x, a );
+				a = fmaf( xf.y, wf.y, a );
+			}
+		}
+		#pragma unroll
+		for ( int o = 16; o > 0; o >>= 1 ) a += __shfl_xor_sync( 0xffffffffu, a, o );
+		if ( lane == 0 ) {
+			t.sh_idx[r * topk + topk - 1] = t.min_expert + t.num_local - 1;
+			t.sh_wt[r * topk + topk - 1] = __float2half_rn( 1.0f / ( 1.0f + __expf( -a ) ) );
+		}
+	}
+}
+
 // Row 0..7 accumulator element (register i of lane) -> (row, col within the 32-column tile)
 DEV_INLINE int acc_row( int i, int lane ) { return nvfp4_acc_row( i, lane ); }
 DEV_INLINE int acc_col( int i, int lane ) { return nvfp4_acc_col( i, lane ); }
@@ -52,19 +110,34 @@ DEV_INLINE int acc_col( int i, int lane ) { return nvfp4_acc_col( i, lane ); }
 // (prefill chunks): each decoded weight fragment multiplies every group's rows, so an expert's tile is read once per 8 RG of its rows instead of
 // once per 8. A row's sums run in the same order whatever RG (bit-identical results)
 // SLICES: K slices summed in slice order (WARPS warps take SLICES / WARPS of them each: a row's bits do not depend on WARPS)
-template <int WARPS, bool GROUPED, int RG = 1, int SLICES = WARPS>
+template <int WARPS, bool GROUPED, int RG = 1, int SLICES = WARPS, bool SH = false>
 __global__ __launch_bounds__( WARPS * 32 )
 void nvfp4_moe_gate_up( NVFP4ExpertTable t, const half* __restrict__ x, const int* __restrict__ disp, const int* __restrict__ route_idx, uint32_t* __restrict__ heat,
-	int topk, float act_limit, half* __restrict__ h ) {
+	int topk, float act_limit, half* __restrict__ h, int rows ) {
 	static_assert( GROUPED || RG == 1, "one row: one group" );
 	static_assert( SLICES % WARPS == 0 && ( RG == 1 || SLICES == WARPS ), "a warp takes whole slices; staged rows: a slice a warp" );
-	// Ungrouped (one row): block row y is route y, no dispatch pass
-	const int E = t.num_local;
+	// Ungrouped (one row): block row y is route y, no dispatch pass. The shared expert routed here (t.sh_gate): grouped, block row 0 (the routed
+	// experts from 1, the dispatch's), ungrouped the last route's; its blocks find the owner, the owner's tile 0 fills the rows' slots. SH: the
+	// instantiation for tables with the shared expert (t.sh_gate), the others compile without it
+	constexpr bool sh = SH;
+	const int E = t.num_local - ( sh ? 1 : 0 );   // the dispatch's experts
 	int e, cnt;
 	const int* list;
-	if ( GROUPED ) {
-		if ( ( int ) blockIdx.y >= disp[0] ) return;
-		e = disp[DISP_HDR + E + blockIdx.y];
+	bool sh_blk = false;
+	extern __shared__ __align__( 16 ) unsigned char smem[];   // the chunk's input rows [8 RG][K] halves, then (after the loop) the per-warp partial sums
+	if ( sh && blockIdx.y == ( GROUPED ? 0u : ( unsigned ) topk - 1 ) ) {
+		const bool own = nvfp4_shared_owner( t, route_idx, rows, topk, reinterpret_cast<unsigned*>( smem ) );
+		if ( blockIdx.x == 0 ) nvfp4_shared_slot( t, x, rows, topk, own );
+		if ( !own ) return;
+		sh_blk = true;
+		e = E;
+		cnt = rows;
+		list = route_idx;   // unused
+	}
+	else if ( GROUPED ) {
+		const int y = ( int ) blockIdx.y - ( sh ? 1 : 0 );
+		if ( y >= disp[0] ) return;
+		e = disp[DISP_HDR + E + y];
 		cnt = disp[DISP_HDR + e];
 		list = disp + DISP_HDR + 2 * E + e * ROWS_CAP;
 	}
@@ -75,8 +148,7 @@ void nvfp4_moe_gate_up( NVFP4ExpertTable t, const half* __restrict__ x, const in
 		cnt = 1;
 		list = &route_idx[0];   // unused
 	}
-	#define ROUTE_OF( j ) ( GROUPED ? list[j] : ( int ) blockIdx.y )
-	extern __shared__ __align__( 16 ) unsigned char smem[];   // the chunk's input rows [8 RG][K] halves, then (after the loop) the per-warp partial sums
+	#define ROUTE_OF( j ) ( sh_blk ? ( j ) * topk + topk - 1 : GROUPED ? list[j] : ( int ) blockIdx.y )
 	half* sx = reinterpret_cast<half*>( smem );
 	float* cs = reinterpret_cast<float*>( smem );   // [slice][gate / up][group][rows * 32] (one row when ungrouped)
 	constexpr int CS = GROUPED ? 8 * 32 : 32;
@@ -223,22 +295,41 @@ void nvfp4_moe_gate_up( NVFP4ExpertTable t, const half* __restrict__ x, const in
 
 // Down projection of one expert's rows for one 32-column tile into partial[route][col]; the last block to finish a tile sums every row's routes
 // in order, weighted. RG groups of 8 rows a pass, as the gate / up kernel
-template <int WARPS, bool GROUPED, int RG = 1>
+template <int WARPS, bool GROUPED, int RG = 1, bool SH = false>
 __global__ __launch_bounds__( WARPS * 32 )
 void nvfp4_moe_down( NVFP4ExpertTable t, const half* __restrict__ h, const int* __restrict__ disp, const int* __restrict__ route_idx,
 	const half* __restrict__ route_w, int rows, int topk, float* __restrict__ partial, int* __restrict__ counters, half* __restrict__ out ) {
 	static_assert( GROUPED || RG == 1, "one row: one group" );
 	// Grouped: block row y is the y-th active expert; with no local route block 0 of each tile still writes the zero output.
-	// Ungrouped (one row): block row y is route y, every route's block takes part in the tile's completion count
-	const int E = t.num_local;
+	// Ungrouped (one row): block row y is route y, every route's block takes part in the tile's completion count. The shared expert routed
+	// here (t.sh_gate, its slots filled by the gate / up pass; SH): grouped, block row 0 (the owner's rows, else none), the routed experts from 1
+	constexpr bool sh = SH;
+	const int E = t.num_local - ( sh ? 1 : 0 );   // the dispatch's experts
 	int nact, e, cnt;
 	const int* list;
+	bool sh_blk = false;
 	if ( GROUPED ) {
-		nact = max( disp[0], 1 );
+		nact = max( disp[0], 1 ) + ( sh ? 1 : 0 );
 		if ( ( int ) blockIdx.y >= nact ) return;
-		e = disp[0] > 0 ? disp[DISP_HDR + E + blockIdx.y] : 0;
-		cnt = disp[0] > 0 ? disp[DISP_HDR + e] : 0;
-		list = disp + DISP_HDR + 2 * E + e * ROWS_CAP;
+		if ( sh && blockIdx.y == 0 ) {
+			sh_blk = true;
+			e = E;
+			cnt = route_idx[topk - 1] >= 0 ? rows : 0;
+			list = route_idx;   // unused
+		}
+		else {
+			const int y = ( int ) blockIdx.y - ( sh ? 1 : 0 );
+			e = disp[0] > 0 ? disp[DISP_HDR + E + y] : 0;
+			cnt = disp[0] > 0 ? disp[DISP_HDR + e] : 0;
+			list = disp + DISP_HDR + 2 * E + e * ROWS_CAP;
+		}
+	}
+	else if ( sh && blockIdx.y == ( unsigned ) topk - 1 ) {
+		// the shared expert's slot (by position: its id would read as the next rank's first expert)
+		nact = topk;
+		e = E;
+		cnt = route_idx[topk - 1] >= 0 ? 1 : 0;
+		list = route_idx;   // unused
 	}
 	else {
 		nact = topk;
@@ -358,7 +449,9 @@ void nvfp4_moe_down( NVFP4ExpertTable t, const half* __restrict__ h, const int* 
 			float acc = 0.f;
 			for ( int k = 0; k < topk; k++ ) {
 				const int rt = row * topk + k;
-				if ( ( unsigned ) ( route_idx[rt] - t.min_expert ) < ( unsigned ) E ) acc += __half2float( route_w[rt] ) * __ldcg( partial + ( size_t ) rt * H + tile * 32 + col );
+				// the shared expert's slot (the last, with t.sh_gate) by position, a routed one by its expert's range
+				const bool loc = sh && k == topk - 1 ? route_idx[rt] >= 0 : ( unsigned ) ( route_idx[rt] - t.min_expert ) < ( unsigned ) E;
+				if ( loc ) acc += __half2float( route_w[rt] ) * __ldcg( partial + ( size_t ) rt * H + tile * 32 + col );
 			}
 			out[( size_t ) row * H + tile * 32 + col] = __float2half( acc );
 		}
@@ -655,6 +748,9 @@ void NVFP4MoE::forward_rows( const NVFP4ExpertTable& t, const half* x, const int
 		CUDA_CHECK( cudaFuncSetAttribute( nvfp4_moe_gate_up<16, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304 ) );
 		CUDA_CHECK( cudaFuncSetAttribute( nvfp4_moe_gate_up<8, true, 1, 16>, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304 ) );
 		CUDA_CHECK( cudaFuncSetAttribute( nvfp4_moe_gate_up<16, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304 ) );
+		CUDA_CHECK( cudaFuncSetAttribute( nvfp4_moe_gate_up<16, true, 1, 16, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304 ) );
+		CUDA_CHECK( cudaFuncSetAttribute( nvfp4_moe_gate_up<8, true, 1, 16, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304 ) );
+		CUDA_CHECK( cudaFuncSetAttribute( nvfp4_moe_gate_up<16, false, 1, 16, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304 ) );
 #if !defined(USE_ROCM)
 		CUDA_CHECK( cudaFuncSetAttribute( nvfp4_moe_gate_up<16, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304 ) );
 		CUDA_CHECK( cudaFuncSetAttribute( nvfp4_moe_down<8, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536 ) );
@@ -667,11 +763,16 @@ void NVFP4MoE::forward_rows( const NVFP4ExpertTable& t, const half* x, const int
 #endif
 		opted[device] = true;
 	}
+	const bool sh = t.sh_gate != nullptr;   // the shared expert routed here: the SH instantiations (decode rows)
+	ENGINE_ASSERT( !sh || ( rows <= 16 && disp_ready == ( rows > 1 ) ), "NVFP4 MoE: the shared expert's route needs decode rows and, from 2 rows, the router's dispatch" );
 	if ( rows == 1 ) {
-		nvfp4_moe_gate_up<16, false><<<dim3( t.inter / 32, topk ), 512, MAX( t.hidden * 2, 16 * 2 * 32 * 4 ), stream>>>( t, x, disp, route_idx, heat, topk, act_limit, h );
-		nvfp4_moe_down<8, false><<<dim3( t.hidden / 32, topk ), 256, MAX( t.inter * 2, 8 * 32 * 4 ), stream>>>( t, h, disp, route_idx, route_w, rows, topk, partial, counters, out );
+		( sh ? nvfp4_moe_gate_up<16, false, 1, 16, true> : nvfp4_moe_gate_up<16, false> )<<<dim3( t.inter / 32, topk ), 512, MAX( t.hidden * 2, 16 * 2 * 32 * 4 ), stream>>>(
+			t, x, disp, route_idx, heat, topk, act_limit, h, rows );
+		( sh ? nvfp4_moe_down<8, false, 1, true> : nvfp4_moe_down<8, false> )<<<dim3( t.hidden / 32, topk ), 256, MAX( t.inter * 2, 8 * 32 * 4 ), stream>>>(
+			t, h, disp, route_idx, route_w, rows, topk, partial, counters, out );
 		return;
 	}
+	// the shared expert routed here (t.sh_gate): one block row more (MIN( num_local, rows * topk ) covers it: its rows are one route a row)
 	const int active_max = MIN( t.num_local, rows * topk );
 	if ( !disp_ready ) nvfp4_moe_dispatch<<<1, 1024, 0, stream>>>( route_idx, rows * topk, t.min_expert, t.num_local, heat, disp );
 	// Prefill chunks: gate / up 16 rows a pass from 256 rows (~10 routes an expert at Flash-Next's 512-row chunks), down from 512 (bench_nvfp4_moe:
@@ -685,17 +786,20 @@ void NVFP4MoE::forward_rows( const NVFP4ExpertTable& t, const half* x, const int
 	const bool gu_two = rows >= 256 && gu_rows == 8 && 16 * t.hidden * 2 <= 98304, dn_two = rows >= 512 && dn_rows == 8 && 16 * t.inter * 2 <= 65536;
 #endif
 	if ( gu_two )
-		nvfp4_moe_gate_up<16, true, 2><<<gu_grid, 512, MAX( MIN( rows, 16 ) * t.hidden * 2, 16 * 2 * 2 * 8 * 32 * 4 ), stream>>>( t, x, disp, route_idx, nullptr, topk, act_limit, h );
+		nvfp4_moe_gate_up<16, true, 2><<<gu_grid, 512, MAX( MIN( rows, 16 ) * t.hidden * 2, 16 * 2 * 2 * 8 * 32 * 4 ), stream>>>( t, x, disp, route_idx, nullptr, topk, act_limit, h, rows );
 	else if ( rows > 2 && rows <= 16 )
 		// decode rows: 8 warps of two K slices each a block (the 16 slices summed in order: the bits of 16 warps), three blocks a multiprocessor
 		// where 16-warp blocks fit one at their register count
-		nvfp4_moe_gate_up<8, true, 1, 16><<<gu_grid, 256, 16 * 2 * 8 * 32 * 4, stream>>>( t, x, disp, route_idx, nullptr, topk, act_limit, h );
+		( sh ? nvfp4_moe_gate_up<8, true, 1, 16, true> : nvfp4_moe_gate_up<8, true, 1, 16> )<<<gu_grid, 256, 16 * 2 * 8 * 32 * 4, stream>>>( t, x, disp, route_idx, nullptr, topk,
+			act_limit, h, rows );
 	else
-		nvfp4_moe_gate_up<16, true><<<gu_grid, 512, MAX( MIN( rows, gu_rows ) * t.hidden * 2, 16 * 2 * 8 * 32 * 4 ), stream>>>( t, x, disp, route_idx, nullptr, topk, act_limit, h );
+		( sh ? nvfp4_moe_gate_up<16, true, 1, 16, true> : nvfp4_moe_gate_up<16, true> )<<<gu_grid, 512, MAX( MIN( rows, gu_rows ) * t.hidden * 2, 16 * 2 * 8 * 32 * 4 ), stream>>>(
+			t, x, disp, route_idx, nullptr, topk, act_limit, h, rows );
 	if ( dn_two )
 		nvfp4_moe_down<8, true, 2><<<dn_grid, 256, MAX( MIN( rows, 16 ) * t.inter * 2, 8 * 2 * 8 * 32 * 4 ), stream>>>( t, h, disp, route_idx, route_w, rows, topk, partial, counters, out );
 	else
-		nvfp4_moe_down<8, true><<<dn_grid, 256, MAX( MIN( rows, dn_rows ) * t.inter * 2, 8 * 8 * 32 * 4 ), stream>>>( t, h, disp, route_idx, route_w, rows, topk, partial, counters, out );
+		( sh ? nvfp4_moe_down<8, true, 1, true> : nvfp4_moe_down<8, true> )<<<dn_grid, 256, MAX( MIN( rows, dn_rows ) * t.inter * 2, 8 * 8 * 32 * 4 ), stream>>>( t, h, disp,
+			route_idx, route_w, rows, topk, partial, counters, out );
 }
 
 void NVFP4MoE::forward_tiled( const NVFP4ExpertTable& t, const half* x, const int* route_idx, const half* route_w, int rows, int topk,

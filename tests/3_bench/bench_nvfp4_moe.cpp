@@ -2,6 +2,10 @@
 // parity against the chained LinearNVFP4 calls, then time per layer (graph replay over 32 distinct route sets) as the number of local routes varies.
 // Compare with bench_moe_routes (EXL3 trellis experts: ~141 us per layer at 10 local routes).
 //   bench_nvfp4_moe            (BENCH_QWEN4=1: Qwen4-35B-A3B's shapes, hidden 2048, inter 512, 64 of 256 experts, top 8)
+// BENCH_SHARED=1 (with BENCH_QWEN4): only the shared expert routed by the row kernels (NVFP4ExpertTable::sh_gate), four ranks of the same 64 experts
+// at 1 / 2 / 5 / 8 rows: the owner (fewest distinct chosen experts) adds sigmoid( x . g ) times the shared expert to its routed output (against
+// the chained LinearNVFP4 calls), the other ranks' outputs equal their routed-only output bit for bit, and every rank fills the rows' slots.
+// BENCH_SHARED_DBG=1: each row's result, and the routed kernels on the wide routes with an empty slot against the routed-only call
 #include "engine/config.h"
 #include "engine/core/tensor.h"
 #include "engine/core/arena.h"
@@ -70,6 +74,189 @@ int main() {
 	int* counters = static_cast<int*>( engine::core::arena_alloc( arena, H / 32 * sizeof( int ) ) );
 	half* out = static_cast<half*>( engine::core::arena_alloc( arena, H * sizeof( half ) ) );
 	CUDA_CHECK( cudaMemset( counters, 0, H / 32 * sizeof( int ) ) );
+
+	if ( q4 && std::getenv( "BENCH_SHARED" ) != nullptr ) {
+		// the shared expert and its gate weight; table entry E of every rank
+		pod::TensorView sgc, sgs, suc, sus, sdc, sds;
+		alloc_matrix( H, I, sgc, sgs ); alloc_matrix( H, I, suc, sus ); alloc_matrix( I, H, sdc, sds );
+		const float sgg = 0.0045f, sug = 0.005f, sdg = 0.006f;
+		std::vector<half> hgw( H );
+		for ( auto& v : hgw ) v = __float2half( ( ( rnd() / 16777216.0f ) * 2.0f - 1.0f ) * 0.05f );
+		const half* gw = static_cast<const half*>( upload( hgw.data(), H * sizeof( half ) ) );
+		auto with_sh = [&]( std::vector<const uint8_t*> v, const uint8_t* extra ) { v.push_back( extra ); return v; };
+		auto with_shf = [&]( std::vector<float> v, float extra ) { v.push_back( extra ); return v; };
+		engine::modules::NVFP4ExpertTable ts = t;
+		ts.gate_c = static_cast<const uint8_t* const*>( upload( with_sh( pgc, sgc.ptr<const uint8_t>() ).data(), ( E + 1 ) * sizeof( void* ) ) );
+		ts.gate_s = static_cast<const uint8_t* const*>( upload( with_sh( pgs, sgs.ptr<const uint8_t>() ).data(), ( E + 1 ) * sizeof( void* ) ) );
+		ts.up_c = static_cast<const uint8_t* const*>( upload( with_sh( puc, suc.ptr<const uint8_t>() ).data(), ( E + 1 ) * sizeof( void* ) ) );
+		ts.up_s = static_cast<const uint8_t* const*>( upload( with_sh( pus, sus.ptr<const uint8_t>() ).data(), ( E + 1 ) * sizeof( void* ) ) );
+		ts.down_c = static_cast<const uint8_t* const*>( upload( with_sh( pdc, sdc.ptr<const uint8_t>() ).data(), ( E + 1 ) * sizeof( void* ) ) );
+		ts.down_s = static_cast<const uint8_t* const*>( upload( with_sh( pds, sds.ptr<const uint8_t>() ).data(), ( E + 1 ) * sizeof( void* ) ) );
+		ts.gate_g = static_cast<const float*>( upload( with_shf( gg, sgg ).data(), ( E + 1 ) * sizeof( float ) ) );
+		ts.up_g = static_cast<const float*>( upload( with_shf( ug, sug ).data(), ( E + 1 ) * sizeof( float ) ) );
+		ts.down_g = static_cast<const float*>( upload( with_shf( dg, sdg ).data(), ( E + 1 ) * sizeof( float ) ) );
+		ts.num_local = E + 1;
+		ts.sh_gate = gw;
+		ts.sh_ranks = 4;
+		const int W = K + 1, RM = 8;
+		half* xs = static_cast<half*>( engine::core::arena_alloc( arena, RM * H * sizeof( half ) ) );
+		int* is = static_cast<int*>( engine::core::arena_alloc( arena, RM * W * sizeof( int ) ) );
+		half* ws = static_cast<half*>( engine::core::arena_alloc( arena, RM * W * sizeof( half ) ) );
+		int* ir = static_cast<int*>( engine::core::arena_alloc( arena, RM * K * sizeof( int ) ) );
+		half* wr = static_cast<half*>( engine::core::arena_alloc( arena, RM * K * sizeof( half ) ) );
+		half* hb = static_cast<half*>( engine::core::arena_alloc( arena, RM * W * I * sizeof( half ) ) );
+		float* pb = static_cast<float*>( engine::core::arena_alloc( arena, RM * W * H * sizeof( float ) ) );
+		half* o1 = static_cast<half*>( engine::core::arena_alloc( arena, RM * H * sizeof( half ) ) );
+		half* o2 = static_cast<half*>( engine::core::arena_alloc( arena, RM * H * sizeof( half ) ) );
+		ts.sh_idx = is;
+		ts.sh_wt = ws;
+		// the shared expert's reference: the chained LinearNVFP4 calls of every row
+		int xs2[2] = { RM, H }, is2[2] = { RM, I };
+		pod::TensorView xv = pod::make_tensor_2d( xs, pod::DType::FP16, RM, H );
+		pod::TensorView gv = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, is2, 2 );
+		pod::TensorView uv = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, is2, 2 );
+		pod::TensorView hv = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, is2, 2 );
+		pod::TensorView ov = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, xs2, 2 );
+		long bad = 0;
+		for ( int R : { 1, 2, 5, 8 } ) {
+			for ( int trial = 0; trial < 6; ++trial ) {
+				std::vector<half> hxs( static_cast<size_t>( R ) * H );
+				for ( auto& v : hxs ) v = __float2half( ( rnd() / 16777216.0f ) * 2.0f - 1.0f );
+				CUDA_CHECK( cudaMemcpy( xs, hxs.data(), hxs.size() * sizeof( half ), cudaMemcpyHostToDevice ) );
+				// routes over 4 ranks of E experts, biased to a rank a trial so the owner varies
+				std::vector<int> hk( static_cast<size_t>( R ) * K );
+				std::vector<half> hwk( static_cast<size_t>( R ) * K );
+				for ( int r = 0; r < R; ++r ) {
+					bool used[1024] = {};
+					for ( int k = 0; k < K; ++k ) {
+						int e;
+						do { e = ( rnd() % 3 == 0 ) ? ( trial % 4 ) * E + rnd() % E : rnd() % TOT; } while ( used[e] );
+						used[e] = true;
+						hk[r * K + k] = e;
+						hwk[r * K + k] = __float2half( 0.05f + 0.01f * ( rnd() % 10 ) );
+					}
+				}
+				int distinct[4] = {};
+				{
+					std::vector<char> seen( TOT, 0 );
+					for ( int v : hk ) if ( !seen[v] ) { seen[v] = 1; ++distinct[v / E]; }
+				}
+				int owner = 0;
+				for ( int rk = 1; rk < 4; ++rk ) if ( distinct[rk] < distinct[owner] ) owner = rk;
+				// shared reference rows
+				engine::modules::LinearNVFP4::forward( pod::make_tensor_2d( xs, pod::DType::FP16, R, H ), sgc, sgs, sgg, gv, stream );
+				engine::modules::LinearNVFP4::forward( pod::make_tensor_2d( xs, pod::DType::FP16, R, H ), suc, sus, sug, uv, stream );
+				CUDA_CHECK( cudaStreamSynchronize( stream ) );
+				std::vector<half> hg( static_cast<size_t>( R ) * I ), hu( hg.size() ), hh( hg.size() ), hso( static_cast<size_t>( R ) * H );
+				CUDA_CHECK( cudaMemcpy( hg.data(), gv.data, hg.size() * sizeof( half ), cudaMemcpyDeviceToHost ) );
+				CUDA_CHECK( cudaMemcpy( hu.data(), uv.data, hu.size() * sizeof( half ), cudaMemcpyDeviceToHost ) );
+				for ( size_t i = 0; i < hh.size(); ++i ) { const float g = __half2float( hg[i] ); hh[i] = __float2half( g / ( 1.f + std::exp( -g ) ) * __half2float( hu[i] ) ); }
+				CUDA_CHECK( cudaMemcpy( hv.data, hh.data(), hh.size() * sizeof( half ), cudaMemcpyHostToDevice ) );
+				engine::modules::LinearNVFP4::forward( pod::make_tensor_2d( hv.data, pod::DType::FP16, R, I ), sdc, sds, sdg, ov, stream );
+				CUDA_CHECK( cudaStreamSynchronize( stream ) );
+				CUDA_CHECK( cudaMemcpy( hso.data(), ov.data, hso.size() * sizeof( half ), cudaMemcpyDeviceToHost ) );
+				for ( int rk = 0; rk < 4; ++rk ) {
+					engine::modules::NVFP4ExpertTable tr = t, trs = ts;
+					tr.min_expert = trs.min_expert = rk * E;
+					// routed only (K wide, the kernels' own dispatch)
+					CUDA_CHECK( cudaMemcpy( ir, hk.data(), hk.size() * sizeof( int ), cudaMemcpyHostToDevice ) );
+					CUDA_CHECK( cudaMemcpy( wr, hwk.data(), hwk.size() * sizeof( half ), cudaMemcpyHostToDevice ) );
+					engine::modules::NVFP4MoE::forward_rows( tr, xs, ir, wr, R, K, hb, pb, disp, counters, nullptr, 0.0f, o1, stream );
+					// with the shared slot (W wide; the router's dispatch built here as it builds it: the routed W-wide route indices)
+					std::vector<int> hw_i( static_cast<size_t>( R ) * W, 0x7a7a7a7a );
+					std::vector<half> hw_w( static_cast<size_t>( R ) * W, __float2half( 0.0f ) );
+					std::vector<int> hd( engine::modules::nvfp4_disp_ints( E ), 0 );
+					std::vector<std::vector<int>> lists( E );
+					for ( int r = 0; r < R; ++r ) {
+						for ( int k = 0; k < K; ++k ) {
+							hw_i[r * W + k] = hk[r * K + k];
+							hw_w[r * W + k] = hwk[r * K + k];
+							const int le = hk[r * K + k] - rk * E;
+							if ( le >= 0 && le < E ) lists[le].push_back( r * W + k );
+						}
+					}
+					int nact = 0;
+					for ( int le = 0; le < E; ++le ) {
+						hd[MOE_NVFP4_DISP_HDR + le] = static_cast<int>( lists[le].size() );
+						if ( !lists[le].empty() ) hd[MOE_NVFP4_DISP_HDR + E + nact++] = le;
+						for ( size_t j = 0; j < lists[le].size(); ++j ) hd[MOE_NVFP4_DISP_HDR + 2 * E + le * MOE_NVFP4_ROWS + j] = lists[le][j];
+					}
+					hd[0] = nact;
+					CUDA_CHECK( cudaMemcpy( disp, hd.data(), hd.size() * sizeof( int ), cudaMemcpyHostToDevice ) );
+					CUDA_CHECK( cudaMemcpy( is, hw_i.data(), hw_i.size() * sizeof( int ), cudaMemcpyHostToDevice ) );
+					CUDA_CHECK( cudaMemcpy( ws, hw_w.data(), hw_w.size() * sizeof( half ), cudaMemcpyHostToDevice ) );
+					if ( std::getenv( "BENCH_SHARED_DBG" ) ) {
+						// the W-wide routes with an empty slot on the routed table: must equal the routed-only call
+						std::vector<int> hw3( hw_i );
+						for ( int r = 0; r < R; ++r ) hw3[r * W + K] = -1;
+						CUDA_CHECK( cudaMemcpy( is, hw3.data(), hw3.size() * sizeof( int ), cudaMemcpyHostToDevice ) );
+						engine::modules::NVFP4MoE::forward_rows( tr, xs, is, ws, R, W, hb, pb, disp, counters, nullptr, 0.0f, o2, stream, R > 1 );
+						CUDA_CHECK( cudaStreamSynchronize( stream ) );
+						std::vector<half> a3( static_cast<size_t>( R ) * H ), b3( a3.size() );
+						CUDA_CHECK( cudaMemcpy( a3.data(), o1, a3.size() * sizeof( half ), cudaMemcpyDeviceToHost ) );
+						CUDA_CHECK( cudaMemcpy( b3.data(), o2, b3.size() * sizeof( half ), cudaMemcpyDeviceToHost ) );
+						for ( int r = 0; r < R; ++r ) {
+							long mm = 0;
+							for ( int n = 0; n < H; ++n ) mm += __half_as_ushort( a3[static_cast<size_t>( r ) * H + n] ) != __half_as_ushort( b3[static_cast<size_t>( r ) * H + n] );
+							if ( mm ) {
+								std::printf( "    W-wide routed-only rank %d row %d: %ld halves differ; routes", rk, r, mm );
+								for ( int k = 0; k < K; ++k ) std::printf( " %d", hk[r * K + k] );
+								std::printf( "\n" );
+							}
+						}
+						CUDA_CHECK( cudaMemcpy( disp, hd.data(), hd.size() * sizeof( int ), cudaMemcpyHostToDevice ) );
+						CUDA_CHECK( cudaMemcpy( is, hw_i.data(), hw_i.size() * sizeof( int ), cudaMemcpyHostToDevice ) );
+					}
+					engine::modules::NVFP4MoE::forward_rows( trs, xs, is, ws, R, W, hb, pb, disp, counters, nullptr, 0.0f, o2, stream, R > 1 );
+					CUDA_CHECK( cudaStreamSynchronize( stream ) );
+					std::vector<half> a( static_cast<size_t>( R ) * H ), b( a.size() );
+					CUDA_CHECK( cudaMemcpy( a.data(), o1, a.size() * sizeof( half ), cudaMemcpyDeviceToHost ) );
+					CUDA_CHECK( cudaMemcpy( b.data(), o2, b.size() * sizeof( half ), cudaMemcpyDeviceToHost ) );
+					CUDA_CHECK( cudaMemcpy( hw_i.data(), is, hw_i.size() * sizeof( int ), cudaMemcpyDeviceToHost ) );
+					CUDA_CHECK( cudaMemcpy( hw_w.data(), ws, hw_w.size() * sizeof( half ), cudaMemcpyDeviceToHost ) );
+					double worst = 1.0, maxd = 0.0;
+					for ( int r = 0; r < R; ++r ) {
+						bad += hw_i[r * W + K] != ( rk == owner ? rk * E + E : -1 );
+						double dot = 0.0;
+						for ( int n = 0; n < H; ++n ) dot += static_cast<double>( __half2float( hxs[static_cast<size_t>( r ) * H + n] ) ) * __half2float( hgw[n] );
+						const float sw = __half2float( __float2half( static_cast<float>( 1.0 / ( 1.0 + std::exp( -dot ) ) ) ) );
+						if ( rk != owner ) {
+							long mm = 0;
+							for ( int n = 0; n < H; ++n ) mm += __half_as_ushort( a[static_cast<size_t>( r ) * H + n] ) != __half_as_ushort( b[static_cast<size_t>( r ) * H + n] );
+							if ( mm && std::getenv( "BENCH_SHARED_DBG" ) ) std::printf( "    rank %d row %d: %ld halves differ (slot %d)\n", rk, r, mm, hw_i[r * W + K] );
+							bad += mm;
+							continue;
+						}
+						if ( std::getenv( "BENCH_SHARED_DBG" ) ) {
+							double d2 = 0, na = 0, nb = 0;
+							for ( int n = 0; n < H; ++n ) {
+								const size_t o = static_cast<size_t>( r ) * H + n;
+								const double ref = __half2float( a[o] ) + static_cast<double>( sw ) * __half2float( hso[o] ), got = __half2float( b[o] );
+								d2 += ref * got; na += ref * ref; nb += got * got;
+							}
+							std::printf( "    owner %d row %d: cosine %.6f slot %d w %.5f (ref %.5f)\n", rk, r, d2 / std::sqrt( na * nb ), hw_i[r * W + K], __half2float( hw_w[r * W + K] ), sw );
+						}
+						bad += std::abs( static_cast<int>( __half_as_ushort( __float2half( sw ) ) ) - static_cast<int>( __half_as_ushort( hw_w[r * W + K] ) ) ) > 1;
+						double d2 = 0, na = 0, nb = 0;
+						for ( int n = 0; n < H; ++n ) {
+							const size_t o = static_cast<size_t>( r ) * H + n;
+							const double ref = __half2float( a[o] ) + static_cast<double>( sw ) * __half2float( hso[o] ), got = __half2float( b[o] );
+							d2 += ref * got; na += ref * ref; nb += got * got;
+							maxd = std::fmax( maxd, std::fabs( ref - got ) );
+						}
+						worst = std::fmin( worst, d2 / std::sqrt( na * nb ) );
+					}
+					if ( rk == owner ) {
+						bad += worst < 0.9999;
+						std::printf( "  [shared] rows %d trial %d owner %d (distinct %d/%d/%d/%d): cosine %.6f, max |diff| %.4g\n", R, trial, owner, distinct[0], distinct[1],
+							distinct[2], distinct[3], worst, maxd );
+					}
+				}
+			}
+		}
+		std::printf( "[shared] %s (%ld mismatches)\n", bad == 0 ? "OK" : "FAIL", bad );
+		return bad == 0 ? 0 : 1;
+	}
 
 	auto make_routes = [&]( int n ) {
 		std::vector<int> hi( SETS * K );

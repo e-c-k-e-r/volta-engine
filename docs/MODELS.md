@@ -230,6 +230,9 @@ BF16 experts, a BF16 n-gram table and the tokenizer / chat template under `token
   `RadixArk/Qwen4-35B-A3B-Dflash2`: 2 KV heads, each held by two of the four GPUs) is tapped at the layers its `target_layer_ids` name, at the
   boundary after each, in the form it was trained on: an SGLang / SpecForge export (`specforge_artifact.format` `sglang`, as RadixArk's) reads the
   next layer's attention-site input (the mix of the streams that sublayer reads), other drafters (Flash-Next's) the mean of the streams.
+* **Shared expert.** With NVFP4 experts and an NVFP4 shared expert at `tp` > 1 every rank holds the shared expert, and at decode rows (1-8) it runs as one more
+  route of each row in the routed-expert kernels of the rank whose experts were chosen least that call (`moe_shared_routed`), so no rank waits for
+  another's shared expert at the next site; otherwise (prefill, EXL3) it runs on rank 0 beside the routed experts.
 * **Context.** The 1M positions of the config fit at BF16 with one slot (11.1 GiB of buffers a GPU at TP=4, about 11 KB a token); the needle test passes at
   32K, 128K, 256K and 1M. QSA keeps the attention at about 2K tokens a row, but its indexer reads every pooled key: prefill and the selection grow with
   the context (see [PERFORMANCE.md](PERFORMANCE.md)).

@@ -32,6 +32,9 @@ struct MoELayerWeights {
 	uint8_t* bits_dev = nullptr;
 	int bits_max = 0;
 	bool bits_half = false;            // a width in the table is a half-integer rate (width codes above 8)
+	// NVFP4: a device table as device_ptrs' with num_local_experts + 1 entries, the last the shared expert (MoE::init_shared_ptrs), for decode rows
+	// whose routes carry it as one more route a row (MoE::forward's shared_gate_w); else null
+	void* shared_ptrs = nullptr;
 };
 
 // Device scratch for one MoE dispatch (single token, top_k routes). Allocated once at init.
@@ -126,8 +129,11 @@ struct MoERouter {
 		int top_k,
 		backend::stream_t stream = nullptr,
 		int rows = 1,
-		Dispatch* dispatch = nullptr   // the NVFP4 dispatch built in the same launch when it can (dispatch->built)
+		Dispatch* dispatch = nullptr,   // the NVFP4 dispatch built in the same launch when it can (dispatch->built)
+		bool shared_slot = false        // the indices / weights top_k + 1 a row, the last left for the shared expert (MoE::forward's shared_gate_w; shared_route_ok)
 	);
+	// True when route_softmax_topk can leave the shared expert's slot for this many rows (the fused router's decode rows)
+	static bool shared_route_ok( int rows, int hidden_size, int num_experts, int top_k );
 
 	static void combine(
 		const backend::half_t* expert_parts,
@@ -211,8 +217,15 @@ struct MoE {
 		const pod::MoEScratch& scratch,
 		float act_limit = 10.0f,
 		backend::stream_t stream = nullptr,
-		bool nv_disp_ready = false   // NVFP4: the router built scratch.nv_disp for these routes (MoERouter::Dispatch)
+		bool nv_disp_ready = false,   // NVFP4: the router built scratch.nv_disp for these routes (MoERouter::Dispatch)
+		// NVFP4 decode rows (not null: the shared expert's gate weight [hidden]): the routes top_k + 1 a row, the last the shared expert's, filled
+		// here: the rank whose expert range holds the fewest distinct chosen experts (ties: the lowest rank; ranks = num_experts / num_local_experts)
+		// runs the shared expert (weights.shared_ptrs' last entry) with weight sigmoid( x . shared_gate_w ), the others skip it
+		const backend::half_t* shared_gate_w = nullptr
 	);
+	// NVFP4: weights.shared_ptrs, the expert table with the shared expert's gate / up / down as local expert num_local_experts
+	static void init_shared_ptrs( pod::MoELayerWeights& weights, const pod::LinearWeight& gate, const pod::LinearWeight& up, const pod::LinearWeight& down,
+		pod::MemoryArena& arena, backend::stream_t stream = nullptr );
 };
 
 } // namespace engine::modules

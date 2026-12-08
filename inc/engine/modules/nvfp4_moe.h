@@ -28,6 +28,13 @@ struct NVFP4ExpertTable {
 	int min_expert;   // global id of local expert 0; routes outside [min_expert, min_expert + num_local) are skipped
 	int hidden;       // H
 	int inter;        // I
+	// The shared expert routed by the row kernels (decode rows; not null: local expert num_local - 1, the routes topk a row with the last the
+	// shared expert's slot, which the kernels fill): the gate weight [hidden], the ranks (each num_local - 1 experts from rank * (num_local - 1)),
+	// and the routes' indices / weights to write the slot into. The dispatch lists the routed experts only (num_local - 1 of them)
+	const backend::half_t* sh_gate = nullptr;
+	int sh_ranks = 0;
+	int* sh_idx = nullptr;
+	backend::half_t* sh_wt = nullptr;
 };
 
 // Dispatch buffer (ints): [0] active experts, [MOE_NVFP4_DISP_HDR + e] routes of local expert e, [HDR + E + i] i-th active expert,

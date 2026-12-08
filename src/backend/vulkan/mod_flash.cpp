@@ -248,7 +248,8 @@ void Attention::forward_sparse( const pod::KVRef& kv, const pod::TensorView& q, 
 void trellis_weight_forward( const pod::TensorView& x, const pod::LinearWeight& w, pod::TensorView& out, backend::stream_t stream );
 
 void MoERouter::route_softmax_topk( const pod::TensorView& x, const pod::TensorView& router_weights, int* d_topk_indices, backend::half_t* d_topk_weights, int hidden_size, int num_experts,
-	int top_k, backend::stream_t stream, int rows, Dispatch* ) {
+	int top_k, backend::stream_t stream, int rows, Dispatch*, bool shared ) {
+	ENGINE_ASSERT( !shared, "MoERouter::route_softmax_topk (Vulkan): the shared expert's slot is CUDA only" );
 	ENGINE_ASSERT( rows >= 1 && rows <= pod::MAX_ROWS && top_k <= 16 && top_k <= num_experts && num_experts <= 512 && hidden_size % 128 == 0,
 		"MoERouter::route_softmax_topk (Vulkan): rows / top_k / num_experts / hidden_size out of range" );
 	static const int round_fp16 = ( engine::runtime::options != nullptr && engine::runtime::options().router_fp16 ) ? 1 : 0;
@@ -311,6 +312,10 @@ void MoE::init_device_ptrs( pod::MoELayerWeights& weights, pod::MemoryArena& are
 }
 
 bool MoE::fused_decode( const pod::MoELayerWeights&, const pod::MoEScratch&, int ) { return false; }
+bool MoERouter::shared_route_ok( int, int, int, int ) { return false; }
+void MoE::init_shared_ptrs( pod::MoELayerWeights&, const pod::LinearWeight&, const pod::LinearWeight&, const pod::LinearWeight&, pod::MemoryArena&, backend::stream_t ) {
+	ENGINE_UNSUPPORTED( "MoE::init_shared_ptrs" );
+}
 
 pod::MoEScratch MoE::alloc_scratch( pod::MemoryArena&, int, int, int, int, int, bool ) {
 	return pod::MoEScratch{};
@@ -329,7 +334,8 @@ void count_heat( const pod::MoELayerWeights& weights, const int* d_topk_indices,
 } // namespace
 
 void MoE::forward( const pod::TensorView& x, const pod::MoELayerWeights& weights, const int* d_topk_indices, const backend::half_t* d_topk_weights, pod::TensorView& out, int start_expert, int end_expert,
-	const pod::MoEScratch&, float act_limit, backend::stream_t stream, bool ) {
+	const pod::MoEScratch&, float act_limit, backend::stream_t stream, bool, const backend::half_t* shared_gate_w ) {
+	ENGINE_ASSERT( shared_gate_w == nullptr, "MoE::forward (Vulkan): the shared route is CUDA only" );
 	ENGINE_ASSERT( weights.type == pod::QuantType::TRELLIS || weights.type == pod::QuantType::FP16 || weights.type == pod::QuantType::GGUF ||
 		weights.type == pod::QuantType::NVFP4, "MoE::forward (Vulkan): TRELLIS, FP16, GGUF or NVFP4 experts only" );
 	// GGUF experts on few rows: on the device (no route read-back), when the experts are stacked

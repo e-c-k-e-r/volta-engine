@@ -358,8 +358,9 @@ void router_softmax_select_kernel(
 // the k-th joins in; the softmax over the chosen is router_softmax_select_kernel's. The sums run in another order than the two-kernel path's
 // FMA chains (a route can differ at an FP32 near-tie); a row's logits do not depend on the other rows. With disp the last block also builds
 // the NVFP4 dispatch of this rank's experts (nvfp4_moe_dispatch's), so the expert pass skips that launch. done: the finished blocks, left
-// zero for the next call
-template <int PARTS, int EPL>
+// zero for the next call. WIDE: the indices / weights top_k + 1 a row, the last the shared expert's slot, which the expert kernels fill
+// (MoE::forward's shared_gate_w); the dispatch lists the routes' indices in that layout
+template <int PARTS, int EPL, bool WIDE = false>
 __global__ __launch_bounds__( 256 )
 void router_mma_softmax_kernel(
 	const half* __restrict__ x,
@@ -378,6 +379,7 @@ void router_mma_softmax_kernel(
 	int num_local,
 	uint32_t* __restrict__ heat
 ) {
+	const int W = top_k + ( WIDE ? 1 : 0 );
 	__shared__ __align__( 16 ) float s_red[8][8][32];
 	__shared__ int s_flag;
 	__shared__ int s_sel[8 * 16];   // the chosen experts, for the dispatch
@@ -490,8 +492,8 @@ void router_mma_softmax_kernel(
 		for ( int i = 0; i < top_k; ++i ) sum += __shfl_sync( 0xffffffff, ex, i );
 		if ( lane < top_k ) {
 			const int chosen = static_cast<int>( ~static_cast<unsigned>( mine ) );
-			topk_indices[row * top_k + lane] = chosen;
-			topk_weights[row * top_k + lane] = __float2half_rn( ex / sum );
+			topk_indices[row * W + lane] = chosen;
+			topk_weights[row * W + lane] = __float2half_rn( ex / sum );
 			s_sel[row * top_k + lane] = chosen;
 		}
 	}
@@ -503,7 +505,7 @@ void router_mma_softmax_kernel(
 	int* list = disp + MOE_NVFP4_DISP_HDR + 2 * num_local;
 	for ( int rt = threadIdx.x; rt < rows * top_k; rt += blockDim.x ) {
 		const int le = s_sel[rt] - min_expert;
-		if ( static_cast<unsigned>( le ) < static_cast<unsigned>( num_local ) ) list[le * MOE_NVFP4_ROWS + atomicAdd( &s_cnt[le], 1 )] = rt;
+		if ( static_cast<unsigned>( le ) < static_cast<unsigned>( num_local ) ) list[le * MOE_NVFP4_ROWS + atomicAdd( &s_cnt[le], 1 )] = WIDE ? ( rt / top_k ) * W + rt % top_k : rt;
 	}
 	__syncthreads();
 	for ( int le = threadIdx.x; le < num_local; le += blockDim.x ) {
@@ -763,6 +765,20 @@ void MoERouter::route_topk(
 	);
 }
 
+namespace {
+// router_mma_softmax_kernel's shapes (the decode rows of the fused router)
+bool fused_router_ok( int rows, int hidden_size, int num_experts, int top_k ) {
+	static const bool fused = engine::runtime::options().router_fused;
+	const int parts = hidden_size / 512, epl = num_experts / 32;
+	return fused && rows <= 8 && hidden_size % 512 == 0 && num_experts % 32 == 0 && top_k <= 16 &&
+		( ( parts == 4 && ( epl == 8 || epl == 16 ) ) || ( ( parts == 5 || parts == 1 ) && epl == 16 ) );
+}
+}
+
+bool MoERouter::shared_route_ok( int rows, int hidden_size, int num_experts, int top_k ) {
+	return rows >= 1 && top_k < 16 && num_experts <= ROUTER_MAX_EXPERTS && fused_router_ok( rows, hidden_size, num_experts, top_k );
+}
+
 void MoERouter::route_softmax_topk(
 	const pod::TensorView& x,
 	const pod::TensorView& router_weights,
@@ -773,15 +789,16 @@ void MoERouter::route_softmax_topk(
 	int top_k,
 	cudaStream_t stream,
 	int rows,
-	Dispatch* dispatch
+	Dispatch* dispatch,
+	bool shared_slot
 ) {
 	ENGINE_ASSERT( rows >= 1 && rows <= pod::MAX_ROWS, "MoERouter::route_softmax_topk: rows out of range" );
+	ENGINE_ASSERT( !shared_slot || shared_route_ok( rows, hidden_size, num_experts, top_k ), "MoERouter::route_softmax_topk: the shared expert's slot needs the fused router" );
 	ENGINE_ASSERT( top_k <= 16 && num_experts <= ROUTER_MAX_EXPERTS && hidden_size % 128 == 0 && hidden_size / 128 <= ROUTER_MAX_KSLICES,
 		"MoERouter::route_softmax_topk: top_k / num_experts / hidden_size out of range" );
 	static const int round_fp16 = engine::runtime::options().router_fp16 ? 1 : 0;
-	static const bool fused = engine::runtime::options().router_fused;
-	const int parts = hidden_size / 512, epl = num_experts / 32;
-	if ( fused && rows <= 8 && hidden_size % 512 == 0 && num_experts % 32 == 0 && top_k <= 16 && ( ( parts == 4 && ( epl == 8 || epl == 16 ) ) || ( ( parts == 5 || parts == 1 ) && epl == 16 ) ) ) {
+	if ( fused_router_ok( rows, hidden_size, num_experts, top_k ) ) {
+		const int parts = hidden_size / 512, epl = num_experts / 32;
 		// one launch (router_mma_softmax_kernel); its completion count is zeroed once per device and left zero by every call
 		static bool zeroed[64] = {};
 		const int device = backend::get_device();
@@ -794,9 +811,9 @@ void MoERouter::route_softmax_topk(
 		const dim3 grid( num_experts / 32, parts );
 		// the NVFP4 dispatch too when asked (a local expert count that fits the kernel's shared counts)
 		const bool disp = dispatch != nullptr && dispatch->disp != nullptr && dispatch->num_local <= ROUTER_MAX_EXPERTS;
-		#define ROUTER_MMA( P, L ) router_mma_softmax_kernel<P, L><<<grid, 256, 0, stream>>>( x.ptr<const half>(), router_weights.ptr<const half>(), partials, done, \
-			d_topk_indices, d_topk_weights, hidden_size, num_experts, top_k, rows, round_fp16, disp ? dispatch->disp : nullptr, disp ? dispatch->min_expert : 0, \
-			disp ? dispatch->num_local : 0, disp ? dispatch->heat : nullptr )
+		#define ROUTER_MMA( P, L ) ( shared_slot ? router_mma_softmax_kernel<P, L, true> : router_mma_softmax_kernel<P, L> )<<<grid, 256, 0, stream>>>( x.ptr<const half>(), \
+			router_weights.ptr<const half>(), partials, done, d_topk_indices, d_topk_weights, hidden_size, num_experts, top_k, rows, round_fp16, disp ? dispatch->disp : nullptr, \
+			disp ? dispatch->min_expert : 0, disp ? dispatch->num_local : 0, disp ? dispatch->heat : nullptr )
 		if ( parts == 4 && epl == 8 ) ROUTER_MMA( 4, 8 );
 		else if ( parts == 4 ) ROUTER_MMA( 4, 16 );
 		else if ( parts == 5 ) ROUTER_MMA( 5, 16 );
@@ -1052,6 +1069,37 @@ void MoE::init_device_ptrs(
 	}
 }
 
+void MoE::init_shared_ptrs( pod::MoELayerWeights& weights, const pod::LinearWeight& gate, const pod::LinearWeight& up, const pod::LinearWeight& down,
+	pod::MemoryArena& arena, cudaStream_t stream ) {
+	ENGINE_ASSERT( weights.type == pod::QuantType::NVFP4 && gate.type == pod::QuantType::NVFP4 && up.type == pod::QuantType::NVFP4 && down.type == pod::QuantType::NVFP4 &&
+		up.w0.shape[0] == weights.up[0].w0.shape[0] && down.w0.shape[0] == weights.down[0].w0.shape[0] && gate.w0.shape[1] == weights.gate[0].w0.shape[1],
+		"MoE::init_shared_ptrs: the shared expert must be an NVFP4 expert of the routed experts' shape" );
+	// init_device_ptrs' NVFP4 table with one more entry, the shared expert
+	const int E = weights.num_local_experts + 1;
+	std::vector<const void*> h_ptrs( 6 * E );
+	std::vector<float> h_g( 3 * E );
+	for ( int e = 0; e < E; ++e ) {
+		const pod::LinearWeight& g = e < E - 1 ? weights.gate[e] : gate;
+		const pod::LinearWeight& u = e < E - 1 ? weights.up[e] : up;
+		const pod::LinearWeight& d = e < E - 1 ? weights.down[e] : down;
+		h_ptrs[0 * E + e] = g.w0.data;
+		h_ptrs[1 * E + e] = g.w1.data;
+		h_ptrs[2 * E + e] = u.w0.data;
+		h_ptrs[3 * E + e] = u.w1.data;
+		h_ptrs[4 * E + e] = d.w0.data;
+		h_ptrs[5 * E + e] = d.w1.data;
+		h_g[0 * E + e] = g.alpha;
+		h_g[1 * E + e] = u.alpha;
+		h_g[2 * E + e] = d.alpha;
+	}
+	const size_t pb = 6 * E * sizeof( const void* );
+	char* dv = static_cast<char*>( engine::core::arena_alloc( arena, pb + 3 * E * sizeof( float ) ) );
+	CUDA_CHECK( cudaMemcpyAsync( dv, h_ptrs.data(), pb, cudaMemcpyHostToDevice, stream ) );
+	CUDA_CHECK( cudaMemcpyAsync( dv + pb, h_g.data(), 3 * E * sizeof( float ), cudaMemcpyHostToDevice, stream ) );
+	CUDA_CHECK( cudaStreamSynchronize( stream ) );
+	weights.shared_ptrs = dv;
+}
+
 pod::MoEScratch MoE::alloc_scratch(
 	pod::MemoryArena& arena,
 	int num_local_experts,
@@ -1168,7 +1216,8 @@ void MoE::forward(
 	const pod::MoEScratch& scratch,
 	float act_limit,
 	cudaStream_t stream,
-	bool nv_disp_ready
+	bool nv_disp_ready,
+	const half* shared_gate_w
 ) {
 	const int rows = ( out.ndim >= 2 && out.shape[0] > 0 ) ? out.shape[0] : 1;
 	// Concurrent expert groups: a rank has ~2 active experts at one row, ~13 at eight, all 72 in a prefill chunk, and
@@ -1256,8 +1305,12 @@ void MoE::forward(
 	}
 	if ( weights.type == pod::QuantType::NVFP4 ) {
 		ENGINE_ASSERT( scratch.nv_ctr != nullptr && weights.device_ptrs != nullptr && act_limit >= 0.0f, "MoE::forward: NVFP4 experts need nvfp4 scratch and init_device_ptrs" );
-		const int E = weights.num_local_experts;
-		const char* base = static_cast<const char*>( weights.staged_ptrs != nullptr ? weights.staged_ptrs : weights.device_ptrs );   // a prefill layer reads its cold experts from the stage buffer
+		const bool with_shared = shared_gate_w != nullptr;
+		ENGINE_ASSERT( !with_shared || ( weights.shared_ptrs != nullptr && weights.staged_ptrs == nullptr && rows <= pod::MAX_BATCH && ( rows == 1 || nv_disp_ready ) &&
+			weights.num_local_experts % 32 == 0 && weights.num_experts > 0 && weights.num_experts <= 512 ), "MoE::forward: the shared route needs init_shared_ptrs, decode rows and the router's dispatch" );
+		// with_shared: the table with the shared expert as one more local expert, routes top_k + 1 wide
+		const int E = weights.num_local_experts + ( with_shared ? 1 : 0 ), topk = weights.top_k + ( with_shared ? 1 : 0 );
+		const char* base = static_cast<const char*>( with_shared ? weights.shared_ptrs : weights.staged_ptrs != nullptr ? weights.staged_ptrs : weights.device_ptrs );   // a prefill layer reads its cold experts from the stage buffer
 		const uint8_t* const* pp = reinterpret_cast<const uint8_t* const*>( base );
 		const float* gg = reinterpret_cast<const float*>( base + 6 * E * sizeof( const void* ) );
 		NVFP4ExpertTable t;
@@ -1267,6 +1320,12 @@ void MoE::forward(
 		t.min_expert = start_expert;
 		t.hidden = x.shape[x.ndim - 1];
 		t.inter = weights.up[0].w0.shape[0];   // up's packed codes are [inter, hidden / 2] bytes
+		if ( with_shared ) {
+			t.sh_gate = shared_gate_w;
+			t.sh_ranks = weights.num_experts / weights.num_local_experts;
+			t.sh_idx = const_cast<int*>( d_topk_indices );
+			t.sh_wt = const_cast<half*>( d_topk_weights );
+		}
 		// Chunks with moe_tiled_routes routes an expert or more (over all ranks' experts) take the tiled path: the routes sorted by expert into tiles of
 		// 64, an expert's weights decoded once per 32 of its rows (bench_nvfp4_moe: level with the row kernels at 2.5 to 4 routes an expert, ahead
 		// from 5)
@@ -1279,9 +1338,9 @@ void MoE::forward(
 		}
 		for ( int r0 = 0; r0 < rows; r0 += MOE_NVFP4_ROWS ) {
 			const int rn = MIN( MOE_NVFP4_ROWS, rows - r0 );
-			NVFP4MoE::forward_rows( t, x.ptr<const half>() + static_cast<size_t>( r0 ) * t.hidden, d_topk_indices + static_cast<size_t>( r0 ) * weights.top_k,
-				d_topk_weights + static_cast<size_t>( r0 ) * weights.top_k, rn, weights.top_k, scratch.nv_h, scratch.nv_partial, scratch.nv_disp, scratch.nv_ctr, weights.heat, act_limit,
-				out.ptr<half>() + static_cast<size_t>( r0 ) * t.hidden, stream, nv_disp_ready && rows == rn );
+			NVFP4MoE::forward_rows( t, x.ptr<const half>() + static_cast<size_t>( r0 ) * t.hidden, d_topk_indices + static_cast<size_t>( r0 ) * topk,
+				d_topk_weights + static_cast<size_t>( r0 ) * topk, rn, topk, scratch.nv_h, scratch.nv_partial, scratch.nv_disp, scratch.nv_ctr,
+				with_shared ? nullptr : weights.heat, act_limit, out.ptr<half>() + static_cast<size_t>( r0 ) * t.hidden, stream, nv_disp_ready && rows == rn );
 		}
 		return;
 	}
