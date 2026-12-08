@@ -205,6 +205,12 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
 * **The fused HC site prefetching the next sublayer's weights into L2** (the GDN input projections or q / k / v after the MoE, the router after
   attention; prefetch.global.L2 spread over the grid while the site waits): bench_decode 8 rows 7.068 -> 7.093 ms, 1 row 5.102 -> 5.088.
   The hook's own code cost the site ~0.07-0.1 ms a forward with the prefetch off (the site's code is fetched cold at every launch).
+* **Slimming the Qwen4-35B-A3B fused router's last-block tail** (2200 -> 1520 instructions: every warp through the selection so its shuffles
+  need no divergent fallbacks, a lane's experts consecutive so its partials load as 16-byte vectors, FP16 rounding a template flag; routes
+  identical by bench_router CHECK / TIES / SHARED): the stamped partials + keys phase 3.06 -> 1.86 us, but bench_decode 8 rows level (7.003
+  -> 7.001 ms) and 1 row 5.008 -> 5.061 (the seven extra warps' issue slots). Run twice in a row, the tail takes 9.3 us cold and ~4.6 warm,
+  so half of it is instruction fetch, yet the code cut did not move the forward. Building the dispatch in one warp (no block barriers):
+  dispatch phase 1.96 -> 2.87 us.
 * **DeepSeek-V4.1's fused HC site leaving the next site's comb (the Sinkhorn, one thread) to its own kernel on a side stream beside the
   sublayer:** bench_decode 8 rows 27.55 -> 28.12 ms (the Sinkhorn inside the site; site off 27.79), 1 row level. An nsys node trace shows
   ~5 ms a forward of idle gaps from the per-site fork and join, more than the ~6 us a site the Sinkhorn costs on the site's path.
