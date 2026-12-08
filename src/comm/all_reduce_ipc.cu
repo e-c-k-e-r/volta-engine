@@ -1512,9 +1512,9 @@ void all_reduce_gated_norm_kernel(
 // all_reduce_ring_kernel followed by the mHC post-step (HyperConnection::update with a comb matrix): x[r, h, :] = post[r, h] * y[r, :] + sum_g comb[r, g, h] *
 // x[r, g, :] over the fp32 streams x [rows, 4, hidden], in the same fma order as hc_apply_kernel. Grid (rows, column groups): every block publishes the whole row
 // (idempotent, as in all_reduce_gated_norm_kernel), then updates its own columns of all four streams, so the in-place update never crosses a block. y is not
-// written back.
+// written back. Decode rows over LL lines take all_reduce_hc_apply_ll_kernel.
 constexpr int AR_HC_GROUPS = 4;
-template <int NR, bool LL>
+template <int NR>
 __global__ __launch_bounds__( 256 )
 void all_reduce_hc_apply_kernel(
 	int rank,
@@ -1538,13 +1538,6 @@ void all_reduce_hc_apply_kernel(
 	const uint4* r_ptrs[NR];
 	const size_t per = ( n4 + gridDim.y - 1 ) / gridDim.y;
 	const size_t u_end = min( n4, ( blockIdx.y + 1 ) * per );
-#if AR_LL
-	if constexpr ( LL ) {
-		ll_send<NR>( src_y, peer_slots, rank, stage, row, n4, blockIdx.y * per, u_end, seq );
-		ll_lines<NR>( r_ptrs, peer_slots, rank, stage, row, n4 );
-	}
-	else
-#endif
 	{
 		uint8_t* my_staging = static_cast<uint8_t*>( const_cast<void*>( peer_slots[rank] ) ) + ( (size_t) stage * 4 + rank ) * IPC_SLOT_BYTES;
 		uint4* my_slot = reinterpret_cast<uint4*>( my_staging ) + row * n4;
@@ -1570,14 +1563,8 @@ void all_reduce_hc_apply_kernel(
 	float* x_row = x + static_cast<size_t>( row ) * 4 * row_elems;
 	for ( size_t i = blockIdx.y * per + threadIdx.x; i < u_end; i += blockDim.x ) {
 		__half hp[NR][8];
-#if AR_LL
-		if constexpr ( LL ) ll_gather<NR>( hp, src_y[i], r_ptrs, i, seq );
-		else
-#endif
-		{
-			#pragma unroll
-			for ( int r = 0; r < NR; ++r ) *reinterpret_cast<uint4*>( hp[r] ) = r_ptrs[r][i];
-		}
+		#pragma unroll
+		for ( int r = 0; r < NR; ++r ) *reinterpret_cast<uint4*>( hp[r] ) = r_ptrs[r][i];
 		float yk[8];
 		#pragma unroll
 		for ( int k = 0; k < 8; ++k ) {
@@ -1611,6 +1598,124 @@ void all_reduce_hc_apply_kernel(
 }
 
 #if AR_LL
+// all_reduce_hc_apply_kernel for decode rows over LL lines, as all_reduce_ll_kernel exchanges them (grid hidden / 128 blocks, warp w the rows w and w + 8,
+// lane j the 4 columns d0 + 4 j, every peer line read at once, one thread a peer polling first): the same sums (own row first, then the peers in rank
+// order from this one), rounded to fp16, and the same post-step fma order
+template <int NR>
+__global__ __launch_bounds__( 256 )
+void all_reduce_hc_apply_ll_kernel(
+	int rank,
+	const void* __restrict__ p0, const void* __restrict__ p1, const void* __restrict__ p2, const void* __restrict__ p3,
+	uint32_t* __restrict__ f0, uint32_t* __restrict__ f1, uint32_t* __restrict__ f2, uint32_t* __restrict__ f3,
+	const half* __restrict__ y,
+	float* __restrict__ x,
+	const float* __restrict__ post,
+	const float* __restrict__ comb,
+	int hidden_size,
+	int rows
+) {
+	const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, d0 = blockIdx.x * 128, d = d0 + lane * 4, h4 = hidden_size / 4;
+	const void* peer_slots[4] = { p0, p1, p2, p3 };
+	uint32_t* const my_flags = rank == 0 ? f0 : rank == 1 ? f1 : rank == 2 ? f2 : f3;
+	const uint32_t seq = ar_next_seq( my_flags ), stage = seq & 3;
+	const uint8_t* own_slots = static_cast<const uint8_t*>( rank == 0 ? p0 : rank == 1 ? p1 : rank == 2 ? p2 : p3 );
+	auto own_line = [&]( int q ) { return reinterpret_cast<const uint4*>( own_slots + ( (size_t) stage * 4 + q ) * IPC_SLOT_BYTES ); };
+	constexpr int K = ( pod::MAX_BATCH + 7 ) / 8;
+	uint2 mine[K];
+	uint4 lv[K][NR];   // [k][offset]: the line of rank ( rank + offset ) % NR
+	#pragma unroll
+	for ( int k = 0; k < K; ++k ) {
+		const int r = warp + 8 * k;
+		#pragma unroll
+		for ( int o = 0; o < NR; ++o ) lv[k][o] = make_uint4( 0, seq, 0, seq );
+		if ( r < rows ) {
+			mine[k] = *reinterpret_cast<const uint2*>( y + static_cast<size_t>( r ) * hidden_size + d );
+			#pragma unroll
+			for ( int p = 0; p < NR; ++p ) {
+				if ( p == rank ) continue;
+				uint4* dst = reinterpret_cast<uint4*>( static_cast<uint8_t*>( const_cast<void*>( peer_slots[p] ) ) + ( (size_t) stage * 4 + rank ) * IPC_SLOT_BYTES );
+				ll_store( dst + static_cast<size_t>( r ) * h4 + d / 4, mine[k].x, mine[k].y, seq );
+			}
+		}
+	}
+	// the streams, post and comb while the peers' lines are on their way
+	float4 xv[K][4];
+	float post_r[K][4], comb_r[K][4][4];
+	#pragma unroll
+	for ( int k = 0; k < K; ++k ) {
+		const int r = warp + 8 * k;
+		if ( r >= rows ) continue;
+		#pragma unroll
+		for ( int o = 1; o < NR; ++o ) lv[k][o] = hcx_ll_read( own_line( ( rank + o ) % NR ) + static_cast<size_t>( r ) * h4 + d / 4 );
+		#pragma unroll
+		for ( int g = 0; g < 4; ++g ) xv[k][g] = *reinterpret_cast<const float4*>( x + ( static_cast<size_t>( r ) * 4 + g ) * hidden_size + d );
+		#pragma unroll
+		for ( int h = 0; h < 4; ++h ) {
+			post_r[k][h] = post[static_cast<size_t>( r ) * 4 + h];
+			#pragma unroll
+			for ( int g = 0; g < 4; ++g ) comb_r[k][h][g] = comb[( static_cast<size_t>( r ) * 4 + h ) * 4 + g];
+		}
+	}
+	bool ready = true;
+	#pragma unroll
+	for ( int k = 0; k < K; ++k ) {
+		#pragma unroll
+		for ( int o = 1; o < NR; ++o ) ready = ready && lv[k][o].y == seq && lv[k][o].w == seq;
+	}
+	if ( !__syncthreads_and( ready ) ) {
+		if ( tid < NR && tid != rank ) hcx_probe( own_line( tid ) + static_cast<size_t>( rows - 1 ) * h4 + ( d0 + 124 ) / 4, seq );
+		__syncthreads();
+		#pragma unroll
+		for ( int k = 0; k < K; ++k ) {
+			const int r = warp + 8 * k;
+			if ( r >= rows ) continue;
+			for ( ;; ) {
+				bool all = true;
+				#pragma unroll
+				for ( int o = 1; o < NR; ++o ) {
+					if ( lv[k][o].y != seq || lv[k][o].w != seq ) {
+						lv[k][o] = hcx_ll_read( own_line( ( rank + o ) % NR ) + static_cast<size_t>( r ) * h4 + d / 4 );
+						all = all && lv[k][o].y == seq && lv[k][o].w == seq;
+					}
+				}
+				if ( all ) break;
+				__nanosleep( 200 );
+			}
+		}
+	}
+	#pragma unroll
+	for ( int k = 0; k < K; ++k ) {
+		const int r = warp + 8 * k;
+		if ( r >= rows ) continue;
+		const half* own = reinterpret_cast<const half*>( &mine[k] );
+		float yk[4];
+		#pragma unroll
+		for ( int q = 0; q < 4; ++q ) {
+			float sum = __half2float( own[q] );
+			#pragma unroll
+			for ( int o = 1; o < NR; ++o ) {
+				const uint2 v = make_uint2( lv[k][o].x, lv[k][o].z );
+				sum += __half2float( reinterpret_cast<const half*>( &v )[q] );
+			}
+			yk[q] = __half2float( __float2half_rn( sum ) );   // y is stored as fp16 between the reduction and the update
+		}
+		const float xg[4][4] = { { xv[k][0].x, xv[k][0].y, xv[k][0].z, xv[k][0].w }, { xv[k][1].x, xv[k][1].y, xv[k][1].z, xv[k][1].w },
+			{ xv[k][2].x, xv[k][2].y, xv[k][2].z, xv[k][2].w }, { xv[k][3].x, xv[k][3].y, xv[k][3].z, xv[k][3].w } };
+		#pragma unroll
+		for ( int h = 0; h < 4; ++h ) {
+			float o[4];
+			#pragma unroll
+			for ( int q = 0; q < 4; ++q ) {
+				o[q] = post_r[k][h] * yk[q];
+				#pragma unroll
+				for ( int g = 0; g < 4; ++g ) o[q] = fmaf( comb_r[k][g][h], xg[g][q], o[q] );
+			}
+			*reinterpret_cast<float4*>( x + ( static_cast<size_t>( r ) * 4 + h ) * hidden_size + d ) = make_float4( o[0], o[1], o[2], o[3] );
+		}
+	}
+	ar_retire_n( my_flags, seq, gridDim.x );
+}
+
 // Decode-sized rows take the LL exchange (its lines need twice the data's bytes of a slot)
 static bool ll_rows( int rows, int hidden_size ) {
 	static const bool on = runtime::options().ar_ll;
@@ -1841,10 +1946,16 @@ void CollectiveRing::all_reduce_hc_apply(
 	const int hidden_size = y.shape[1];
 	ENGINE_ASSERT( rows >= 1 && rows <= AR_MAX_ROWS && static_cast<size_t>( rows ) * hidden_size * sizeof( half ) <= IPC_SLOT_BYTES, "all_reduce_hc_apply: rows out of range" );
 	ENGINE_ASSERT( hidden_size % 128 == 0, "all_reduce_hc_apply: hidden_size" );
-	auto kernel = ( nranks == 2 ) ? all_reduce_hc_apply_kernel<2, false> : all_reduce_hc_apply_kernel<4, false>;
 #if AR_LL
-	if ( ll_rows( rows, hidden_size ) ) kernel = ( nranks == 2 ) ? all_reduce_hc_apply_kernel<2, true> : all_reduce_hc_apply_kernel<4, true>;
+	if ( ll_rows( rows, hidden_size ) ) {
+		auto ll = ( nranks == 2 ) ? all_reduce_hc_apply_ll_kernel<2> : all_reduce_hc_apply_ll_kernel<4>;
+		ll<<<dim3( hidden_size / 128 ), dim3( 256 ), 0, stream>>>( rank, peer_ptrs[0], peer_ptrs[1], peer_ptrs[2], peer_ptrs[3],
+			static_cast<uint32_t*>( sync_flags[0] ), static_cast<uint32_t*>( sync_flags[1] ), static_cast<uint32_t*>( sync_flags[2] ), static_cast<uint32_t*>( sync_flags[3] ),
+			y.ptr<const half>(), streams, post, comb, hidden_size, rows );
+		return;
+	}
 #endif
+	auto kernel = ( nranks == 2 ) ? all_reduce_hc_apply_kernel<2> : all_reduce_hc_apply_kernel<4>;
 	kernel<<<dim3( rows, AR_HC_GROUPS ), dim3( 256 ), 0, stream>>>(
 		rank, peer_ptrs[0], peer_ptrs[1], peer_ptrs[2], peer_ptrs[3],
 		static_cast<uint32_t*>( sync_flags[0] ), static_cast<uint32_t*>( sync_flags[1] ), static_cast<uint32_t*>( sync_flags[2] ), static_cast<uint32_t*>( sync_flags[3] ),
