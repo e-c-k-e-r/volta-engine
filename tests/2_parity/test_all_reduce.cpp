@@ -14,6 +14,7 @@
 #include <thread>
 #include <atomic>
 #include <string>
+#include <random>
 
 // AR_DUMP=<prefix>: every test's outputs appended to <prefix>_<test>.bin, to compare two runs bit for bit (ar_ll on and off)
 static void dump( const char* test, const void* data, size_t bytes ) {
@@ -414,6 +415,116 @@ int main() {
 			ENGINE_ASSERT( mismatches == 0, "Fused all-reduce + hyper-connection post-step is not bit-identical to the two launches" );
 		}
 		std::printf( "    -> fused post-step PASS (bit-identical on all ranks).\n" );
+	}
+
+	// Test 4b: the whole GLM site in one kernel (all_reduce_hc_collapse_norm) against all_reduce_hc_apply + HyperConnection::collapse_norm: the
+	// streams, the normed row, the next site's post and comb, inv_rms, the mix logits and pre must be bit-identical on every rank
+	if ( R == 4 ) {
+		std::printf( "[*] Test 4b: AllReduce + post-step + next pre-step and norm in one kernel (GLM decode, hidden 4096)...\n" );
+		const int H = 4096, HC = 4, M = 24;
+		std::mt19937 rng( 7 );
+		std::normal_distribution<float> nd( 0.0f, 1.0f );
+		std::vector<float> h_fn( static_cast<size_t>( M ) * HC * H ), h_base( M ), h_scale( 3 );
+		std::vector<half> h_nw( H );
+		for ( auto& e : h_fn ) e = nd( rng ) * 0.02f;
+		for ( auto& e : h_base ) e = nd( rng ) * 0.5f;
+		h_scale = { 0.8f, 0.6f, 1.3f };
+		for ( auto& e : h_nw ) e = float_to_half( 1.0f + 0.1f * nd( rng ) );
+		for ( int rows4 : { 1, 2, 3, 8, 9, 16 } ) {
+			const size_t ny = static_cast<size_t>( rows4 ) * H, nx = static_cast<size_t>( rows4 ) * HC * H;
+			std::vector<half> h_y[ENGINE_NUM_GPUS];
+			std::vector<float> h_x( nx ), h_post( static_cast<size_t>( rows4 ) * HC ), h_comb( static_cast<size_t>( rows4 ) * HC * HC );
+			for ( auto& e : h_x ) e = nd( rng );
+			for ( auto& e : h_post ) e = 2.0f / ( 1.0f + std::exp( -nd( rng ) ) );
+			for ( auto& e : h_comb ) e = 0.25f + 0.1f * nd( rng );
+			for ( int d = 0; d < R; ++d ) {
+				h_y[d].resize( ny );
+				for ( auto& e : h_y[d] ) e = float_to_half( 0.5f * nd( rng ) );
+			}
+			// per path: streams, norm out (as floats of halves), post, comb, inv_rms, mix logits, pre
+			struct Out { std::vector<float> x, post, comb, inv, mix, pre; std::vector<half> n; };
+			std::vector<Out> fused( R ), split( R );
+			std::thread workers[ENGINE_NUM_GPUS];
+			for ( int d = 0; d < R; ++d ) {
+				workers[d] = std::thread( [&, d]() {
+					CUDA_CHECK( cudaSetDevice( d ) );
+					int sh_y[2] = { rows4, H };
+					pod::TensorView ty1 = engine::core::arena_alloc_tensor( arenas[d], pod::DType::FP16, sh_y, 2 );
+					pod::TensorView ty2 = engine::core::arena_alloc_tensor( arenas[d], pod::DType::FP16, sh_y, 2 );
+					CUDA_CHECK( cudaMemcpy( ty1.data, h_y[d].data(), ny * sizeof( half ), cudaMemcpyHostToDevice ) );
+					CUDA_CHECK( cudaMemcpy( ty2.data, h_y[d].data(), ny * sizeof( half ), cudaMemcpyHostToDevice ) );
+					auto up = [&]( const void* src, size_t bytes ) { void* p = nullptr; CUDA_CHECK( cudaMalloc( &p, bytes ) ); if ( src ) CUDA_CHECK( cudaMemcpy( p, src, bytes, cudaMemcpyHostToDevice ) ); else CUDA_CHECK( cudaMemset( p, 0, bytes ) ); return p; };
+					float* fn = static_cast<float*>( up( h_fn.data(), h_fn.size() * 4 ) );
+					float* base = static_cast<float*>( up( h_base.data(), h_base.size() * 4 ) );
+					float* scale = static_cast<float*>( up( h_scale.data(), h_scale.size() * 4 ) );
+					half* nw = static_cast<half*>( up( h_nw.data(), h_nw.size() * 2 ) );
+					void* bufs[2][7];
+					for ( int p = 0; p < 2; ++p ) {
+						bufs[p][0] = up( h_x.data(), nx * 4 );
+						bufs[p][1] = up( h_post.data(), h_post.size() * 4 );
+						bufs[p][2] = up( h_comb.data(), h_comb.size() * 4 );
+						bufs[p][3] = up( nullptr, rows4 * 4 );
+						bufs[p][4] = up( nullptr, static_cast<size_t>( rows4 ) * M * 4 );
+						bufs[p][5] = up( nullptr, static_cast<size_t>( rows4 ) * HC * 4 );
+						bufs[p][6] = up( nullptr, ny * 2 );
+					}
+					const bool ok = rings[d].all_reduce_hc_collapse_norm( ty1, static_cast<float*>( bufs[0][0] ), static_cast<float*>( bufs[0][1] ), static_cast<float*>( bufs[0][2] ),
+						fn, base, scale, reinterpret_cast<const engine::backend::half_t*>( nw ), static_cast<engine::backend::half_t*>( bufs[0][6] ), static_cast<float*>( bufs[0][3] ),
+						static_cast<float*>( bufs[0][4] ), static_cast<float*>( bufs[0][5] ), 20, 1e-6f, 1e-5f, 0.0f, streams[d] );
+					ENGINE_ASSERT( ok, "Test 4b: all_reduce_hc_collapse_norm declined the GLM shape" );
+					rings[d].all_reduce_hc_apply( ty2, static_cast<float*>( bufs[1][0] ), static_cast<const float*>( bufs[1][1] ), static_cast<const float*>( bufs[1][2] ), streams[d] );
+					pod::TensorView t_x = pod::make_tensor_2d( static_cast<float*>( bufs[1][0] ), pod::DType::FP32, rows4, HC * H );
+					pod::TensorView t_fn = pod::make_tensor_2d( fn, pod::DType::FP32, M, HC * H );
+					pod::TensorView t_base = pod::make_tensor_2d( base, pod::DType::FP32, 1, M );
+					pod::TensorView t_scale = pod::make_tensor_2d( scale, pod::DType::FP32, 1, 3 );
+					pod::TensorView t_nw = pod::make_tensor_2d( nw, pod::DType::FP16, 1, H );
+					pod::TensorView t_n = pod::make_tensor_2d( bufs[1][6], pod::DType::FP16, rows4, H );
+					pod::TensorView t_post = pod::make_tensor_2d( bufs[1][1], pod::DType::FP32, rows4, HC );
+					pod::TensorView t_comb = pod::make_tensor_2d( bufs[1][2], pod::DType::FP32, rows4, HC * HC );
+					pod::TensorView t_inv = pod::make_tensor_2d( bufs[1][3], pod::DType::FP32, rows4, 1 );
+					pod::TensorView t_mix = pod::make_tensor_2d( bufs[1][4], pod::DType::FP32, rows4, M );
+					pod::TensorView t_pre = pod::make_tensor_2d( bufs[1][5], pod::DType::FP32, rows4, HC );
+					ENGINE_ASSERT( engine::modules::HyperConnection::collapse_norm( t_x, t_fn, t_base, t_scale, t_nw, t_n, t_post, t_comb, t_inv, t_mix, t_pre, H, 20, 1e-6f, 1e-5f,
+						0.0f, streams[d], rows4 ), "Test 4b: collapse_norm declined the GLM shape" );
+					CUDA_CHECK( cudaStreamSynchronize( streams[d] ) );
+					for ( int p = 0; p < 2; ++p ) {
+						Out& o = p == 0 ? fused[d] : split[d];
+						auto down = [&]( std::vector<float>& v, void* src, size_t n ) { v.resize( n ); CUDA_CHECK( cudaMemcpy( v.data(), src, n * 4, cudaMemcpyDeviceToHost ) ); };
+						down( o.x, bufs[p][0], nx );
+						down( o.post, bufs[p][1], h_post.size() );
+						down( o.comb, bufs[p][2], h_comb.size() );
+						down( o.inv, bufs[p][3], rows4 );
+						down( o.mix, bufs[p][4], static_cast<size_t>( rows4 ) * M );
+						down( o.pre, bufs[p][5], static_cast<size_t>( rows4 ) * HC );
+						o.n.resize( ny );
+						CUDA_CHECK( cudaMemcpy( o.n.data(), bufs[p][6], ny * 2, cudaMemcpyDeviceToHost ) );
+						for ( void* b : bufs[p] ) (void) cudaFree( b );
+					}
+					(void) cudaFree( fn ); (void) cudaFree( base ); (void) cudaFree( scale ); (void) cudaFree( nw );
+				} );
+			}
+			for ( int d = 0; d < R; ++d ) workers[d].join();
+			auto diff = []( const void* a, const void* b, size_t n, size_t es ) { size_t c = 0; for ( size_t i = 0; i < n; ++i ) c += std::memcmp( static_cast<const char*>( a ) + i * es, static_cast<const char*>( b ) + i * es, es ) != 0; return c; };
+			size_t bad[7] = {};
+			for ( int d = 0; d < R; ++d ) {
+				const Out& f = fused[d];
+				for ( const Out* o : { &split[d], &fused[0] } ) {
+					bad[0] += diff( f.x.data(), o->x.data(), nx, 4 );
+					bad[1] += diff( f.n.data(), o->n.data(), ny, 2 );
+					bad[2] += diff( f.post.data(), o->post.data(), f.post.size(), 4 );
+					bad[3] += diff( f.comb.data(), o->comb.data(), f.comb.size(), 4 );
+					bad[4] += diff( f.inv.data(), o->inv.data(), f.inv.size(), 4 );
+					bad[5] += diff( f.mix.data(), o->mix.data(), f.mix.size(), 4 );
+					bad[6] += diff( f.pre.data(), o->pre.data(), f.pre.size(), 4 );
+				}
+			}
+			std::printf( "    rows %d: differing values: streams %zu, normed %zu, post %zu, comb %zu, inv_rms %zu, mix %zu, pre %zu\n", rows4, bad[0], bad[1], bad[2], bad[3],
+				bad[4], bad[5], bad[6] ); std::fflush( stdout );
+			size_t any = 0;
+			for ( size_t v : bad ) any += v;
+			ENGINE_ASSERT( any == 0, "Fused mHC site is not bit-identical to all_reduce_hc_apply + collapse_norm" );
+		}
+		std::printf( "    -> fused mHC site PASS (bit-identical on all ranks).\n" );
 	}
 
 	// Test 5: the all-reduce fused with Gemma 4's sandwich-norm residual add and the next norm (hidden 5376): every rank's residual and output

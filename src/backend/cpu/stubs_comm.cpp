@@ -28,6 +28,11 @@ __attribute__(( weak )) void CollectiveRing::all_reduce_hc_apply( pod::TensorVie
 	__builtin_unreachable();
 }
 
+__attribute__(( weak )) bool CollectiveRing::all_reduce_hc_collapse_norm( pod::TensorView&, float*, float*, float*, const float*, const float*, const float*,
+	const backend::half_t*, backend::half_t*, float*, float*, float*, int, float, float, float, backend::stream_t ) {
+	return false;
+}
+
 __attribute__(( weak )) bool CollectiveRing::hc_site_fits( int, int, int ) const {
 	return false;
 }

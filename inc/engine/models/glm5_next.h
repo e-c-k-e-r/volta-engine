@@ -426,6 +426,7 @@ private:
 	pod::TensorView mhc_inv_rms_;
 	pod::TensorView mhc_mix_logits_;
 	pod::TensorView mhc_pre_;
+	int front_normed_ = -1;   // the layer whose attention pre-step and input norm the previous layer's FFN site ran (CollectiveRing::all_reduce_hc_collapse_norm)
 	pod::TensorView mhc_post_;
 	pod::TensorView mhc_comb_;
 

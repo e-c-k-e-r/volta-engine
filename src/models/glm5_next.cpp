@@ -2086,6 +2086,13 @@ void Glm5NextPipeline::layer_body( int layer, Glm5NextLayerWeights& lw, int m, b
 	const bool fuse_reduce_update = false;
 #endif
 	const bool fuse_ffn_reduce = fuse_reduce_update && ring_ != nullptr && lw.hc_ffn_fn.data != nullptr && ( lw.is_moe || lw.dense_sliced );
+	// the attention site's all-reduce and post-step with the FFN's pre-step and norm (CollectiveRing::all_reduce_hc_collapse_norm); false when the shape does not fit
+	bool ffn_normed = false;
+	auto hc_site_ffn = [&]() {
+		return lw.hc_ffn_fn.data != nullptr && ring_->all_reduce_hc_collapse_norm( attn_out_, hidden_streams_.ptr<float>(), mhc_post_.ptr<float>(), mhc_comb_.ptr<float>(),
+			lw.hc_ffn_fn.ptr<const float>(), lw.hc_ffn_base.ptr<const float>(), lw.hc_ffn_scale.ptr<const float>(), lw.post_attn_norm.ptr<const backend::half_t>(),
+			norm_hidden_.ptr<backend::half_t>(), mhc_inv_rms_.ptr<float>(), mhc_mix_logits_.ptr<float>(), mhc_pre_.ptr<float>(), 20, 1e-6f, 1e-5f, 0.0f, stream );
+	};
 
 	// Debug (trace_layers): header (tag, rows, first position) then the last row's four streams; tag = layer after the layer, 100 + layer after attention
 	static const std::string& trace_path = runtime::options().trace_layers;
@@ -2108,7 +2115,9 @@ void Glm5NextPipeline::layer_body( int layer, Glm5NextLayerWeights& lw, int m, b
 		if ( lw.hc_attn_fn.data != nullptr ) {
 			// mHC pre-step: attention
 			// Collapse and the input RMSNorm (norm_hidden = rms_norm(collapsed)) in one launch when the shape allows
-			if ( !engine::modules::HyperConnection::collapse_norm(
+			const bool normed = front_normed_ == layer;   // the previous layer's FFN site ran this pre-step and norm
+			front_normed_ = -1;
+			if ( !normed && !engine::modules::HyperConnection::collapse_norm(
 				hidden_streams_, lw.hc_attn_fn, lw.hc_attn_base, lw.hc_attn_scale, lw.input_norm, norm_hidden_,
 				mhc_post_, mhc_comb_, mhc_inv_rms_, mhc_mix_logits_, mhc_pre_,
 				H, 20, 1e-6f, 1e-5f, 0.0f, stream, m
@@ -2204,8 +2213,9 @@ void Glm5NextPipeline::layer_body( int layer, Glm5NextLayerWeights& lw, int m, b
 			}
 
 			if ( ring_ && lw.hc_attn_fn.data != nullptr && fuse_reduce_update ) {
-				// the all-reduce and the mHC post-step (attention update) in one kernel
-				ring_->all_reduce_hc_apply( attn_out_, hidden_streams_.ptr<float>(), mhc_post_.ptr<const float>(), mhc_comb_.ptr<const float>(), stream );
+				// the all-reduce and the mHC post-step (attention update) in one kernel, with the FFN's pre-step and norm when the shape allows
+				ffn_normed = hc_site_ffn();
+				if ( !ffn_normed ) ring_->all_reduce_hc_apply( attn_out_, hidden_streams_.ptr<float>(), mhc_post_.ptr<const float>(), mhc_comb_.ptr<const float>(), stream );
 			}
 			else {
 				if ( ring_ ) {
@@ -2370,8 +2380,9 @@ void Glm5NextPipeline::layer_body( int layer, Glm5NextLayerWeights& lw, int m, b
 			}
 
 			if ( ring_ && lw.hc_attn_fn.data != nullptr && fuse_reduce_update ) {
-				// the all-reduce and the mHC post-step (attention update) in one kernel
-				ring_->all_reduce_hc_apply( attn_out_, hidden_streams_.ptr<float>(), mhc_post_.ptr<const float>(), mhc_comb_.ptr<const float>(), stream );
+				// the all-reduce and the mHC post-step (attention update) in one kernel, with the FFN's pre-step and norm when the shape allows
+				ffn_normed = hc_site_ffn();
+				if ( !ffn_normed ) ring_->all_reduce_hc_apply( attn_out_, hidden_streams_.ptr<float>(), mhc_post_.ptr<const float>(), mhc_comb_.ptr<const float>(), stream );
 			}
 			else {
 				if ( ring_ ) {
@@ -2395,7 +2406,7 @@ void Glm5NextPipeline::layer_body( int layer, Glm5NextLayerWeights& lw, int m, b
 		if ( lw.hc_ffn_fn.data != nullptr ) {
 			// mHC pre-step: FFN
 			// Collapse and the post-attention RMSNorm in one launch when the shape allows
-			if ( !engine::modules::HyperConnection::collapse_norm(
+			if ( !ffn_normed && !engine::modules::HyperConnection::collapse_norm(
 				hidden_streams_, lw.hc_ffn_fn, lw.hc_ffn_base, lw.hc_ffn_scale, lw.post_attn_norm, norm_hidden_,
 				mhc_post_, mhc_comb_, mhc_inv_rms_, mhc_mix_logits_, mhc_pre_,
 				H, 20, 1e-6f, 1e-5f, 0.0f, stream, m
@@ -2611,7 +2622,15 @@ void Glm5NextPipeline::layer_body( int layer, Glm5NextLayerWeights& lw, int m, b
 		if ( lw.hc_ffn_fn.data != nullptr ) {
 			// mHC post-step: FFN update (with the all-reduce of the output, when that is fused)
 			if ( fuse_ffn_reduce ) {
-				ring_->all_reduce_hc_apply( const_cast<pod::TensorView&>( ffn_res ), hidden_streams_.ptr<float>(), mhc_post_.ptr<const float>(), mhc_comb_.ptr<const float>(), stream );
+				// with the next layer's attention pre-step and input norm when the shape allows (no steering: it changes the streams in between)
+				Glm5NextLayerWeights* next = ( layer + 1 < config_.num_layers && &lw == &layers_[layer] && !steer_.on() ) ? &layers_[layer + 1] : nullptr;
+				if ( next != nullptr && next->hc_attn_fn.data != nullptr && ring_->all_reduce_hc_collapse_norm( const_cast<pod::TensorView&>( ffn_res ),
+						hidden_streams_.ptr<float>(), mhc_post_.ptr<float>(), mhc_comb_.ptr<float>(), next->hc_attn_fn.ptr<const float>(), next->hc_attn_base.ptr<const float>(),
+						next->hc_attn_scale.ptr<const float>(), next->input_norm.ptr<const backend::half_t>(), norm_hidden_.ptr<backend::half_t>(), mhc_inv_rms_.ptr<float>(),
+						mhc_mix_logits_.ptr<float>(), mhc_pre_.ptr<float>(), 20, 1e-6f, 1e-5f, 0.0f, stream ) ) {
+					front_normed_ = layer + 1;
+				}
+				else ring_->all_reduce_hc_apply( const_cast<pod::TensorView&>( ffn_res ), hidden_streams_.ptr<float>(), mhc_post_.ptr<const float>(), mhc_comb_.ptr<const float>(), stream );
 			}
 			else {
 				engine::modules::HyperConnection::update(

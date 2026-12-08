@@ -1,5 +1,6 @@
 #include "engine/modules/mhc.h"
 #include "engine/backend/cuda/activation.cuh"
+#include "engine/backend/cuda/mhc.cuh"
 #include "engine/backend/cuda/reduce.cuh"
 #include "engine/core/batch.h"
 #include "engine/runtime/options.h"
@@ -15,10 +16,9 @@ namespace {
 #define NUM_THREADS 256
 #define NUM_THREADS_A 64
 
-// FP32 stream sums into FP16, saturated at the FP16 range (a row whose streams outgrow it, as a sink row's can, would turn into inf and,
-// through the norm after it, NaN); a NaN stays NaN
-__device__ __forceinline__ float sat_fp16( float x ) { return x > 65504.0f ? 65504.0f : x < -65504.0f ? -65504.0f : x; }
-__device__ __forceinline__ half2 sat_half2( float a, float b ) { return __floats2half2_rn( sat_fp16( a ), sat_fp16( b ) ); }
+using engine::mhc::sat_fp16;
+using engine::mhc::sat_half2;
+using engine::mhc::rcp_ftz;
 
 // Per-row partial sums: up to MAX_ROWS rows x 64 chunks x (M + 1) values
 __device__ float g_mhc_partials[pod::MAX_ROWS * 64 * 25];
@@ -189,19 +189,6 @@ void hc_mix_partials_kernel(
 	hc_mix_partials_body<H, M_, FN_T>( streams, fn, row_len, chunk_cols );
 }
 
-// 1 / x without __fdividef's scaling of tiny operands: the same bits whenever the operand is a normal float, which every
-// divisor of the Sinkhorn is (sums of positive terms and hc_eps); the chain on one thread is a third shorter
-__device__ __forceinline__
-float rcp_ftz( const float x ) {
-#if defined(USE_ROCM)
-	return __builtin_amdgcn_rcpf( x ); // v_rcp_f32
-#else
-	float r;
-	asm( "rcp.approx.ftz.f32 %0, %1;" : "=f"( r ) : "f"( x ) );
-	return r;
-#endif
-}
-
 // A barrier over the block's last N threads, the first warp having returned (named barrier 1). RDNA has no named barriers, but a wave
 // that has ended leaves s_barrier's count, and one kept running with no active lanes reaches the same barriers, so the block's barrier
 // is the same thing there
@@ -213,52 +200,6 @@ void bar_sync_tail() {
 #else
 	asm volatile( "bar.sync 1, %0;" :: "n"( N ) );
 #endif
-}
-
-// comb of one row from its mix logits: softmax of each group of H, then the Sinkhorn normalization, on one thread in registers (the shuffle version
-// spent ~0.3 us per iteration on its dependent chains); the sums are taken in the butterfly order of the shuffle reductions, so the bits are the same
-template <int H>
-__device__ __forceinline__
-void hc_sinkhorn_row( const float* __restrict__ mix, const float rmr, const float scale2, const float* __restrict__ base, const float hc_eps, const int sinkhorn_iters,
-	float* __restrict__ comb_row ) {
-	static_assert( H == 4, "the register Sinkhorn is written for 4 streams" );
-	float v[H][H];
-	#pragma unroll
-	for ( int g = 0; g < H; ++g ) {
-		float e[H];
-		#pragma unroll
-		for ( int k = 0; k < H; ++k ) e[k] = fmaf( mix[g * H + k] * rmr, scale2, base[g * H + k] );
-		const float m = fmaxf( fmaxf( e[0], e[1] ), fmaxf( e[2], e[3] ) );   // softmax over a group of H
-		#pragma unroll
-		for ( int k = 0; k < H; ++k ) e[k] = __expf( e[k] - m );
-		const float sum = ( e[0] + e[1] ) + ( e[2] + e[3] );
-		#pragma unroll
-		for ( int k = 0; k < H; ++k ) v[g][k] = e[k] * rcp_ftz( sum ) + hc_eps;
-	}
-	// column normalize, then (iters - 1) x (row, column)
-	#pragma unroll
-	for ( int k = 0; k < H; ++k ) {
-		const float cs = ( v[0][k] + v[1][k] ) + ( v[2][k] + v[3][k] );
-		#pragma unroll
-		for ( int g = 0; g < H; ++g ) v[g][k] = v[g][k] * rcp_ftz( cs + hc_eps );
-	}
-	for ( int it = 0; it < sinkhorn_iters - 1; ++it ) {
-		#pragma unroll
-		for ( int g = 0; g < H; ++g ) {
-			const float rs = ( v[g][0] + v[g][1] ) + ( v[g][2] + v[g][3] );
-			#pragma unroll
-			for ( int k = 0; k < H; ++k ) v[g][k] = v[g][k] * rcp_ftz( rs + hc_eps );
-		}
-		#pragma unroll
-		for ( int k = 0; k < H; ++k ) {
-			const float cs = ( v[0][k] + v[1][k] ) + ( v[2][k] + v[3][k] );
-			#pragma unroll
-			for ( int g = 0; g < H; ++g ) v[g][k] = v[g][k] * rcp_ftz( cs + hc_eps );
-		}
-	}
-	float4* out = reinterpret_cast<float4*>( comb_row );
-	#pragma unroll
-	for ( int g = 0; g < H; ++g ) out[g] = make_float4( v[g][0], v[g][1], v[g][2], v[g][3] );
 }
 
 template <int H, int M_, bool HEAD, bool HALF_OUT, bool COLLAPSE = true>
@@ -341,7 +282,7 @@ void hc_mix_finalize_body(
 				2.0f * engine::math::sigmoid( fmaf( mix_s[H + threadIdx.x] * rmr, scale_s[1], base_s[H + threadIdx.x] ) );
 		}
 
-		if ( threadIdx.x == 0 ) hc_sinkhorn_row<H>( mix_s + 2 * H, rmr, scale_s[2], base_s + 2 * H, hc_eps, sinkhorn_iters, comb + static_cast<size_t>( r ) * H * H );
+		if ( threadIdx.x == 0 ) engine::mhc::sinkhorn_row<H>( mix_s + 2 * H, rmr, scale_s[2], base_s + 2 * H, hc_eps, sinkhorn_iters, comb + static_cast<size_t>( r ) * H * H );
 		return;
 	}
 	if constexpr ( !COLLAPSE ) return;

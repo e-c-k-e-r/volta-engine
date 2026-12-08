@@ -54,6 +54,12 @@ struct CollectiveRing {
 		const float* comb,
 		backend::stream_t stream = nullptr
 	);
+	// GLM decode at tp 4 (hidden 4096, up to pod::MAX_BATCH rows): all_reduce_hc_apply, then the next sublayer's HyperConnection::collapse_norm over
+	// the new streams (its fn, base, scale and norm weight; post and comb become the next site's), in one kernel and bit-identical to the pair.
+	// Returns false (nothing launched) when the shape or the configuration does not fit.
+	bool all_reduce_hc_collapse_norm( pod::TensorView& y, float* streams, float* post, float* comb, const float* fn, const float* base, const float* scale,
+		const backend::half_t* norm_w, backend::half_t* norm_out, float* inv_rms, float* mix_logits, float* pre, int sinkhorn_iters, float hc_eps, float norm_eps,
+		float norm_bias, backend::stream_t stream = nullptr );
 
 	void all_reduce_gated_norm(
 		pod::TensorView& y,

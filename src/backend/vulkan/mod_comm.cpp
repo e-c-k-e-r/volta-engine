@@ -170,6 +170,12 @@ void CollectiveRing::all_reduce_hc_apply( pod::TensorView& y, float* streams, co
 	modules::HyperConnection::update( streams, streams, y.ptr<const backend::half_t>(), post, comb, y.shape[1], stream, y.shape[0] );
 }
 
+// The fused mHC site is the NVLink path's kernel: here the post-step and the collapse stay two calls
+bool CollectiveRing::all_reduce_hc_collapse_norm( pod::TensorView&, float*, float*, float*, const float*, const float*, const float*, const backend::half_t*,
+	backend::half_t*, float*, float*, float*, int, float, float, float, backend::stream_t ) {
+	return false;
+}
+
 // The reduction, then the gated add and the next norm as the two module calls they are on the NVLink path's fused kernel
 void CollectiveRing::all_reduce_gated_norm( pod::TensorView& y, float* streams, const float* post, const backend::half_t* norm_w, float* normed, int hc, float eps, backend::stream_t stream, const backend::half_t* addend, const float* ) {
 	ENGINE_ASSERT( addend == nullptr, "CollectiveRing::all_reduce_gated_norm: the shared-expert addend is CUDA only" );
