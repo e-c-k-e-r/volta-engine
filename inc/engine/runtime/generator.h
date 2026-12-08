@@ -296,6 +296,8 @@ private:
 		int soft_close_tokens = 0;  // tokens since the budget ran out
 		char prev_char = 0;         // the last character of the previous token (a '.' after a digit ends no sentence)
 		std::string held_text;   // detokenized text withheld while it could still begin a stop string
+		std::string round_text;  // a speculation round's text, handed to on_text once at the round's end (round_batch)
+		bool round_batch = false;
 		std::unique_ptr<LoopDetector> loop;   // loop_detect report / stop: fed every generated token
 		int loop_mode = 0;
 		std::vector<int> all_tokens;
@@ -331,6 +333,9 @@ private:
 	// Commits `tok` to slot s's output; returns true when the request finished.
 	static int loop_detect_mode();
 	bool emit_token( int s, int tok, const Candidates* row = nullptr );   // row: the token's unpenalized candidates, for log-probabilities
+	// A round's tokens: their text reaches on_text in one call (a call queues work on the output thread and wakes it, ~17 us a token while the
+	// GPUs wait for the next round); true when the request finished
+	bool emit_round( int s, const int* toks, int n, const Candidates* rows );
 	void probe_collect( int s, bool final );
 	void poll_waiting();   // on_wait of the queued and prefilling requests (at most every 2 s each); cancels those whose client is gone   // fold the probe scores of the positions forwarded since the last call into the slot's metrics
 	std::vector<std::string> probe_names( const std::vector<std::string>& requested ) const;   // the request's probes, else the probe option's

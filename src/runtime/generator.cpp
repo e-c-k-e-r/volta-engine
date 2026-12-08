@@ -402,14 +402,39 @@ bool Generator::emit_token( int s, int tok, const Candidates* row ) {
 		if ( slot.req.on_logprobs ) slot.req.on_logprobs( slot.pending_logprobs );
 		slot.pending_logprobs.clear();
 	}
+	if ( slot.round_batch ) {
+		// a round's text goes out in one call (emit_round), and before the finish
+		slot.round_text += out;
+		out.clear();
+		if ( finish ) out.swap( slot.round_text );
+	}
 	if ( !out.empty() && slot.req.on_text && !slot.req.on_text( out ) ) {
 		finish = true;
 		reason = FinishReason::Cancelled;
 	}
 	if ( finish ) {
+		slot.round_batch = false;
 		finish_slot( s, reason );
 	}
 	return finish;
+}
+
+bool Generator::emit_round( int s, const int* toks, int n, const Candidates* rows ) {
+	Slot& slot = slots_[s];
+	// logprobs follow their text delta by delta: those requests keep a call a token
+	slot.round_batch = n > 1 && slot.sp.logprobs < 0;
+	for ( int i = 0; i < n; ++i ) {
+		if ( emit_token( s, toks[i], rows != nullptr ? &rows[i] : nullptr ) ) return true;
+	}
+	if ( !slot.round_batch ) return false;
+	slot.round_batch = false;
+	std::string out;
+	out.swap( slot.round_text );
+	if ( !out.empty() && slot.req.on_text && !slot.req.on_text( out ) ) {
+		finish_slot( s, FinishReason::Cancelled );
+		return true;
+	}
+	return false;
 }
 
 void Generator::probe_collect( int s, bool final ) {
@@ -1196,9 +1221,7 @@ void Generator::step_batch() {
 				spec_proposals_ += res[i].proposed;
 				spec_accepted_ += res[i].accepted;
 			}
-			for ( int t = 0; t < res[i].emitted_count; ++t ) {
-				if ( emit_token( s, res[i].emitted[t], res[i].has_rows ? &res[i].rows[t] : nullptr ) ) break;
-			}
+			emit_round( s, res[i].emitted, res[i].emitted_count, res[i].has_rows ? res[i].rows : nullptr );
 		}
 		return;
 	}
@@ -1227,9 +1250,7 @@ void Generator::step_batch() {
 			spec_proposals_ += r.proposed;
 			spec_accepted_ += r.accepted;
 		}
-		for ( int i = 0; i < r.emitted_count; ++i ) {
-			if ( emit_token( s, r.emitted[i], r.has_rows ? &r.rows[i] : nullptr ) ) break;
-		}
+		emit_round( s, r.emitted, r.emitted_count, r.has_rows ? r.rows : nullptr );
 		return;
 	}
 
