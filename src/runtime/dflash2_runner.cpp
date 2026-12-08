@@ -289,14 +289,26 @@ int DFlash2Runner::draft_queue( int slot, int anchor, int pos, float depth_thres
 	// Bring the small [M, k] results to rank 0 and merge.
 	const size_t val_bytes = static_cast<size_t>( M ) * models::kDraftTopK * sizeof( float );
 	const size_t idx_bytes = static_cast<size_t>( M ) * models::kDraftTopK * sizeof( int );
+	// one launch reading every rank's candidates (and codebook rows) over the links: each peer copy through the copy engines cost ~15 us of setup,
+	// nine of them ~140 us a round with the GPUs idle
 	backend::set_device( 0 );
 	int anchor_rank = 0;
+	engine::spec::DFlashCopy cp[engine::spec::kDFlashGatherMax];
+	int cp_dev[engine::spec::kDFlashGatherMax], ncp = 0;
 	for ( int d = 0; d < mc.tp(); ++d ) {
 		const auto& hk = mc.model( d ).draft_hooks();
-		backend::peer_copy_async( spec_[0].merged_cand_values_ptr( d ), 0, hk.cand_vals, d, val_bytes, s0 );
-		backend::peer_copy_async( spec_[0].merged_cand_indices_ptr( d ), 0, hk.cand_idx, d, idx_bytes, s0 );
-		if ( spec_[0].books_sharded() && d > 0 ) backend::peer_copy_async( spec_[0].book_stage( d ), 0, spec_[d].book_stage( 0 ), d, spec_[0].book_stage_elems() * sizeof( backend::half_t ), s0 );
+		cp_dev[ncp] = d;
+		cp[ncp++] = { spec_[0].merged_cand_values_ptr( d ), hk.cand_vals, val_bytes };
+		cp_dev[ncp] = d;
+		cp[ncp++] = { spec_[0].merged_cand_indices_ptr( d ), hk.cand_idx, idx_bytes };
+		if ( spec_[0].books_sharded() && d > 0 ) {
+			cp_dev[ncp] = d;
+			cp[ncp++] = { spec_[0].book_stage( d ), spec_[d].book_stage( 0 ), spec_[0].book_stage_elems() * sizeof( backend::half_t ) };
+		}
 		if ( anchor >= hk.shard_offset && anchor < hk.shard_offset + hk.shard_real_cols ) anchor_rank = d;
+	}
+	if ( !engine::spec::dflash_gather( cp, ncp, s0 ) ) {
+		for ( int i = 0; i < ncp; ++i ) backend::peer_copy_async( cp[i].dst, 0, cp[i].src, cp_dev[i], cp[i].bytes, s0 );
 	}
 	engine::spec::dflash2_topk_merge(
 		spec_[0].merged_cand_values_ptr( 0 ), spec_[0].merged_cand_indices_ptr( 0 ),

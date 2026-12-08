@@ -210,6 +210,12 @@ void dflash2_topk_shard(
 	backend::stream_t stream = nullptr
 );
 
+// Up to kDFlashGatherMax copies in one launch (16-byte aligned, sizes multiples of 16), any source a peer's memory (peer access enabled): the
+// ranks' candidates and codebook rows to rank 0, where each peer copy through the copy engines cost ~15 us of setup
+constexpr int kDFlashGatherMax = 16;
+struct DFlashCopy { void* dst; const void* src; size_t bytes; };
+bool dflash_gather( const DFlashCopy* copies, int count, backend::stream_t stream = nullptr );
+
 // Merge the per-rank local top-k into the global top-k, per row. part_vals/part_ix are
 // [tp_size, part_rows, 16] (rows of them used, k per row); out_vals/out_ix are [rows, k]. Exact, not a heuristic: a rank's local top-k is
 // a superset of the global top-k restricted to that shard, so the union contains the answer.
@@ -236,6 +242,13 @@ void dflash_f16_gemv_nt(
 	int k,
 	backend::stream_t stream = nullptr
 );
+
+// Up to kDFlashRowsMax FP16 projections of the same rows (x [m <= 8, k], k % 8 == 0; w [n, k] as dflash_f16_gemv_nt's) in one launch: a
+// group of warps splits k for 4 columns, each column's sum reduced in the warp (halving) and over the warps in order. swiglu: two projections
+// of equal width (gate, up) written as silu(gate) * up into the first's out (both rounded to FP16 first, as SwiGLU::forward reads them)
+constexpr int kDFlashRowsMax = 10;
+struct DFlashRowsProj { const backend::half_t* w; backend::half_t* out; int n; };
+void dflash_f16_rows( const DFlashRowsProj* proj, int count, const backend::half_t* x, int m, int k, bool swiglu, backend::stream_t stream = nullptr );
 
 // RMSNorm with the residual split the reference uses: sum = x + residual_in, normed = rmsnorm(sum) *
 // (weight + constant_bias), residual_out = sum. residual_out is FP32.
@@ -270,10 +283,11 @@ void dflash_qk_norm_rope(
 );
 
 // The block's q heads and k heads through dflash_qk_norm_rope and the k and v rows into one layer of the context cache (dflash_cache_store at
-// slot0 + row) in one launch: q in place, k and v (separate [rows, kv_heads, head_dim] buffers) only into the caches
+// slot0 + row, wrapped at ring when ring > 0) in one launch: q in place (none with q_heads 0), k and v (separate [rows, kv_heads, head_dim] buffers)
+// only into the caches
 void dflash_qkv_rope_store( backend::half_t* q, const backend::half_t* q_norm, int q_heads, const backend::half_t* k, const backend::half_t* k_norm,
 	const backend::half_t* v, int kv_heads, int head_dim, int pairs, int rows, float rope_theta, int pos0, const int* pos0_dev, float eps, float constant_bias,
-	backend::half_t* kcache, backend::half_t* vcache, int slot0, int layer, int stride_slot, int stride_layer, backend::stream_t stream = nullptr );
+	backend::half_t* kcache, backend::half_t* vcache, int slot0, int layer, int stride_slot, int stride_layer, int ring, backend::stream_t stream = nullptr );
 
 // GQA small-query attention for the drafter block: `rows` queries against `nctx` context slots
 // starting at `first_ctx`, plus the block's own `rows` K/V starting at cache slot `own_slot`.

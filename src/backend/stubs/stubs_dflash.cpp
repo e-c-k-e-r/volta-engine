@@ -18,6 +18,11 @@ __attribute__(( weak )) void logits_lse_shard( const backend::half_t* logits, in
 	__builtin_unreachable();
 }
 
+__attribute__(( weak )) bool dflash_gather( const DFlashCopy* copies, int count, backend::stream_t stream ) {
+	( void ) copies; ( void ) count; ( void ) stream;
+	return false;   // the caller's peer copies
+}
+
 __attribute__(( weak )) void dflash2_topk_merge(
 	const float* part_vals, const int* part_ix, int tp_size, int rows, int k, float* out_vals, int* out_ix, int part_rows, backend::stream_t stream
 ) {

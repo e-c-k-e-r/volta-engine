@@ -160,6 +160,6 @@ their scales) that `kv_store_q` and the attention kernels (`ref_attention`, `fa`
 
 | File | Kernels | Verified by |
 |---|---|---|
-| `src/spec/dflash_kernels.cu`, `dflash_backbone.cu`, `dflash_speculator.cu` | drafter backbone (DFlash2 and DFlash v1), context projection, selector, bilinear lattice walk | `test_dflash`, `test_dflash2_blocks`, `test_dflash2_backbone`, `test_coherence` |
+| `src/spec/dflash_kernels.cu`, `dflash_backbone.cu`, `dflash_speculator.cu` | drafter backbone (DFlash2 and DFlash v1), context projection, selector, bilinear lattice walk; the FP16 projections of up to 8 rows as split-K blocks (`dflash_f16_rows`: q / k / v, gate / up with SwiGLU, every layer's context k / v in one launch) | `test_dflash`, `test_dflash2_blocks`, `test_dflash2_backbone`, `test_coherence` |
 | `src/spec/tap_ring.cu` | tap ring publication | `test_dflash` |
 | `src/comm/all_reduce_ipc.cu` | 2- and 4-rank NVLink all-reduce (flag polling, peer pointers, LL lines for decode rows), fused with the residual norm, the gated add, the hyper-connection post-step and Gemma 4's normed add; reduce-scatter and all-gather by row for row-owned prefill, pushed into the receiver's slot with one fence and flag per block (a window's reduce-scatter as one push streaming to every peer at once and one summing kernel); qwen4_exp's fused decode / verify site (`hc_site`: the all-reduce, gated add, norm and gated-residual mix in one kernel, a quarter of the low-rank projections a rank, LL exchanges of y, t and the mixed rows) | `test_all_reduce`, `test_hcx`, `bench_all_reduce` |

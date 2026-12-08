@@ -14,6 +14,12 @@
 
 namespace engine::spec {
 
+namespace {
+bool f16( const pod::LinearWeight& w ) { return w.type == pod::QuantType::FP16; }
+// a projection for dflash_f16_rows: FP16 weights tagged [k, n], stored [n, k]
+DFlashRowsProj rows_proj( const pod::LinearWeight& w, void* out ) { return { w.w0.ptr<const half>(), static_cast<half*>( out ), w.w0.shape[1] }; }
+}
+
 // The context stage: the tapped target states of n_ctx positions from ctx_pos0 go through fc and hidden_norm and every layer's k / v
 // projection into the drafter's KV rings
 void DFlashSpeculator::ingest_context( const half* tapped_states, int n_ctx, int ctx_pos0, int taps_ring_cap, cudaStream_t stream ) {
@@ -73,7 +79,29 @@ void DFlashSpeculator::ingest_context( const half* tapped_states, int n_ctx, int
 			dflash_rmsnorm_residual( fc_out, pod::TensorView{}, fc_norm_, ctx_n, ctx_r, cnt,
 				config_.rms_norm_eps, 0.0f, stream );
 
-			for ( int l = 0; l < L; ++l ) {
+			// up to 8 rows (a draft round's accepted positions): every layer's k and v projection in one launch, staged side by side
+			bool kv_all = cnt <= 8 && 2 * L <= kDFlashRowsMax && !hess_.on();
+			for ( int l = 0; l < L && kv_all; ++l ) kv_all = f16( layers_[l].k_proj ) && f16( layers_[l].v_proj );
+			if ( kv_all ) {
+				const size_t blk = static_cast<size_t>( 8 ) * kvh_local * hd;
+				DFlashRowsProj pr[kDFlashRowsMax];
+				for ( int l = 0; l < L; ++l ) {
+					pr[2 * l] = rows_proj( layers_[l].k_proj, bb_kv_stage_.ptr<half>() + ( 2 * l ) * blk );
+					pr[2 * l + 1] = rows_proj( layers_[l].v_proj, bb_kv_stage_.ptr<half>() + ( 2 * l + 1 ) * blk );
+				}
+				dflash_f16_rows( pr, 2 * L, ctx_n.ptr<const half>(), cnt, H, false, stream );
+				for ( int l = 0; l < L; ++l ) {
+					DFlashLayer& ly = layers_[l];
+					const LayerKV kv = layer_kv( l );
+					const int slot0 = ( kv_len_ + base ) % kv.ring;
+					// k's norm and rotation and both cache stores (ring-wrapped) in one launch
+					const half* ks = bb_kv_stage_.ptr<const half>() + ( 2 * l ) * blk;
+					dflash_qkv_rope_store( nullptr, nullptr, 0, ks, ( ly.k_norm.data != nullptr ) ? ly.k_norm.ptr<const half>() : nullptr, ks + blk, kvh_local, hd, rope_pairs,
+						cnt, config_.rope_theta, ctx_pos0 + base, nullptr, config_.rms_norm_eps, 0.0f, kv.k, kv.v, slot0, kv.layer, kv.stride_slot, kv.stride_layer, kv.ring,
+						stream );
+				}
+			}
+			for ( int l = 0; l < L && !kv_all; ++l ) {
 				DFlashLayer& ly = layers_[l];
 				const LayerKV kv = layer_kv( l );
 				pod::TensorView kv_stage = pod::make_tensor_2d(
@@ -213,8 +241,8 @@ void DFlashSpeculator::block_stage( const pod::TensorView& embed_table, const in
 		// the conv reads its coefficients straight from the kernel projection (side 0 here, side 1 after the attention)
 		const bool conv_proj = conv && ly.attn_conv_proj.data != nullptr;
 		if ( ly.attn_conv_proj.data != nullptr ) {
-			dflash_f16_gemv_nt( ly.attn_conv_proj.ptr<const half>(), normed.ptr<const half>(),
-				bb_dyn_a_.ptr<half>(), rows, proj_out, H, stream );
+			const DFlashRowsProj pr = { ly.attn_conv_proj.ptr<const half>(), bb_dyn_a_.ptr<half>(), proj_out };
+			dflash_f16_rows( &pr, 1, normed.ptr<const half>(), rows, H, false, stream );
 			if ( !conv_proj ) {
 				dflash_conv_side_split( bb_coef_a0_.ptr<float>(), bb_dyn_a_.ptr<const half>(), rows, taps, groups, 0, stream );
 				dflash_conv_side_split( bb_coef_a1_.ptr<float>(), bb_dyn_a_.ptr<const half>(), rows, taps, groups, 1, stream );
@@ -241,18 +269,24 @@ void DFlashSpeculator::block_stage( const pod::TensorView& embed_table, const in
 				bb_q_.ptr<half>(), pod::DType::FP16, rows, qh_local * hd );
 			hess_.accumulate( l, 0, stage.data, H, rows, stream );
 			hess_.accumulate( l, 1, stage.data, H, rows, stream );
-			engine::modules::Linear::forward( stage, ly.q_proj, q_out, stream );
 			// k and v staged side by side (the staging holds ctx_chunk_ rows), then the q / k norms and rotations and both cache stores in one launch;
 			// the block's own rows sit in the tail past the ring (slot ring + row)
 			pod::TensorView k_stage = pod::make_tensor_2d( bb_kv_stage_.ptr<half>(), pod::DType::FP16, rows, kvh_local * hd );
 			pod::TensorView v_stage = pod::make_tensor_2d( bb_kv_stage_.ptr<half>() + static_cast<size_t>( config_.block_size ) * bb_kv_stage_.shape[1],
 				pod::DType::FP16, rows, kvh_local * hd );
 			ENGINE_ASSERT( bb_kv_stage_.shape[0] >= 2 * config_.block_size, "DFlashSpeculator::block_stage: the k / v staging holds two blocks" );
-			engine::modules::Linear::forward( stage, ly.k_proj, k_stage, stream );
-			engine::modules::Linear::forward( stage, ly.v_proj, v_stage, stream );
+			if ( f16( ly.q_proj ) && f16( ly.k_proj ) && f16( ly.v_proj ) && rows <= 8 ) {
+				const DFlashRowsProj pr[3] = { rows_proj( ly.q_proj, q_out.data ), rows_proj( ly.k_proj, k_stage.data ), rows_proj( ly.v_proj, v_stage.data ) };
+				dflash_f16_rows( pr, 3, stage.ptr<const half>(), rows, H, false, stream );
+			}
+			else {
+				engine::modules::Linear::forward( stage, ly.q_proj, q_out, stream );
+				engine::modules::Linear::forward( stage, ly.k_proj, k_stage, stream );
+				engine::modules::Linear::forward( stage, ly.v_proj, v_stage, stream );
+			}
 			dflash_qkv_rope_store( bb_q_.ptr<half>(), ( ly.q_norm.data != nullptr ) ? ly.q_norm.ptr<const half>() : nullptr, qh_local, k_stage.ptr<const half>(),
 				( ly.k_norm.data != nullptr ) ? ly.k_norm.ptr<const half>() : nullptr, v_stage.ptr<const half>(), kvh_local, hd, rope_pairs, rows, config_.rope_theta,
-				block_pos0, pos_dev, config_.rms_norm_eps, 0.0f, kv.k, kv.v, kv.ring, kv.layer, kv.stride_slot, kv.stride_layer, stream );
+				block_pos0, pos_dev, config_.rms_norm_eps, 0.0f, kv.k, kv.v, kv.ring, kv.layer, kv.stride_slot, kv.stride_layer, 0, stream );
 		}
 		{
 			const pod::TensorView attn_out = pod::make_tensor_3d(
@@ -267,7 +301,11 @@ void DFlashSpeculator::block_stage( const pod::TensorView& embed_table, const in
 			const pod::TensorView attn_flat = pod::make_tensor_2d(
 				bb_attn_out_.ptr<half>(), pod::DType::FP16, rows, qh_local * hd );
 			hess_.accumulate( l, 2, attn_flat.data, qh_local * hd, rows, stream );
-			engine::modules::Linear::forward( attn_flat, ly.o_proj, bb_o_proj_, stream );
+			if ( f16( ly.o_proj ) && rows <= 8 ) {
+				const DFlashRowsProj pr = rows_proj( ly.o_proj, bb_o_proj_.data );
+				dflash_f16_rows( &pr, 1, attn_flat.ptr<const half>(), rows, qh_local * hd, false, stream );
+			}
+			else engine::modules::Linear::forward( attn_flat, ly.o_proj, bb_o_proj_, stream );
 			if ( tp_size_ > 1 ) {
 				pod::TensorView o_full = pod::make_tensor_2d( bb_o_proj_.ptr<half>(), pod::DType::FP16, rows, H );
 				ring_->all_reduce( o_full, stream );
@@ -313,8 +351,8 @@ void DFlashSpeculator::block_stage( const pod::TensorView& embed_table, const in
 		// (f) grouped dynamic conv, pre-MLP side
 		const bool mconv_proj = conv && ly.mlp_conv_proj.data != nullptr;
 		if ( ly.mlp_conv_proj.data != nullptr ) {
-			dflash_f16_gemv_nt( ly.mlp_conv_proj.ptr<const half>(), normed_m.ptr<const half>(),
-				bb_dyn_m_.ptr<half>(), rows, proj_out, H, stream );
+			const DFlashRowsProj pr = { ly.mlp_conv_proj.ptr<const half>(), bb_dyn_m_.ptr<half>(), proj_out };
+			dflash_f16_rows( &pr, 1, normed_m.ptr<const half>(), rows, H, false, stream );
 			if ( !mconv_proj ) {
 				dflash_conv_side_split( bb_coef_m0_.ptr<float>(), bb_dyn_m_.ptr<const half>(), rows, taps, groups, 0, stream );
 				dflash_conv_side_split( bb_coef_m1_.ptr<float>(), bb_dyn_m_.ptr<const half>(), rows, taps, groups, 1, stream );
@@ -337,11 +375,22 @@ void DFlashSpeculator::block_stage( const pod::TensorView& embed_table, const in
 		{
 			pod::TensorView s = conv ? pod::make_tensor_2d( bb_stage_h_.ptr<half>(), pod::DType::FP16, rows, H ) : normed_m;
 			hess_.accumulate( l, 3, s.data, H, rows, stream );
-			engine::modules::Linear::forward( s, ly.gate_proj, bb_ffn_gate_, stream );
-			engine::modules::Linear::forward( s, ly.up_proj, bb_ffn_up_, stream );
-			engine::modules::SwiGLU::forward( bb_ffn_gate_, bb_ffn_up_, bb_ffn_mlp_, stream );
+			// gate and up in one launch, SwiGLU in its tail (gate and up rounded to FP16 first, as SwiGLU::forward reads them)
+			if ( f16( ly.gate_proj ) && f16( ly.up_proj ) && rows <= 8 ) {
+				const DFlashRowsProj pr[2] = { rows_proj( ly.gate_proj, bb_ffn_mlp_.data ), rows_proj( ly.up_proj, nullptr ) };
+				dflash_f16_rows( pr, 2, s.ptr<const half>(), rows, H, true, stream );
+			}
+			else {
+				engine::modules::Linear::forward( s, ly.gate_proj, bb_ffn_gate_, stream );
+				engine::modules::Linear::forward( s, ly.up_proj, bb_ffn_up_, stream );
+				engine::modules::SwiGLU::forward( bb_ffn_gate_, bb_ffn_up_, bb_ffn_mlp_, stream );
+			}
 			hess_.accumulate( l, 4, bb_ffn_mlp_.data, config_.intermediate_size / tp_size_, rows, stream );
-			engine::modules::Linear::forward( bb_ffn_mlp_, ly.down_proj, bb_hidden_, stream );
+			if ( f16( ly.down_proj ) && rows <= 8 ) {
+				const DFlashRowsProj pr = rows_proj( ly.down_proj, bb_hidden_.data );
+				dflash_f16_rows( &pr, 1, bb_ffn_mlp_.ptr<const half>(), rows, config_.intermediate_size / tp_size_, false, stream );
+			}
+			else engine::modules::Linear::forward( bb_ffn_mlp_, ly.down_proj, bb_hidden_, stream );
 			if ( tp_size_ > 1 ) {
 				pod::TensorView down_full = pod::make_tensor_2d( bb_hidden_.ptr<half>(), pod::DType::FP16, rows, H );
 				ring_->all_reduce( down_full, stream );

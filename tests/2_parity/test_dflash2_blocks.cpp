@@ -239,6 +239,56 @@ void test_f16_gemv_nt( pod::MemoryArena& arena, int m, int n, int k ) {
 	ENGINE_ASSERT( d.max_ulp <= 4.0, "plain FP16 NT GEMV deviates from reference" );
 }
 
+// dflash_f16_rows: several projections of the same rows in one launch (each against its FP32 reference), or gate / up as silu(gate) * up
+// (the reference rounds gate and up to FP16 first, as the kernel does)
+void test_f16_rows( pod::MemoryArena& arena, int m, int k, std::vector<int> ns, bool swiglu ) {
+	const int P = static_cast<int>( ns.size() );
+	std::vector<std::vector<half>> h_w( P );
+	std::vector<half> h_x( static_cast<size_t>( m ) * k );
+	for ( auto& v : h_x ) v = __float2half_rn( rnd( 1.0f ) );
+	engine::core::arena_reset( arena );
+	int xs[2] = { m, k };
+	pod::TensorView x = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, xs, 2 );
+	CUDA_CHECK( cudaMemcpy( x.data, h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice ) );
+	std::vector<pod::TensorView> w( P ), out( P );
+	std::vector<DFlashRowsProj> pr( P );
+	for ( int p = 0; p < P; ++p ) {
+		h_w[p].resize( static_cast<size_t>( ns[p] ) * k );
+		for ( auto& v : h_w[p] ) v = __float2half_rn( rnd( 0.25f ) );
+		int ws[2] = { ns[p], k }, os[2] = { m, ns[p] };
+		w[p] = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, ws, 2 );
+		out[p] = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, os, 2 );
+		CUDA_CHECK( cudaMemcpy( w[p].data, h_w[p].data(), h_w[p].size() * 2, cudaMemcpyHostToDevice ) );
+		pr[p] = { w[p].ptr<const half>(), out[p].ptr<half>(), ns[p] };
+	}
+	dflash_f16_rows( pr.data(), P, x.ptr<const half>(), m, k, swiglu, nullptr );
+	CUDA_CHECK( cudaDeviceSynchronize() );
+	auto dot = [&]( int p, int i, int j ) {
+		double acc = 0.0;
+		for ( int kk = 0; kk < k; ++kk ) acc += static_cast<double>( __half2float( h_w[p][static_cast<size_t>( j ) * k + kk] ) ) * __half2float( h_x[static_cast<size_t>( i ) * k + kk] );
+		return acc;
+	};
+	for ( int p = 0; p < ( swiglu ? 1 : P ); ++p ) {
+		std::vector<float> ref( static_cast<size_t>( m ) * ns[p] );
+		for ( int i = 0; i < m; ++i ) {
+			for ( int j = 0; j < ns[p]; ++j ) {
+				if ( !swiglu ) ref[static_cast<size_t>( i ) * ns[p] + j] = static_cast<float>( dot( p, i, j ) );
+				else {
+					const float g = __half2float( __float2half_rn( static_cast<float>( dot( 0, i, j ) ) ) ), u = __half2float( __float2half_rn( static_cast<float>( dot( 1, i, j ) ) ) );
+					ref[static_cast<size_t>( i ) * ns[p] + j] = g / ( 1.0f + std::exp( -g ) ) * u;
+				}
+			}
+		}
+		std::vector<half> h_out( ref.size() );
+		CUDA_CHECK( cudaMemcpy( h_out.data(), out[p].data, h_out.size() * 2, cudaMemcpyDeviceToHost ) );
+		const Diff d = compare( ref, h_out );
+		std::printf( "  f16 rows  m=%d n=%d k=%-5d proj %d/%d%s | max %.3e rms %.3e ulp %.2f\n", m, ns[p], k, p + 1, P, swiglu ? " swiglu" : "", d.max_abs, d.rms, d.max_ulp );
+		std::fflush( stdout );
+		// swiglu: one FP16 rounding of gate and up each before the product (the reference rounds them alike, the sums may differ by an ulp)
+		ENGINE_ASSERT( d.max_ulp <= ( swiglu ? 8.0 : 4.0 ), "dflash_f16_rows deviates from reference" );
+	}
+}
+
 // Reference: block-local per-head RMSNorm then NeoX (rotate-half) RoPE over the first rope_dim components, pass-through past the
 // rotary width. theta^(-2p/rope_dim) with rope_dim = 2*pairs.
 void test_qk_norm_rope( pod::MemoryArena& arena, int rows, int heads, int head_dim, int rope_dim ) {
@@ -385,8 +435,10 @@ void test_attn( pod::MemoryArena& arena, int rows, int q_heads, int kv_heads, in
 	CUDA_CHECK( cudaMemcpy( h_out.data(), out.data, h_out.size() * 2, cudaMemcpyDeviceToHost ) );
 
 	const Diff d = compare( ref, h_out );
-	std::printf( "  attn      rows=%d qh=%d kvh=%d hd=%d nctx=%-4d | max %.3e rms %.3e ulp %.2f\n",
-		rows, q_heads, kv_heads, head_dim, nctx, d.max_abs, d.rms, d.max_ulp );
+	unsigned long long bits = 1469598103934665603ull;   // FNV-1a of the output (fixed inputs): equal across builds = the same bits
+	for ( const half& v : h_out ) bits = ( bits ^ __half_as_ushort( v ) ) * 1099511628211ull;
+	std::printf( "  attn      rows=%d qh=%d kvh=%d hd=%d nctx=%-4d | max %.3e rms %.3e ulp %.2f | bits %016llx\n",
+		rows, q_heads, kv_heads, head_dim, nctx, d.max_abs, d.rms, d.max_ulp, bits );
 	std::fflush( stdout );
 #if defined(USE_ROCM)
 	// The WMMA kernel multiplies FP16 probabilities (the scalar kernel's are FP32): near-zero outputs sit many ulp off but under 1e-3 absolute
@@ -640,6 +692,42 @@ void test_conv_side_split( pod::MemoryArena& arena, int rows, int taps, int grou
 // step (a)). Neither case was covered: the existing case stages separate FP32 buffers, so an
 // in-place read-then-write hazard would pass it. This exercises the aliasing path against a reference
 // computed from the pre-call values.
+// The norm in place (residual in = out, normed over x) against separate buffers: the same bits
+void test_rmsnorm_alias_bits( pod::MemoryArena& arena, int rows, int hidden ) {
+	std::vector<half> h_x( static_cast<size_t>( rows ) * hidden ), h_w( hidden );
+	std::vector<float> h_r( static_cast<size_t>( rows ) * hidden );
+	for ( auto& v : h_x ) v = __float2half_rn( rnd( 1.0f ) );
+	for ( auto& v : h_r ) v = rnd( 1.0f );
+	for ( auto& v : h_w ) v = __float2half_rn( 0.5f + rnd( 0.5f ) );
+	engine::core::arena_reset( arena );
+	int xs[2] = { rows, hidden }, ws[1] = { hidden };
+	pod::TensorView x1 = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, xs, 2 );
+	pod::TensorView x2 = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, xs, 2 );
+	pod::TensorView n1 = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, xs, 2 );
+	pod::TensorView w = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, ws, 1 );
+	pod::TensorView ri = engine::core::arena_alloc_tensor( arena, pod::DType::FP32, xs, 2 );
+	pod::TensorView ro1 = engine::core::arena_alloc_tensor( arena, pod::DType::FP32, xs, 2 );
+	pod::TensorView ro2 = engine::core::arena_alloc_tensor( arena, pod::DType::FP32, xs, 2 );
+	CUDA_CHECK( cudaMemcpy( x1.data, h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice ) );
+	CUDA_CHECK( cudaMemcpy( x2.data, h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice ) );
+	CUDA_CHECK( cudaMemcpy( ri.data, h_r.data(), h_r.size() * 4, cudaMemcpyHostToDevice ) );
+	CUDA_CHECK( cudaMemcpy( ro2.data, h_r.data(), h_r.size() * 4, cudaMemcpyHostToDevice ) );
+	CUDA_CHECK( cudaMemcpy( w.data, h_w.data(), h_w.size() * 2, cudaMemcpyHostToDevice ) );
+	dflash_rmsnorm_residual( x1, ri, w, n1, ro1, rows, 1e-6f, 0.0f, nullptr );
+	dflash_rmsnorm_residual( x2, ro2, w, x2, ro2, rows, 1e-6f, 0.0f, nullptr );
+	CUDA_CHECK( cudaDeviceSynchronize() );
+	std::vector<half> a( h_x.size() ), b( h_x.size() );
+	std::vector<float> ra( h_r.size() ), rb( h_r.size() );
+	CUDA_CHECK( cudaMemcpy( a.data(), n1.data, a.size() * 2, cudaMemcpyDeviceToHost ) );
+	CUDA_CHECK( cudaMemcpy( b.data(), x2.data, b.size() * 2, cudaMemcpyDeviceToHost ) );
+	CUDA_CHECK( cudaMemcpy( ra.data(), ro1.data, ra.size() * 4, cudaMemcpyDeviceToHost ) );
+	CUDA_CHECK( cudaMemcpy( rb.data(), ro2.data, rb.size() * 4, cudaMemcpyDeviceToHost ) );
+	const bool same = std::memcmp( a.data(), b.data(), a.size() * 2 ) == 0 && std::memcmp( ra.data(), rb.data(), ra.size() * 4 ) == 0;
+	std::printf( "  rmsnorm in place r=%d hidden=%d   | %s\n", rows, hidden, same ? "same bits as separate buffers" : "DIFFERS" );
+	std::fflush( stdout );
+	ENGINE_ASSERT( same, "RMSNorm residual split in place differs from separate buffers" );
+}
+
 void test_rmsnorm_residual_alias( pod::MemoryArena& arena, int rows, int hidden, bool also_alias_x ) {
 	std::vector<half> h_x( static_cast<size_t>( rows ) * hidden );
 	std::vector<float> h_r( static_cast<size_t>( rows ) * hidden );
@@ -726,6 +814,7 @@ int main() {
 	test_dynconv( arena, 5, 512, 3, 16 );
 	test_rmsnorm_residual( arena, 8, 5120 );
 	test_rmsnorm_residual( arena, 3, 512 );
+	test_rmsnorm_residual( arena, 8, 2048 );   // the register-resident form (the drafter's hidden)
 	// The real conv kernel projection geometry and the selector gate projection.
 	test_f16_gemv_nt( arena, 8, 1280, 5120 );
 	// Small k: the reduction is only two strided loads per lane here, and k == 64 was the
@@ -739,6 +828,14 @@ int main() {
 	test_f16_gemv_nt( arena, 33, 16, 64 );
 	test_f16_gemv_nt( arena, 256, 8, 64 );
 	test_f16_gemv_nt( arena, 7, 256, 5120 );
+	// the drafter's projections (Qwen4-35B-A3B's DFlash2 at tp 4): conv kernels, q / k / v, o, gate / up + SwiGLU, down, every layer's k / v
+	test_f16_rows( arena, 8, 2048, { 512 }, false );
+	test_f16_rows( arena, 8, 2048, { 512, 128, 128 }, false );
+	test_f16_rows( arena, 5, 512, { 2048 }, false );
+	test_f16_rows( arena, 8, 2048, { 1536, 1536 }, true );
+	test_f16_rows( arena, 3, 1536, { 2048 }, false );
+	test_f16_rows( arena, 1, 2048, { 128, 128, 128, 128, 128, 128, 128, 128, 128, 128 }, false );
+	test_f16_rows( arena, 8, 1024, { 100, 36 }, false );
 
 	// Q/K norm + RoPE at the real geometry (rope_dim 64 of head_dim 128) and a full-rotary variant.
 	test_qk_norm_rope( arena, 8, 32, 128, 64 );
@@ -768,6 +865,7 @@ int main() {
 	test_rmsnorm_residual_alias( arena, 8, 5120, false );
 	test_rmsnorm_residual_alias( arena, 8, 5120, true );
 	test_rmsnorm_residual_alias( arena, 3, 64, true );
+	test_rmsnorm_alias_bits( arena, 8, 2048 );   // the register-resident form, in place as forward_backbone runs it
 
 	test_conv_side_split( arena, 8, 2, 8 );
 	test_conv_side_split( arena, 5, 3, 4 );

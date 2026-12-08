@@ -1,6 +1,7 @@
 #include "engine/core/scratch.h"
 #include "engine/spec/dflash.h"
 #include "engine/backend/cuda/reduce.cuh"
+#include "engine/backend/cuda/activation.cuh"
 #include "engine/modules/norm.h"
 #include "engine/modules/swiglu.h"
 #include "engine/modules/embedding.h"
@@ -190,6 +191,117 @@ void dflash_f16_gemv_skinny_kernel(
 	}
 }
 
+// dflash_f16_rows: a group of WPC warps takes NC columns of one projection (SWIGLU: CPB columns of gate and the same of up); thread t of the
+// group the k chunks (8 halves) t, t + 32 WPC, ..; acc [8 rows][NC]. In the warp the values are halved over the lanes (each lane ends with
+// V / 32 of them, warp_sum's butterfly per value), then the group's warps are summed in order through shared memory
+struct DFlashRowsArgs {
+	const half* w[kDFlashRowsMax];
+	half* out[kDFlashRowsMax];
+	int n[kDFlashRowsMax];
+	int blk0[kDFlashRowsMax + 1];   // a projection's first block
+	int count;
+};
+
+template <int V, int O>
+__device__ __forceinline__ void dflash_rows_halve( float* v, int lane ) {
+	if constexpr ( O > 0 ) {
+		if constexpr ( V > 1 ) {
+			const bool hi = lane & O;
+			#pragma unroll
+			for ( int i = 0; i < V / 2; ++i ) {
+				const float send = hi ? v[i] : v[i + V / 2];
+				const float keep = hi ? v[i + V / 2] : v[i];
+				v[i] = keep + __shfl_xor_sync( 0xffffffffu, send, O );
+			}
+			dflash_rows_halve<V / 2, O / 2>( v, lane );
+		}
+		else {
+			v[0] += __shfl_xor_sync( 0xffffffffu, v[0], O );
+			dflash_rows_halve<1, O / 2>( v, lane );
+		}
+	}
+}
+
+template <int WPC, int CPB, bool SWIGLU>
+__global__ __launch_bounds__( 256 )
+void dflash_f16_rows_kernel( const DFlashRowsArgs a, const half* __restrict__ x, int m, int k ) {
+	constexpr int G = 8 / WPC, NC = SWIGLU ? 2 * CPB : CPB, V = 8 * NC, CNT = V / 32;
+	static_assert( V % 32 == 0, "dflash_f16_rows: 32 lanes share the values" );
+	__shared__ float s_red[8][V];
+	int p = 0;
+	while ( p + 1 < a.count && blockIdx.x >= static_cast<unsigned>( a.blk0[p + 1] ) ) ++p;
+	const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, grp = warp / WPC, tg = ( warp % WPC ) * 32 + lane;
+	const int n = a.n[p], col0 = ( ( blockIdx.x - a.blk0[p] ) * G + grp ) * CPB;
+	const half* const w0 = a.w[p];
+	const half* const w1 = SWIGLU ? a.w[1] : nullptr;
+	float acc[V];
+	#pragma unroll
+	for ( int i = 0; i < V; ++i ) acc[i] = 0.0f;
+	if ( col0 < n ) {
+		for ( int c = tg; c < k / 8; c += 32 * WPC ) {
+			uint4 xv[8];
+			#pragma unroll
+			for ( int r = 0; r < 8; ++r ) xv[r] = r < m ? __ldg( reinterpret_cast<const uint4*>( x + static_cast<size_t>( r ) * k ) + c ) : make_uint4( 0, 0, 0, 0 );
+			uint4 wv[NC];
+			#pragma unroll
+			for ( int j = 0; j < NC; ++j ) {
+				const int col = col0 + j % CPB;
+				const half* wm = SWIGLU && j >= CPB ? w1 : w0;
+				wv[j] = col < n ? __ldcs( reinterpret_cast<const uint4*>( wm + static_cast<size_t>( col ) * k ) + c ) : make_uint4( 0, 0, 0, 0 );
+			}
+			#pragma unroll
+			for ( int j = 0; j < NC; ++j ) {
+				const half2* w2 = reinterpret_cast<const half2*>( &wv[j] );
+				float2 wf[4];
+				#pragma unroll
+				for ( int q = 0; q < 4; ++q ) wf[q] = __half22float2( w2[q] );
+				#pragma unroll
+				for ( int r = 0; r < 8; ++r ) {
+					const half2* x2 = reinterpret_cast<const half2*>( &xv[r] );
+					float s = acc[r * NC + j];
+					#pragma unroll
+					for ( int q = 0; q < 4; ++q ) {
+						const float2 xf = __half22float2( x2[q] );
+						s = fmaf( wf[q].x, xf.x, s );
+						s = fmaf( wf[q].y, xf.y, s );
+					}
+					acc[r * NC + j] = s;
+				}
+			}
+		}
+	}
+	dflash_rows_halve<V, 16>( acc, lane );
+	int base = 0;
+	{
+		int cnt = V;
+		#pragma unroll
+		for ( int o = 16; o > 0; o >>= 1 ) {
+			if ( cnt > 1 ) {
+				if ( lane & o ) base += cnt / 2;
+				cnt /= 2;
+			}
+		}
+	}
+	#pragma unroll
+	for ( int i = 0; i < CNT; ++i ) s_red[warp][base + i] = acc[i];
+	__syncthreads();
+	for ( int i = threadIdx.x; i < G * 8 * CPB; i += blockDim.x ) {
+		const int g = i / ( 8 * CPB ), r = ( i / CPB ) % 8, j = i % CPB, col = ( ( blockIdx.x - a.blk0[p] ) * G + g ) * CPB + j;
+		if ( r >= m || col >= n ) continue;
+		float s0 = 0.0f, s1 = 0.0f;
+		#pragma unroll
+		for ( int q = 0; q < WPC; ++q ) {
+			s0 += s_red[g * WPC + q][r * NC + j];
+			if ( SWIGLU ) s1 += s_red[g * WPC + q][r * NC + CPB + j];
+		}
+		if ( SWIGLU ) {
+			const float gh = __half2float( __float2half_rn( s0 ) ), uh = __half2float( __float2half_rn( s1 ) );
+			a.out[0][static_cast<size_t>( r ) * n + col] = __float2half_rn( engine::math::silu( gh ) * uh );
+		}
+		else a.out[p][static_cast<size_t>( r ) * n + col] = __float2half_rn( s0 );
+	}
+}
+
 // RMSNorm with the residual split the reference uses (qwen3_dflash2.py:294-299):
 //   sum = x + residual_in;  normed = rmsnorm(sum) * (w + bias);  residual_out = sum
 // One block per row. The residual is FP32 in and FP32 out: it accumulates across all layers and the
@@ -252,6 +364,52 @@ __global__ void dflash_rmsnorm_residual_kernel(
 			? dflash_bf16_rne( __half2float( weight[i] ) + constant_bias )
 			: 1.0f;
 		row_dst[i] = __float2half_rn( dflash_bf16_rne( row_rop[i] * w * inv_rms ) );
+	}
+}
+
+// dflash_rmsnorm_residual_kernel with a thread's PER elements (i = tid + 256 j, the same order) held in registers: every load issued first,
+// no second read of the residual it wrote (bit-identical)
+template <typename XT, int PER>
+__global__ __launch_bounds__( 256 )
+void dflash_rmsnorm_residual_reg_kernel( const XT* __restrict__ x, const float* __restrict__ residual_in, const half* __restrict__ weight,
+	half* __restrict__ normed_out, float* __restrict__ residual_out, int hidden_size, float eps, float constant_bias ) {
+	const int row = blockIdx.x, tid = threadIdx.x;
+	const XT* row_src = x + static_cast<int64_t>( row ) * hidden_size;
+	const float* row_res = ( residual_in != nullptr ) ? residual_in + static_cast<int64_t>( row ) * hidden_size : nullptr;
+	half* row_dst = normed_out + static_cast<int64_t>( row ) * hidden_size;
+	float* row_rop = residual_out + static_cast<int64_t>( row ) * hidden_size;
+	float v[PER], rv[PER];
+	half wv[PER];
+	#pragma unroll
+	for ( int j = 0; j < PER; ++j ) {
+		const int i = tid + 256 * j;
+		v[j] = static_cast<float>( row_src[i] );
+		rv[j] = row_res ? row_res[i] : 0.0f;
+		wv[j] = weight != nullptr ? weight[i] : __float2half( 0.0f );
+	}
+	float local_sq = 0.0f;
+	#pragma unroll
+	for ( int j = 0; j < PER; ++j ) {
+		v[j] = dflash_bf16_rne( v[j] + rv[j] );
+		row_rop[tid + 256 * j] = v[j];
+		local_sq = fmaf( v[j], v[j], local_sq );
+	}
+	local_sq = engine::math::warp_sum( local_sq );
+	__shared__ float s_warp_sums[8];
+	const int warp_id = tid >> 5, lane_id = tid & 31;
+	if ( lane_id == 0 ) s_warp_sums[warp_id] = local_sq;
+	__syncthreads();
+	if ( warp_id == 0 ) {
+		float b_sum = ( lane_id < ( blockDim.x >> 5 ) ) ? s_warp_sums[lane_id] : 0.0f;
+		b_sum = engine::math::warp_sum<4>( b_sum );
+		if ( lane_id == 0 ) s_warp_sums[0] = rsqrtf( b_sum / static_cast<float>( hidden_size ) + eps );
+	}
+	__syncthreads();
+	const float inv_rms = s_warp_sums[0];
+	#pragma unroll
+	for ( int j = 0; j < PER; ++j ) {
+		const float w = ( weight != nullptr ) ? dflash_bf16_rne( __half2float( wv[j] ) + constant_bias ) : 1.0f;
+		row_dst[tid + 256 * j] = __float2half_rn( dflash_bf16_rne( v[j] * w * inv_rms ) );
 	}
 }
 
@@ -619,16 +777,19 @@ void dflash_qkv_rope_store_kernel(
 	int slot0,
 	int layer,
 	int stride_slot,
-	int stride_layer
+	int stride_layer,
+	int ring
 ) {
 	const int row = blockIdx.y;
 	const int tid = threadIdx.x;
 	int head = blockIdx.x;
+	// the row's cache slot: past slot0, wrapped at ring when ring > 0 (context rows), else straight (the block's own rows past the ring)
+	const int slot = ring > 0 && slot0 + row >= ring ? slot0 + row - ring : slot0 + row;
 	if ( head >= q_heads + kv_heads ) {
 		// v: a copy into the cache
 		head -= q_heads + kv_heads;
 		const half* src = v + ( static_cast<int64_t>( row ) * kv_heads + head ) * head_dim;
-		half* dst = vcache + static_cast<int64_t>( slot0 + row ) * stride_slot + static_cast<int64_t>( layer ) * stride_layer + head * head_dim;
+		half* dst = vcache + static_cast<int64_t>( slot ) * stride_slot + static_cast<int64_t>( layer ) * stride_layer + head * head_dim;
 		for ( int i = tid; i < head_dim; i += blockDim.x ) dst[i] = src[i];
 		return;
 	}
@@ -638,7 +799,7 @@ void dflash_qkv_rope_store_kernel(
 	const int heads = is_q ? q_heads : kv_heads;
 	const half* hrow = ( is_q ? q : k ) + ( static_cast<int64_t>( row ) * heads + head ) * head_dim;
 	half* orow = is_q ? q + ( static_cast<int64_t>( row ) * heads + head ) * head_dim
-	                  : kcache + static_cast<int64_t>( slot0 + row ) * stride_slot + static_cast<int64_t>( layer ) * stride_layer + head * head_dim;
+	                  : kcache + static_cast<int64_t>( slot ) * stride_slot + static_cast<int64_t>( layer ) * stride_layer + head * head_dim;
 	const int pos = ( pos0_dev != nullptr ? *pos0_dev : pos0 ) + row;
 
 	float local_sq = 0.0f;
@@ -996,10 +1157,20 @@ void dflash_attn_split_kernel(
 		return;
 	}
 
-	for ( int u = tid; u < DFS_SLOTS * DFS_HD; u += 256 ) {
-		const int s = u / DFS_HD, d = u % DFS_HD;
+	// q: 16-byte loads, all of a thread's issued at once (a loop waited out a load latency per step)
+	#pragma unroll
+	for ( int t = 0; t < DFS_SLOTS * DFS_HD / 8 / 256; ++t ) {
+		const int u = tid + 256 * t, s = u / ( DFS_HD / 8 ), c = u % ( DFS_HD / 8 );
 		const int qi = qtile * DFS_SLOTS + s;
-		sQ[u] = qi < nslots ? __half2float( q[( static_cast<int64_t>( qi / G ) * q_heads + kvh * G + qi % G ) * DFS_HD + d] ) : 0.0f;
+		const uint4 v = qi < nslots ? __ldg( reinterpret_cast<const uint4*>( q + ( static_cast<int64_t>( qi / G ) * q_heads + kvh * G + qi % G ) * DFS_HD ) + c )
+			: make_uint4( 0, 0, 0, 0 );
+		const half2* h = reinterpret_cast<const half2*>( &v );
+		#pragma unroll
+		for ( int e = 0; e < 4; ++e ) {
+			const float2 f = __half22float2( h[e] );
+			sQ[s * DFS_HD + c * 8 + 2 * e] = f.x;
+			sQ[s * DFS_HD + c * 8 + 2 * e + 1] = f.y;
+		}
 	}
 	if ( tid < DFS_SLOTS ) { sM[tid] = -INFINITY; sL[tid] = 0.0f; sA[tid] = 1.0f; }
 
@@ -1021,18 +1192,28 @@ void dflash_attn_split_kernel(
 
 	for ( int kt = k0; kt < k1; kt += DFS_BK ) {
 		__syncthreads();
-		for ( int u = tid; u < DFS_BK * ( DFS_HD / 2 ); u += 256 ) {
-			const int j = u / ( DFS_HD / 2 ), c = u % ( DFS_HD / 2 );
-			const int kk = kt + j;
-			float2 kf = make_float2( 0.0f, 0.0f );
-			half2 vh = __floats2half2_rn( 0.0f, 0.0f );
-			if ( kk < k1 ) {
-				kf = __half22float2( *( reinterpret_cast<const half2*>( ptr_of( kcache, kk ) ) + c ) );
-				vh = *( reinterpret_cast<const half2*>( ptr_of( vcache, kk ) ) + c );
+		// the tile's K and V rows: 16-byte loads, all issued before the first is stored
+		{
+			constexpr int T = DFS_BK * DFS_HD / 8 / 256;
+			uint4 kv[T], vv[T];
+			#pragma unroll
+			for ( int t = 0; t < T; ++t ) {
+				const int u = tid + 256 * t, j = u / ( DFS_HD / 8 ), c = u % ( DFS_HD / 8 ), kk = kt + j;
+				kv[t] = kk < k1 ? *( reinterpret_cast<const uint4*>( ptr_of( kcache, kk ) ) + c ) : make_uint4( 0, 0, 0, 0 );
+				vv[t] = kk < k1 ? *( reinterpret_cast<const uint4*>( ptr_of( vcache, kk ) ) + c ) : make_uint4( 0, 0, 0, 0 );
 			}
-			sK[j * ( DFS_HD + 1 ) + 2 * c] = kf.x;
-			sK[j * ( DFS_HD + 1 ) + 2 * c + 1] = kf.y;
-			reinterpret_cast<half2*>( sV )[j * ( DFS_HD / 2 ) + c] = vh;
+			#pragma unroll
+			for ( int t = 0; t < T; ++t ) {
+				const int u = tid + 256 * t, j = u / ( DFS_HD / 8 ), c = u % ( DFS_HD / 8 );
+				const half2* h = reinterpret_cast<const half2*>( &kv[t] );
+				#pragma unroll
+				for ( int e = 0; e < 4; ++e ) {
+					const float2 f = __half22float2( h[e] );
+					sK[j * ( DFS_HD + 1 ) + c * 8 + 2 * e] = f.x;
+					sK[j * ( DFS_HD + 1 ) + c * 8 + 2 * e + 1] = f.y;
+				}
+				reinterpret_cast<uint4*>( sV )[j * ( DFS_HD / 8 ) + c] = vv[t];
+			}
 		}
 		__syncthreads();
 		{
@@ -1053,30 +1234,33 @@ void dflash_attn_split_kernel(
 			// causal: an own-row key past the slot's row is masked (slot s holds query row ( qtile * DFS_SLOTS + s ) / G)
 			const int own_j = kk - nctx + own_first_row;
 			auto ok = [&]( int s ) { return valid && !( causal && kk >= nctx && own_j > ( qtile * DFS_SLOTS + warp * 4 + s ) / G ); };
-			sP[( warp * 4 + 0 ) * DFS_BK + lane] = ok( 0 ) ? a0 * scale : -INFINITY;
-			sP[( warp * 4 + 1 ) * DFS_BK + lane] = ok( 1 ) ? a1 * scale : -INFINITY;
-			sP[( warp * 4 + 2 ) * DFS_BK + lane] = ok( 2 ) ? a2 * scale : -INFINITY;
-			sP[( warp * 4 + 3 ) * DFS_BK + lane] = ok( 3 ) ? a3 * scale : -INFINITY;
+			// the online softmax of the warp's 4 slots (lane = key): the tile's max over the lanes (exact in any order), each key's weight, and
+			// the slot's rescale; the running sum adds the weights in key order below (one thread a slot, as the sums always ran)
+			const float sc[4] = { ok( 0 ) ? a0 * scale : -INFINITY, ok( 1 ) ? a1 * scale : -INFINITY, ok( 2 ) ? a2 * scale : -INFINITY, ok( 3 ) ? a3 * scale : -INFINITY };
+			#pragma unroll
+			for ( int x = 0; x < 4; ++x ) {
+				const int slot = warp * 4 + x;
+				float mt = sc[x];
+				#pragma unroll
+				for ( int off = 16; off > 0; off >>= 1 ) mt = fmaxf( mt, __shfl_xor_sync( 0xffffffffu, mt, off ) );
+				const float m_old = sM[slot];
+				const float m_new = fmaxf( m_old, mt );
+				sP[slot * DFS_BK + lane] = m_new == -INFINITY ? 0.0f : expf( sc[x] - m_new );
+				__syncwarp();
+				if ( lane == 0 ) {
+					sA[slot] = m_new == -INFINITY ? 1.0f : ( m_old == -INFINITY ? 0.0f : expf( m_old - m_new ) );
+					sM[slot] = m_new;
+				}
+			}
 		}
 		__syncthreads();
 		if ( tid < DFS_SLOTS ) {
-			float* pr = sP + tid * DFS_BK;
-			float mt = -INFINITY;
-			for ( int j = 0; j < DFS_BK; ++j ) mt = fmaxf( mt, pr[j] );
-			const float m_old = sM[tid];
-			const float m_new = fmaxf( m_old, mt );
-			const float alpha = m_new == -INFINITY ? 1.0f : ( m_old == -INFINITY ? 0.0f : expf( m_old - m_new ) );
-			float l = sL[tid] * alpha;
-			for ( int j = 0; j < DFS_BK; ++j ) {
-				const float p = m_new == -INFINITY ? 0.0f : expf( pr[j] - m_new );
-				pr[j] = p;
-				l += p;
-			}
-			sM[tid] = m_new;
+			const float* pr = sP + tid * DFS_BK;
+			float l = sL[tid] * sA[tid];
+			#pragma unroll
+			for ( int j = 0; j < DFS_BK; ++j ) l += pr[j];
 			sL[tid] = l;
-			sA[tid] = alpha;
 		}
-		__syncthreads();
 		{
 			const float alpha = sA[pv_slot];
 			#pragma unroll
@@ -1095,6 +1279,7 @@ void dflash_attn_split_kernel(
 		}
 	}
 
+	__syncthreads();   // the last tile's running sums
 	const int qi = qtile * DFS_SLOTS + pv_slot;
 	if ( qi < nslots ) {
 		float* dst = ws + ( ( static_cast<int64_t>( qi / G ) * q_heads + kvh * G + qi % G ) * ws_splits + split ) * DFS_WS_STRIDE;
@@ -1235,6 +1420,73 @@ void dflash_f16_gemv_nt(
 		w, x, out, n, k, m );
 }
 
+void dflash_f16_rows( const DFlashRowsProj* proj, int count, const half* x, int m, int k, bool swiglu, cudaStream_t stream ) {
+	ENGINE_ASSERT( count >= 1 && count <= kDFlashRowsMax && m >= 1 && m <= 8 && k % 8 == 0 && ( !swiglu || ( count == 2 && proj[0].n == proj[1].n ) ),
+		"dflash_f16_rows: shape" );
+	// the k split: a warp's 32 chunks of 8 halves at least (k 512: one warp a group, 8 groups a block)
+	const int wpc = k >= 2048 ? 8 : k >= 1024 ? 4 : k >= 512 ? 2 : 1;
+	constexpr int CPB = 4;
+	DFlashRowsArgs a{};
+	a.count = swiglu ? 1 : count;
+	// columns a block: 8 / wpc groups of CPB (SwiGLU: 2 of each side, the same 4 accumulated columns a group)
+	const int per_block = ( 8 / wpc ) * ( swiglu ? 2 : CPB );
+	int blocks = 0;
+	for ( int i = 0; i < a.count; ++i ) {
+		a.w[i] = proj[i].w;
+		a.out[i] = proj[i].out;
+		a.n[i] = proj[i].n;
+		a.blk0[i] = blocks;
+		blocks += ( proj[i].n + per_block - 1 ) / per_block;
+	}
+	a.blk0[a.count] = blocks;
+	if ( swiglu ) {
+		a.w[1] = proj[1].w;
+		switch ( wpc ) {
+			case 8: dflash_f16_rows_kernel<8, 2, true><<<blocks, 256, 0, stream>>>( a, x, m, k ); break;
+			case 4: dflash_f16_rows_kernel<4, 2, true><<<blocks, 256, 0, stream>>>( a, x, m, k ); break;
+			case 2: dflash_f16_rows_kernel<2, 2, true><<<blocks, 256, 0, stream>>>( a, x, m, k ); break;
+			default: dflash_f16_rows_kernel<1, 2, true><<<blocks, 256, 0, stream>>>( a, x, m, k ); break;
+		}
+		return;
+	}
+	switch ( wpc ) {
+		case 8: dflash_f16_rows_kernel<8, CPB, false><<<blocks, 256, 0, stream>>>( a, x, m, k ); break;
+		case 4: dflash_f16_rows_kernel<4, CPB, false><<<blocks, 256, 0, stream>>>( a, x, m, k ); break;
+		case 2: dflash_f16_rows_kernel<2, CPB, false><<<blocks, 256, 0, stream>>>( a, x, m, k ); break;
+		default: dflash_f16_rows_kernel<1, CPB, false><<<blocks, 256, 0, stream>>>( a, x, m, k ); break;
+	}
+}
+
+struct DFlashGatherArgs {
+	uint4* dst[kDFlashGatherMax];
+	const uint4* src[kDFlashGatherMax];
+	unsigned n16[kDFlashGatherMax];
+	int count;
+};
+__global__ __launch_bounds__( 256 )
+void dflash_gather_kernel( const DFlashGatherArgs a ) {
+	for ( int c = 0; c < a.count; ++c ) {
+		for ( unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < a.n16[c]; i += gridDim.x * blockDim.x ) a.dst[c][i] = a.src[c][i];
+	}
+}
+
+bool dflash_gather( const DFlashCopy* copies, int count, cudaStream_t stream ) {
+	if ( count < 1 || count > kDFlashGatherMax ) return false;
+	DFlashGatherArgs a{};
+	a.count = count;
+	size_t most = 0;
+	for ( int c = 0; c < count; ++c ) {
+		if ( ( reinterpret_cast<uintptr_t>( copies[c].dst ) | reinterpret_cast<uintptr_t>( copies[c].src ) | copies[c].bytes ) % 16 != 0 ) return false;
+		a.dst[c] = static_cast<uint4*>( copies[c].dst );
+		a.src[c] = static_cast<const uint4*>( copies[c].src );
+		a.n16[c] = static_cast<unsigned>( copies[c].bytes / 16 );
+		most = MAX( most, copies[c].bytes / 16 );
+	}
+	const int blocks = static_cast<int>( MIN( size_t( 80 ), ( most + 255 ) / 256 ) );
+	dflash_gather_kernel<<<MAX( blocks, 1 ), 256, 0, stream>>>( a );
+	return true;
+}
+
 void dflash_rmsnorm_residual(
 	const pod::TensorView& x,
 	const pod::TensorView& residual_in,
@@ -1247,6 +1499,16 @@ void dflash_rmsnorm_residual(
 	cudaStream_t stream
 ) {
 	const int hidden = x.shape[1];
+	if ( hidden == 2048 ) {
+		// the drafter's hidden: eight elements a thread in registers
+		const float* rin = ( residual_in.data != nullptr ) ? residual_in.ptr<const float>() : nullptr;
+		const half* w = ( weight.data != nullptr ) ? weight.ptr<const half>() : nullptr;
+		if ( x.dtype == pod::DType::FP32 ) dflash_rmsnorm_residual_reg_kernel<float, 8><<<rows, 256, 0, stream>>>( x.ptr<const float>(), rin, w, normed_out.ptr<half>(),
+			residual_out.ptr<float>(), hidden, eps, constant_bias );
+		else dflash_rmsnorm_residual_reg_kernel<half, 8><<<rows, 256, 0, stream>>>( x.ptr<const half>(), rin, w, normed_out.ptr<half>(), residual_out.ptr<float>(), hidden,
+			eps, constant_bias );
+		return;
+	}
 	// The sublayer output arrives as FP32 whenever it can exceed FP16's 65504 ceiling. The drafter's
 	// post-attention conv multiplies o_proj, which already peaks past 15000, so a single element
 	// overflowed to inf and the next dot product turned that into NaN across a whole row.
@@ -1386,11 +1648,11 @@ void dflash2_dynconv(
 
 void dflash_qkv_rope_store( half* q, const half* q_norm, int q_heads, const half* k, const half* k_norm, const half* v, int kv_heads, int head_dim, int pairs, int rows,
 	float rope_theta, int pos0, const int* pos0_dev, float eps, float constant_bias, half* kcache, half* vcache, int slot0, int layer, int stride_slot, int stride_layer,
-	cudaStream_t stream ) {
+	int ring, cudaStream_t stream ) {
 	ENGINE_ASSERT( head_dim <= 128, "dflash_qkv_rope_store: head_dim at most 128" );
 	if ( rows <= 0 ) return;
 	dflash_qkv_rope_store_kernel<<<dim3( q_heads + 2 * kv_heads, rows ), 256, 0, stream>>>( q, q_norm, q_heads, k, k_norm, v, kv_heads, head_dim, pairs, rope_theta, pos0,
-		pos0_dev, eps, constant_bias, kcache, vcache, slot0, layer, stride_slot, stride_layer );
+		pos0_dev, eps, constant_bias, kcache, vcache, slot0, layer, stride_slot, stride_layer, ring );
 }
 
 void dflash2_dynconv_proj( const void* x, bool x_f32, const half* proj, int side, const half* base, void* out, bool out_f32, int rows, int hidden,
