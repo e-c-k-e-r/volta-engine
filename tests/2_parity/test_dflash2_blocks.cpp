@@ -393,6 +393,24 @@ void test_attn( pod::MemoryArena& arena, int rows, int q_heads, int kv_heads, in
 	ENGINE_ASSERT( d.max_ulp <= 8.0 || d.max_abs <= 1e-3, "drafter attention deviates from softmax reference" );
 #else
 	ENGINE_ASSERT( d.max_ulp <= 8.0, "drafter attention deviates from softmax reference" );
+	// Graph replays: the context length from the device, the grid sized for a 2048-slot ring; equal to the launch sized for this context, bit for bit
+	if ( head_dim == 128 && rows <= 16 && q_heads <= 64 && nctx + rows <= 2048 ) {
+		int ci[2] = { 1 };
+		int* ctx_dev = static_cast<int*>( engine::core::arena_alloc_tensor( arena, pod::DType::INT32, ci, 1 ).data );
+		const int h_ctx[2] = { nctx, 0 };
+		CUDA_CHECK( cudaMemcpy( ctx_dev, h_ctx, sizeof( h_ctx ), cudaMemcpyHostToDevice ) );
+		pod::TensorView out2 = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, qs, 3 );
+		dflash_attn( q.ptr<const half>(), kc.ptr<const half>(), vc.ptr<const half>(), out2.ptr<half>(),
+			rows, q_heads, kv_heads, head_dim, 0, 0, 2048, 0, ss_slot, ss_layer, ss_head, own_slot, 1, nullptr, 0, ctx_dev );
+		CUDA_CHECK( cudaDeviceSynchronize() );
+		std::vector<half> h_out2( h_q.size() );
+		CUDA_CHECK( cudaMemcpy( h_out2.data(), out2.data, h_out2.size() * 2, cudaMemcpyDeviceToHost ) );
+		size_t diff = 0;
+		for ( size_t i = 0; i < h_out.size(); ++i ) diff += __half_as_ushort( h_out[i] ) != __half_as_ushort( h_out2[i] );
+		std::printf( "  attn      graph-sized grid (ring 2048): %s (%zu of %zu values differ)\n", diff == 0 ? "identical" : "DIFFERS", diff, h_out.size() );
+		std::fflush( stdout );
+		ENGINE_ASSERT( diff == 0, "drafter attention with the device context length differs from the launch sized for it" );
+	}
 #endif
 }
 
@@ -733,6 +751,8 @@ int main() {
 	test_attn( arena, 8, 4, 4, 64, 17 );
 	test_attn( arena, 8, 8, 2, 128, 2040 );   // tensor-parallel 4 shape (split-key kernel)
 	test_attn( arena, 8, 8, 2, 128, 33 );
+	test_attn( arena, 8, 8, 2, 128, 1100 );
+	test_attn( arena, 8, 8, 2, 128, 1500 );
 	test_attn( arena, 8, 8, 2, 128, 1 );
 	test_attn( arena, 3, 8, 2, 128, 700 );
 
