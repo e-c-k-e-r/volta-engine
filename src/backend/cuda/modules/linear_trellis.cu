@@ -35,7 +35,9 @@ void LinearTrellis::forward_recon(
 	bool mcg,
 	bool mul1,
 	cudaStream_t stream,
-	bool volta_tiles
+	bool volta_tiles,
+	const uint16_t* tstart,
+	const uint8_t* tgain
 ) {
 	const int m = x.shape[0];
 	const int k = trellis.shape[0] * 16;
@@ -54,7 +56,9 @@ void LinearTrellis::forward_recon(
 	had_r_128( x.ptr<const half>(), xh, suh.ptr<const half>(), nullptr, kRScale, m, k, stream );
 	for ( int n0 = 0; n0 < n; n0 += nc ) {
 		const int c = std::min( nc, n - n0 );
-		EXL3_TILES_CALL( volta_tiles, reconstruct_cols, w, trellis.ptr<const uint16_t>(), bits, mcg, mul1, k / 16, c, n0, n, stream );
+		if ( tstart != nullptr || tgain != nullptr )
+			EXL3_TILES_CALL( volta_tiles, reconstruct_cols_ext, w, trellis.ptr<const uint16_t>(), tstart, tgain, bits, mcg, mul1, k / 16, c, n0, n, stream );
+		else EXL3_TILES_CALL( volta_tiles, reconstruct_cols, w, trellis.ptr<const uint16_t>(), bits, mcg, mul1, k / 16, c, n0, n, stream );
 		Gemm::nn( xh, k, w, c, out.ptr<half>() + n0, n, false, m, c, k, 0.0f, stream );
 	}
 	had_r_128( out.ptr<const half>(), out.ptr<half>(), nullptr, svh.ptr<const half>(), kRScale, m, n, stream );

@@ -432,6 +432,11 @@ void reconstruct_cols(
 	reconstruct_cols_impl( unpacked, packed, nullptr, nullptr, K, mcg, mul1, rows, cols, n_offset, stride, stream );
 }
 
+void reconstruct_cols_ext( half* unpacked, const uint16_t* packed, const uint16_t* starts, const uint8_t* gains, int K, bool mcg, bool mul1, int rows,
+	int cols, int64_t n_offset, int stride, cudaStream_t stream ) {
+	reconstruct_cols_impl( unpacked, packed, starts, gains, K, mcg, mul1, rows, cols, n_offset, stride, stream );
+}
+
 void reconstruct_slice_ext( half* unpacked, const uint16_t* packed, const uint16_t* starts, const uint8_t* gains, int K, bool mcg, bool mul1, int rows,
 	int cols, int64_t n_offset, cudaStream_t stream ) {
 	reconstruct_cols_impl( unpacked, packed, starts, gains, K, mcg, mul1, rows, cols, n_offset, cols, stream );

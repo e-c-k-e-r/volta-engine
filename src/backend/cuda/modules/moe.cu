@@ -1448,8 +1448,7 @@ void MoE::forward(
 			const int H = x.shape[x.ndim - 1], Iw = weights.up[0].w2.shape[0];
 			const int routes = rows * weights.top_k;
 			const HeavyBufs hb = scratch.heavy_ws != nullptr ? heavy_bufs( scratch, E, H, Iw ) : HeavyBufs{};
-			// (the heavy experts' dequantization reads plain trellises: extended experts stay in the quantized kernel)
-			const bool plan = scratch.heavy_ws != nullptr && heavy_min > 0 && rows >= heavy_min && routes <= scratch.heavy_routes && hb.piece >= 64 && weights.ext_ptrs == nullptr;
+			const bool plan = scratch.heavy_ws != nullptr && heavy_min > 0 && rows >= heavy_min && routes <= scratch.heavy_routes && hb.piece >= 64;
 			const int* routed = d_topk_indices;   // the selection the last dispatch sorted (the combine reads the experts' scales by it)
 			auto dispatch = [&]( const int* sel, uint32_t* heat ) {
 				MoERouter::exl3_moe_dispatch( sel, d_topk_weights, scratch.expert_count, scratch.token_sorted, scratch.weight_sorted, scratch.cursors, E,
@@ -1558,10 +1557,11 @@ void MoE::forward(
 				const pod::LinearWeight& g = weights.gate[h.e];
 				const pod::LinearWeight& u = weights.up[h.e];
 				const pod::LinearWeight& d = weights.down[h.e];
-				LinearTrellis::forward_recon( tx, g.w0, g.w1, g.w2, tg, g.bits, g.mcg, g.mul1, stream, g.volta_tiles );
-				LinearTrellis::forward_recon( tx, u.w0, u.w1, u.w2, tu, u.bits, u.mcg, u.mul1, stream, u.volta_tiles );
+				// an extended trellis's tile starts (w3) and gains (w4) go with its codes
+				LinearTrellis::forward_recon( tx, g.w0, g.w1, g.w2, tg, g.bits, g.mcg, g.mul1, stream, g.volta_tiles, g.w3.ptr<const uint16_t>(), g.w4.ptr<const uint8_t>() );
+				LinearTrellis::forward_recon( tx, u.w0, u.w1, u.w2, tu, u.bits, u.mcg, u.mul1, stream, u.volta_tiles, u.w3.ptr<const uint16_t>(), u.w4.ptr<const uint8_t>() );
 				SwiGLU::forward( tg, tu, ta, stream, act_limit );
-				LinearTrellis::forward_recon( ta, d.w0, d.w1, d.w2, td, d.bits, d.mcg, d.mul1, stream, d.volta_tiles );
+				LinearTrellis::forward_recon( ta, d.w0, d.w1, d.w2, td, d.bits, d.mcg, d.mul1, stream, d.volta_tiles, d.w3.ptr<const uint16_t>(), d.w4.ptr<const uint8_t>() );
 				moe_scatter_add_kernel<<<c, 256, 0, stream>>>( hb.yd, hb.tok + off, hb.w + off, out.ptr<half>(), H );
 			}
 		} break;

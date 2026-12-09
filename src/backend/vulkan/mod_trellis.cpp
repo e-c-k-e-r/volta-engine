@@ -71,7 +71,9 @@ void LinearTrellis::forward( const pod::TensorView& x, const pod::TensorView& tr
 	trellis_linear( x, trellis, suh, svh, out, bits, mcg, mul1, volta_tiles, false, stream );
 }
 
-void LinearTrellis::forward_recon( const pod::TensorView& x, const pod::TensorView& trellis, const pod::TensorView& suh, const pod::TensorView& svh, pod::TensorView& out, int bits, bool mcg, bool mul1, backend::stream_t stream, bool volta_tiles ) {
+void LinearTrellis::forward_recon( const pod::TensorView& x, const pod::TensorView& trellis, const pod::TensorView& suh, const pod::TensorView& svh, pod::TensorView& out, int bits, bool mcg, bool mul1, backend::stream_t stream, bool volta_tiles,
+	const uint16_t* tstart, const uint8_t* tgain ) {
+	ENGINE_ASSERT( tstart == nullptr && tgain == nullptr, "LinearTrellis::forward_recon (Vulkan): no extended trellis" );
 	trellis_linear( x, trellis, suh, svh, out, bits, mcg, mul1, volta_tiles, true, stream );
 }
 

@@ -22,6 +22,7 @@ struct LinearTrellis {
 
 	// Large-M path: Hadamard, dequantize the weight to FP16, Gemm::nn (FP32 accumulate), Hadamard. FP16 output.
 	// forward() routes here above a row threshold; exposed so tests can compare it against the fused kernels.
+	// tstart / tgain: an extended trellis's tile starts and gains (either null)
 	static void forward_recon(
 		const pod::TensorView& x,
 		const pod::TensorView& trellis,
@@ -32,7 +33,9 @@ struct LinearTrellis {
 		bool mcg,
 		bool mul1 = false,
 		backend::stream_t stream = nullptr,
-		bool volta_tiles = false
+		bool volta_tiles = false,
+		const uint16_t* tstart = nullptr,
+		const uint8_t* tgain = nullptr
 	);
 };
 

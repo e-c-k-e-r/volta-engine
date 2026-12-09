@@ -23,6 +23,8 @@ void reconstruct_had_slice( half* unpacked, const uint16_t* packed, const half* 
 	int64_t n_offset, cudaStream_t stream );
 void reconstruct_slice_ext( half* unpacked, const uint16_t* packed, const uint16_t* starts, const uint8_t* gains, int K, bool mcg, bool mul1, int rows,
 	int cols, int64_t n_offset, cudaStream_t stream );
+void reconstruct_cols_ext( half* unpacked, const uint16_t* packed, const uint16_t* starts, const uint8_t* gains, int K, bool mcg, bool mul1, int rows,
+	int cols, int64_t n_offset, int stride, cudaStream_t stream );
 void reconstruct_had_slice_ext( half* unpacked, const uint16_t* packed, const uint16_t* starts, const uint8_t* gains, const half* suh, const half* svh,
 	int K, bool mcg, bool mul1, int rows, int cols, int64_t n_offset, cudaStream_t stream );
 void reconstruct_had_batch( const void* const* table, int count, int K, bool mcg, bool mul1, int rows, int cols, bool half_out, cudaStream_t stream );
