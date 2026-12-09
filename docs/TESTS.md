@@ -102,7 +102,7 @@ Benchmark baselines depend on the GPU power cap and clocks: record one per setti
 | `test_coherence` (`--model qwen3_5` or `glm5_next`: that one only, `--speculative`; `ENGINE_TP=2`) | 4 | yes | greedy determinism against golden token sequences, chunked prefill + M=1 decode, all prompts in concurrent slots, DFlash2 rounds token-identical to greedy decode |
 | `test_sampling_gpu` (`--model glm5_next`) | 4 | yes | temperature sampling end to end: at a vanishing temperature the sampled paths (plain decode and speculative rounds, the shard top-k merge, the sampled acceptance) reproduce greedy decode; at a real temperature the same seed reproduces the same stream and different seeds differ |
 | `test_prefix_restore` (`--spec`, `--model glm5_next`, `qwen4_exp` or `gemma4` (`--draft <dir>` for Gemma's `--spec`), `ENGINE_KV_FORMAT=fp8`) | 2 | yes | a restored snapshot continues exactly like the same prefill without one, also after a round trip through the disk tier (the gate runs Qwen, `--spec`, FP8, `--glm`, `--glm` FP8 and `--flash`) |
-| `test_mtp` (`--model qwen4_exp`, `glm5_next` or a Gemma 4 directory with an assistant drafter, `--joint`, `--interleave`, `--short`, `--tokens N`) | 4 | yes | (CUDA, CPU and Vulkan builds) greedy decoding with the MTP head reproduces plain greedy decoding, short and long prompt (`--short`: the short one only; `--tokens`: N tokens each instead of 96), and accepts drafts. The logits are FP16, so a first difference is accepted when it is plain decoding's runner-up within one FP16 ulp of its pick (the top-2 logits are printed); Flash-Next is held to the first three quarters of the continuation and GLM to the first 8 tokens (the gate runs Qwen and `--flash`) |
+| `test_mtp` (`--model qwen4_exp`, `glm5_next` or a Gemma 4 directory with an assistant drafter, `--joint`, `--interleave`, `--short`, `--tokens N`, `--dflash`) | 4 | yes | (CUDA, CPU and Vulkan builds) greedy decoding with the MTP head (`--dflash`: Flash-Next's DFlash2 drafter, `ENGINE_TEST_FLASH_DRAFT_DIR`) reproduces plain greedy decoding, short and long prompt (`--short`: the short one only; `--tokens`: N tokens each instead of 96), and accepts drafts. The logits are FP16, so a first difference is accepted when it is plain decoding's runner-up within one FP16 ulp of its pick (the top-2 logits are printed); Flash-Next is held to the first three quarters of the continuation and GLM to the first 8 tokens (the gate runs Qwen, Flash-Next and Flash-Next `--dflash`) |
 | `test_vision` (`--model glm5_next` for GLM's tower, an image path) | 2 | yes | vision tower: tensor-core attention against the CUDA-core reference, finite deterministic embeddings (the semantic check is `test_api.sh`) |
 
 ## Checkpoints, run by hand
@@ -169,7 +169,7 @@ GPUs. Each prints a cosine or PSNR and `ok` / `FAIL`; the expected values are li
 
 ## Benchmarks and profiler brackets
 
-Not part of `gate.sh` except `bench_decode`, `bench_accept` and `bench_prefill` (`gate.sh bench`) and `bench_kernels` (`gate.sh kernels`). Single-GPU ones can be
+Not part of `gate.sh` except `bench_decode`, `bench_accept` and `bench_prefill` (`gate.sh bench`), `bench_kernels` (`gate.sh kernels`) and `bench_router`'s hash check (`gate.sh fast`). Single-GPU ones can be
 profiled with ncu; the model benches run all ranks.
 
 | Benchmark | Measures |
@@ -183,7 +183,7 @@ profiled with ncu; the model benches run all ranks.
 | `bench_spec` | DFlash2 rounds against plain greedy decoding on the same prompts (output must be token-identical) |
 | `bench_mhc` | `HyperConnection::collapse_norm` per site for 1 to 8 rows and a hash of the outputs, bit for bit (`SINK` sets the Sinkhorn iterations; `DS=1` DeepSeek-V4.1's lagged form, `collapse_lagged_norm`) |
 | `bench_f16_gemv` (`[N K ...]`) | the plain FP16 GEMV (the drafter's projections, FP16 linears up to 8 rows) at 1 to 16 rows over cycled weight copies: time per call, GB/s and a hash of the outputs |
-| `bench_router` (`GLM=1` for the sigmoid router, `DS=1` for DeepSeek-V4.1's) | router logits and top-k per layer over 48 cycled weight copies, and a hash of every row's experts and weights |
+| `bench_router` (`GLM=1` for the sigmoid router, `DS=1` for DeepSeek-V4.1's, `Q4=1` for Qwen4-35B-A3B's shapes) | router logits and top-k per layer over 48 cycled weight copies, and a hash of every row's experts and weights (`CHECK=n`; `gate.sh fast` compares them, with `router_fused` on and off at Flash-Next's, Qwen4-35B-A3B's and GLM's shapes on random and tie-heavy inputs, against `tests/baselines/router_hashes.txt`) |
 | `bench_dsv4_attend` (`[context rows heads nsel]`) | DeepSeek-V4.1 decode attention (`DSV4::attend` with its split-KV combine) on one GPU, time per layer over 40 cycled layers' caches; `nsel` 0 runs a window-only layer; `BENCH_DSPARK=1` times the drafter's `DSV4::dspark_attend` instead. Layer 0's output is compared with one block a row (no workspace) |
 | `bench_kda` | the KDA recurrent step (`GDN::recurrent_step_kda_rows`) per layer for 1 to 8 rows over cycled layer states; `BENCH_ITERS=1` for a profiler |
 | `bench_moe_prefill` | routed-MoE prefill time per `MoE::forward` on real GLM layer-3 experts (rank-0 partition), rows routed uniformly, at several chunk sizes |

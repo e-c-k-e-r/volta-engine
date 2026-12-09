@@ -1571,6 +1571,7 @@ void Qwen4ExpPipeline::gr_mix( const Qwen4ExpGatedResidual& g, bool with_post, i
 		const int r0 = row_own_ ? own0_ : 0, mr = row_own_ ? own1_ - own0_ : m, own_cap = ( ( pod::MAX_ROWS + tp_ - 1 ) / tp_ + 15 ) / 16 * 16;
 		const bool pend = apply_pending_;
 		apply_pending_ = false;
+		normed_ready_ = false;   // a resolved hcx site left its normed rows in gr_scratch_: these kernels norm the streams themselves
 		const half_t* wd = g.down_lw.w0.ptr<const half_t>();
 		const half_t* wu = g.up_lw.w0.ptr<const half_t>();
 		for ( int p0 = r0; p0 < r0 + mr; p0 += pod::MAX_ROWS ) {
@@ -2414,6 +2415,8 @@ void Qwen4ExpPipeline::forward_body( int m, backend::stream_t stream ) {
 	hcx_site_ = 0;
 	const int H = config_.hidden_size, hc = config_.hc_mult;
 	apply_pending_ = false;
+	normed_ready_ = false;   // no site state crosses a forward (nor into a graph captured after one)
+	hcx_pending_ = false;
 	// Prefill chunks without readers of every row's streams mid-forward (steering, a looped core, layer traces / Hessians): row ownership (drafter taps
 	// read the gathered mixed rows, or gather the streams first).
 	// Each rank mixes its own rows of every gated residual; the sublayer outputs are reduce-scattered by row (instead of all-reduced) and the mixed rows

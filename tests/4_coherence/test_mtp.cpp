@@ -1,5 +1,6 @@
 // Tier 4: greedy decoding with the MTP head as speculator reproduces plain greedy decoding token for token, on a short prompt and
 // on a long one (several prefill chunks, so the head's prompt KV and the carried hidden row are exercised), and it accepts drafts.
+// --dflash (Flash-Next): the same with its DFlash2 drafter (ENGINE_TEST_FLASH_DRAFT_DIR), whose taps read the streams mid-forward.
 #include "engine/runtime/test_driver.h"
 #include "engine/loader/tokenizer.h"
 #include <cmath>
@@ -46,6 +47,9 @@ int main( int argc, char** argv ) {
 	// --interleave: slot 0 speculates while slot 1's long prompt is prefilled in pieces between its rounds (what the generator does when a request arrives
 	// during decoding); both slots must give exactly the tokens they give alone, since the pieces and the rounds are separate forwards
 	const bool interleave = has( "--interleave" );
+	// --dflash: the DFlash2 drafter instead of the MTP head (Flash-Next)
+	const bool dflash = flash && has( "--dflash" );
+	const char* spec_name = dflash ? "DFlash2" : "MTP";
 	// --short: only the short prompt (the CPU and Vulkan builds, where the long one takes long to prefill)
 	const bool short_only = has( "--short" );
 	// --tokens N: generate N tokens per prompt instead of 96 (a steadier acceptance rate)
@@ -58,7 +62,7 @@ int main( int argc, char** argv ) {
 	for ( int a = 1; a + 1 < argc; ++a ) if ( std::string( argv[a] ) == "--max-gap" ) max_gap = static_cast<float>( std::atof( argv[a + 1] ) );
 	const char* dir = tm.dir.c_str();
 	setvbuf( stdout, nullptr, _IOLBF, 0 );
-	setenv( "ENGINE_SPECULATOR", "mtp", 1 );
+	setenv( "ENGINE_SPECULATOR", dflash ? "dflash" : "mtp", 1 );
 	engine::loader::Tokenizer tok;
 	ENGINE_ASSERT( tok.load( dir ), "tokenizer load failed" );
 	auto prompt_ids = [&]( const std::string& user ) {
@@ -84,16 +88,19 @@ int main( int argc, char** argv ) {
 	};
 	std::string notes;
 	for ( int i = 0; i < ( glm ? 380 : 700 ); ++i ) notes += "Note " + std::to_string( i ) + ": the weather in district " + std::to_string( i * 7 % 101 ) + " was mild on day " + std::to_string( i % 365 ) + ". ";
-	const std::vector<std::vector<int>> prompts = {
+	std::vector<std::vector<int>> prompts = {
 		prompt_ids( "Write a Python function that checks whether a string is a palindrome, with a docstring and three unit tests." ),
 		prompt_ids( notes + "\n\nWhat was the weather in district 7? Quote the note." ),
 	};
+	// --dflash first runs a prompt of 17 to 32 tokens: its prefill is one forward of the fused sites' row range (hcx) whose taps read the streams mid-forward
+	if ( dflash ) prompts.insert( prompts.begin(), prompt_ids( "Name three prime numbers and say why each is prime." ) );
 
 	ModelCluster mc;
 	ClusterConfig cfg;
 	cfg.model_type = tm.type;
 	cfg.model_dir = dir;
 	cfg.speculate = true;
+	if ( dflash ) cfg.draft_model_dir = test::model_path( "ENGINE_TEST_FLASH_DRAFT_DIR" );
 	ENGINE_ASSERT( mc.init( cfg ), "ModelCluster init failed" );
 	ENGINE_ASSERT( mc.has_speculator(), "no speculator" );
 	mc.warm_graphs( 8 );
@@ -172,10 +179,11 @@ int main( int argc, char** argv ) {
 		bool same = plain.tokens == spec.tokens || ( flash && plain.tokens.size() == spec.tokens.size() && d * 4 >= plain.tokens.size() * 3 ) || ( glm && d >= 8 );
 		if ( !same && d < spec.tokens.size() ) same = one_ulp_tie( mc, prompts[p], plain.tokens, d, spec.tokens[d], max_gap, 2 );
 		const double rate = spec.proposed ? static_cast<double>( spec.accepted ) / spec.proposed : 0.0;
-		std::printf( "[%s] prompt %zu (%zu tokens): plain %.1f tok/s, MTP %.1f tok/s, accepted %d / %d (%.0f%%)\n", same ? "ok" : "FAIL", p, prompts[p].size(),
-			plain.decode_tok_s(), spec.decode_tok_s(), spec.accepted, spec.proposed, 100.0 * rate );
+		std::printf( "[%s] prompt %zu (%zu tokens): plain %.1f tok/s, %s %.1f tok/s, accepted %d / %d (%.0f%%)\n", same ? "ok" : "FAIL", p, prompts[p].size(),
+			plain.decode_tok_s(), spec_name, spec.decode_tok_s(), spec.accepted, spec.proposed, 100.0 * rate );
 		if ( plain.tokens != spec.tokens ) {
-			std::printf( "   first difference at token %zu of %zu: plain %d, MTP %d\n", d, plain.tokens.size(), d < plain.tokens.size() ? plain.tokens[d] : -1, d < spec.tokens.size() ? spec.tokens[d] : -1 );
+			std::printf( "   first difference at token %zu of %zu: plain %d, %s %d\n", d, plain.tokens.size(), d < plain.tokens.size() ? plain.tokens[d] : -1, spec_name,
+				d < spec.tokens.size() ? spec.tokens[d] : -1 );
 		}
 		if ( !same ) std::printf( "   plain %s\n   spec  %s\n", test::format_tokens( plain.tokens, 24 ).c_str(), test::format_tokens( spec.tokens, 24 ).c_str() );
 		failures += same ? 0 : 1;

@@ -56,12 +56,27 @@ static_checks() {
 	return $bad
 }
 
+# The decode routers' picks at 1-8 rows against tests/baselines/router_hashes.txt (saved if absent): bench_router's hash of every row's experts and
+# weight bits with router_fused on and off, random and tie-heavy inputs, the softmax router at Flash-Next's and Qwen4-35B-A3B's shapes and GLM's
+# sigmoid router (the one-launch routers sum the logits in another order than the two-kernel paths, so the two may differ at a near-exact tie)
+router_hashes() {
+	local m t f b=$ROOT/tests/baselines/router_hashes.txt
+	for m in FN=1 Q4=1 GLM=1; do for t in RND=1 TIES=1; do for f in 1 0; do
+		env $m $t CHECK=8 ENGINE_DEBUG_ROUTER_FUSED=$f taskset -c 0-9 ./bench_router 1 2 3 4 5 6 7 8 > $out/router_one.txt || return 1
+		sed "s/^/$m $t fused=$f /" $out/router_one.txt
+	done; done; done > $out/router_hashes.txt
+	[ -f $b ] || { command cp -f $out/router_hashes.txt $b; echo "saved $b"; return 0; }
+	diff $b $out/router_hashes.txt
+}
+
 # Tests that need no checkpoint (synthetic inputs, goldens, host-only logic); some need a GPU
 tier2_fast() {
 	for t in test_trellis test_trellis_order test_trellis_decode test_gemv_int8 test_gemm test_mhc test_attention test_attention_prefill test_dsa test_dsv4_indexer test_dsv4_fp8 test_fp8_moe test_fp4_moe test_dsv4_engram test_loop_detect test_kv_pages test_kv_shard test_gdn \
-		test_norm test_steer test_steer_probe test_router_steer test_rope test_kv_quant test_all_reduce test_hcx test_prefill_linear test_sampling test_sparse_attn test_slang_cpu test_slang_kernels; do
+		test_norm test_steer test_steer_probe test_router_steer test_rope test_kv_quant test_all_reduce test_hcx test_prefill_linear test_sampling test_sparse_attn test_slang_cpu test_slang_kernels \
+		test_dflash2_blocks; do
 		run $t gpu ./$t
 	done
+	run router_hashes router_hashes
 	run all_reduce_2ranks sh -c "AR_RANKS=2 taskset -c 0-9 ./test_all_reduce"
 	run jinja_chat_templates ./test_jinja
 	run image_preprocess ./test_image
@@ -131,6 +146,7 @@ tier2_models() {
 	run prefix_restore_spec gpu ./test_prefix_restore --spec
 	run mtp_greedy gpu ./test_mtp
 	run mtp_greedy_flash gpu ./test_mtp --model qwen4_exp
+	run dflash_greedy_flash gpu ./test_mtp --model qwen4_exp --dflash
 	# the GLM decode options (side_streams, hc_fuse) must not change the output of test_glm_rows in the NVFP4 dense configuration; out of the
 	# gate: that configuration needs the modelopt NVFP4 GLM checkpoint, which is not kept (the Volta-layout EXL3 serves at comparable speed)
 	# run glm_option_identity $ROOT/tests/tools/glm_option_identity.sh
