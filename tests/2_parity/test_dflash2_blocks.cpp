@@ -815,6 +815,8 @@ int main() {
 	test_rmsnorm_residual( arena, 8, 5120 );
 	test_rmsnorm_residual( arena, 3, 512 );
 	test_rmsnorm_residual( arena, 8, 2048 );   // the register-resident form (the drafter's hidden)
+	test_rmsnorm_residual( arena, 8, 2560 );   // Flash-Next's and GLM's drafters (register-resident too)
+	test_rmsnorm_residual( arena, 8, 4096 );
 	// The real conv kernel projection geometry and the selector gate projection.
 	test_f16_gemv_nt( arena, 8, 1280, 5120 );
 	// Small k: the reduction is only two strided loads per lane here, and k == 64 was the

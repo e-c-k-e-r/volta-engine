@@ -1499,14 +1499,20 @@ void dflash_rmsnorm_residual(
 	cudaStream_t stream
 ) {
 	const int hidden = x.shape[1];
-	if ( hidden == 2048 ) {
-		// the drafter's hidden: eight elements a thread in registers
+	if ( hidden == 2048 || hidden == 2560 || hidden == 4096 ) {
+		// the drafters' hiddens (Qwen4-35B-A3B, Flash-Next, GLM): 8, 10 or 16 elements a thread in registers
 		const float* rin = ( residual_in.data != nullptr ) ? residual_in.ptr<const float>() : nullptr;
 		const half* w = ( weight.data != nullptr ) ? weight.ptr<const half>() : nullptr;
-		if ( x.dtype == pod::DType::FP32 ) dflash_rmsnorm_residual_reg_kernel<float, 8><<<rows, 256, 0, stream>>>( x.ptr<const float>(), rin, w, normed_out.ptr<half>(),
-			residual_out.ptr<float>(), hidden, eps, constant_bias );
-		else dflash_rmsnorm_residual_reg_kernel<half, 8><<<rows, 256, 0, stream>>>( x.ptr<const half>(), rin, w, normed_out.ptr<half>(), residual_out.ptr<float>(), hidden,
-			eps, constant_bias );
+		#define DFLASH_NORM_REG( PER ) do { \
+			if ( x.dtype == pod::DType::FP32 ) dflash_rmsnorm_residual_reg_kernel<float, PER><<<rows, 256, 0, stream>>>( x.ptr<const float>(), rin, w, \
+				normed_out.ptr<half>(), residual_out.ptr<float>(), hidden, eps, constant_bias ); \
+			else dflash_rmsnorm_residual_reg_kernel<half, PER><<<rows, 256, 0, stream>>>( x.ptr<const half>(), rin, w, normed_out.ptr<half>(), \
+				residual_out.ptr<float>(), hidden, eps, constant_bias ); \
+		} while ( 0 )
+		if ( hidden == 2048 ) DFLASH_NORM_REG( 8 );
+		else if ( hidden == 2560 ) DFLASH_NORM_REG( 10 );
+		else DFLASH_NORM_REG( 16 );
+		#undef DFLASH_NORM_REG
 		return;
 	}
 	// The sublayer output arrives as FP32 whenever it can exceed FP16's 65504 ceiling. The drafter's

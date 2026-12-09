@@ -64,6 +64,10 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
 * **Qwen4-35B-A3B's DFlash2 drafter in NVFP4, rounded to nearest at load** (`draft_nvfp4`): code prompt C=1 / 2 / 4 / 8 418.8 / 628.1 /
   692.7 / 847.4 -> 427.7 / 618.6 / 732.1 / 853.2 tok/s, 8K-token prompt C=1 227.0 -> 229.5, a prose prompt C=1 201.2 -> 190.9. The
   projections run ~half as long, but acceptance drops where the drafter is least sure (prose); off by default.
+* **GLM-5.3-Flash's DFlash2 drafter from its BF16 export instead of the installed EXL3 one** (C=1, three code prompts and a prose prompt, 256
+  tokens): as FP16 (the merged FP16 launches) 10-16% fewer tokens a second, its weights four times the bytes; as NVFP4 rounded to nearest
+  (`draft_nvfp4`) rounds 0.6-3.6% shorter, but tokens a round fall on three of the four prompts (prose 2.29 -> 2.10): +4.6 / -2.4 / -0.9 /
+  -4.9% tokens a second.
 * **Queuing a Qwen4-35B-A3B DFlash2 round's next block before the round returns** (the drafter at work while the host hands the tokens on,
   taken by the next round when its slot, anchor and position match): four code prompts at C=1, 568.0 / 513.9 / 529.4 / 578.2 -> 566.9 /
   513.7 / 529.2 / 578.3 tok/s, the same text.
