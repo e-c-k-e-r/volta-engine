@@ -945,11 +945,12 @@ void attend_kernel( const half* __restrict__ q, const uint8_t* __restrict__ ring
 // warp i adds the eight sums of dims i in warp order and applies the rotary and FP8 epilogue to them
 __global__ __launch_bounds__( ATT_THREADS )
 void att_combine_kernel( const float* __restrict__ ws, int nsplit, const float* __restrict__ sink, const float2* __restrict__ rope, half* __restrict__ o, int nh,
-	int rows_n, const pod::BatchRows* __restrict__ rows ) {
-	const int r = blockIdx.x, h = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+	int rows_n, const pod::BatchRows* __restrict__ rows, int row0 ) {
+	// row r of the batch, its partials at the group's row blockIdx.x (row0: the group's first row)
+	const int r = row0 + blockIdx.x, h = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
 	__shared__ float2 part[ATT_THREADS / 32][HD / 2];
 	const size_t sstride = static_cast<size_t>( nh ) * ( HD + 2 );   // one split to the next
-	const float* base = ws + ( static_cast<size_t>( r ) * nsplit * nh + h ) * ( HD + 2 );
+	const float* base = ws + ( static_cast<size_t>( blockIdx.x ) * nsplit * nh + h ) * ( HD + 2 );
 	// every global read the epilogue needs up front: the splits' (m, l) and warp 7's rotary pairs
 	const float2 ml = lane < nsplit ? *reinterpret_cast<const float2*>( base + lane * sstride ) : make_float2( -INFINITY, 0.0f );
 	const float2 cs = warp == 7 ? RopeRow{ rope, rows->pos[r] }[lane] : make_float2( 0.0f, 0.0f );
@@ -1014,7 +1015,7 @@ template <bool DSPARK>
 __global__ __launch_bounds__( 256 )
 void attend_tc_kernel( const half* __restrict__ q, const uint8_t* __restrict__ ring, const uint8_t* __restrict__ comp_kv, const int* __restrict__ sel,
 	const int* __restrict__ nsel, const float2* __restrict__ rope, int nh, int layer, const pod::BatchRows* __restrict__ rows, size_t ring_slot_stride,
-	DSPool comp_pool, float* __restrict__ ws, int win_floor, int dslot, int dw0, int dt, int rows_n ) {
+	DSPool comp_pool, float* __restrict__ ws, int win_floor, int dslot, int dw0, int dt, int rows_n, int row0 ) {
 	extern __shared__ __align__( 16 ) unsigned char tc_smem[];
 	half* sB = reinterpret_cast<half*>( tc_smem );
 	half* sQ = reinterpret_cast<half*>( tc_smem + TC_OFF_Q );
@@ -1026,7 +1027,8 @@ void attend_tc_kernel( const half* __restrict__ q, const uint8_t* __restrict__ r
 	int* sI = reinterpret_cast<int*>( tc_smem + TC_OFF_I );
 	float* sO = reinterpret_cast<float*>( tc_smem );
 
-	const int r = blockIdx.x, h0 = blockIdx.z * 16, nsplit = gridDim.y;
+	// row r of the batch (a group of a prefill chunk's rows from row0), its partials at the group's row blockIdx.x
+	const int r = row0 + blockIdx.x, h0 = blockIdx.z * 16, nsplit = gridDim.y;
 	const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
 	const int t = lane & 3, hi = lane >> 4, e = t + 4 * hi, qp = ( lane >> 2 ) & 3;
 	const int pos = rows->pos[r];
@@ -1236,7 +1238,7 @@ void attend_tc_kernel( const half* __restrict__ q, const uint8_t* __restrict__ r
 	__syncthreads();
 	for ( int u = tid; u < 16 * ( HD / 2 ); u += 256 ) {
 		const int qq = u >> 8, d2 = u & 255;
-		float* p = ws + ( ( static_cast<size_t>( r ) * nsplit + blockIdx.y ) * nh + h0 + qq ) * ( HD + 2 );
+		float* p = ws + ( ( static_cast<size_t>( blockIdx.x ) * nsplit + blockIdx.y ) * nh + h0 + qq ) * ( HD + 2 );
 		if ( d2 == 0 ) {
 			p[0] = sM[qq];
 			p[1] = sL[qq];
@@ -1863,10 +1865,17 @@ void DSV4::attend( const half* q, const uint8_t* ring, const uint8_t* comp_kv, c
 	const size_t smem = static_cast<size_t>( nh + ATT_TILE ) * ( HD / 2 ) * sizeof( half2 );
 	ENGINE_ASSERT( nh == 8 || nh == 16 || nh == 32, "DSV4::attend: heads per rank must be 8, 16 or 32" );
 	if ( ws != nullptr && att_tc_ok( nh ) ) {
-		const int nsplit = att_splits( ( DSV4::WINDOW + ( comp_kv ? DSV4::TOPK : 0 ) + TC_BK - 1 ) / TC_BK, rows );
-		attend_tc_kernel<false><<<dim3( rows, nsplit, nh / 16 ), 256, TC_SMEM, stream>>>( q, ring, comp_kv, sel, nsel, rope, nh, layer, d_rows, ring_slot_stride,
-			comp_pool, ws, win_floor, 0, 0, 0, rows );
-		att_combine_kernel<<<dim3( rows, nh ), ATT_THREADS, 0, stream>>>( ws, nsplit, sink, rope, o, nh, rows, d_rows );
+		// the rows in groups the partials hold (a prefill chunk's in several, a split each)
+		const int tiles = ( DSV4::WINDOW + ( comp_kv ? DSV4::TOPK : 0 ) + TC_BK - 1 ) / TC_BK;
+		for ( int r0 = 0; r0 < rows; ) {
+			const int n = std::min( rows - r0, DSV4::ATTEND_PARTIALS );
+			const int nsplit = att_splits( tiles, n );
+			ENGINE_ASSERT( n * nsplit <= DSV4::ATTEND_PARTIALS, "DSV4::attend: the partials hold ATTEND_PARTIALS rows x splits" );
+			attend_tc_kernel<false><<<dim3( n, nsplit, nh / 16 ), 256, TC_SMEM, stream>>>( q, ring, comp_kv, sel, nsel, rope, nh, layer, d_rows, ring_slot_stride,
+				comp_pool, ws, win_floor, 0, 0, 0, rows, r0 );
+			att_combine_kernel<<<dim3( n, nh ), ATT_THREADS, 0, stream>>>( ws, nsplit, sink, rope, o, nh, rows, d_rows, r0 );
+			r0 += n;
+		}
 		return;
 	}
 	// decode batches split the keys over blocks (a single block per row leaves almost every SM idle, and its dependent loads miss the cache
@@ -1888,7 +1897,7 @@ void DSV4::attend( const half* q, const uint8_t* ring, const uint8_t* comp_kv, c
 		default: attend_kernel<4><<<grid, ATT_THREADS, smem, stream>>>( q, ring, comp_kv, sel, nsel, sink, rope, o, nh, layer, rows, d_rows, ring_slot_stride, comp_pool, wsp, win_floor ); break;
 	}
 	ENGINE_ASSERT( nsplit <= 32, "DSV4::attend: the combine reads one split per lane" );
-	if ( nsplit > 1 ) att_combine_kernel<<<dim3( rows, nh ), ATT_THREADS, 0, stream>>>( wsp, nsplit, sink, rope, o, nh, rows, d_rows );
+	if ( nsplit > 1 ) att_combine_kernel<<<dim3( rows, nh ), ATT_THREADS, 0, stream>>>( wsp, nsplit, sink, rope, o, nh, rows, d_rows, 0 );
 }
 
 void DSV4::tap_store( const float* streams, half* ring, int tap, int taps, int hidden, float scale, int floor_pos, int rows, const pod::BatchRows* d_rows, size_t ring_slot_stride,
@@ -1912,8 +1921,8 @@ void DSV4::dspark_attend( const half* q, const uint8_t* ring, const uint8_t* blk
 	if ( ws != nullptr && rows <= pod::MAX_BATCH && att_tc_ok( nh ) ) {
 		const int nsplit = att_splits( ( t - w0 + 1 + rows + TC_BK - 1 ) / TC_BK, rows );
 		attend_tc_kernel<true><<<dim3( rows, nsplit, nh / 16 ), 256, TC_SMEM, stream>>>( q, ring, blk, nullptr, nullptr, rope, nh, layer, d_rows, ring_slot_stride, DSPool{}, ws, 0,
-			slot, w0, t, rows );
-		att_combine_kernel<<<dim3( rows, nh ), ATT_THREADS, 0, stream>>>( ws, nsplit, sink, rope, o, nh, rows, d_rows );
+			slot, w0, t, rows, 0 );
+		att_combine_kernel<<<dim3( rows, nh ), ATT_THREADS, 0, stream>>>( ws, nsplit, sink, rope, o, nh, rows, d_rows, 0 );
 		return;
 	}
 	if ( nh == 32 ) {

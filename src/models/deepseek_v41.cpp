@@ -2583,7 +2583,7 @@ void DeepseekV41Pipeline::attention( int layer, DeepseekV41LayerWeights& lw, int
 		comp = comp_kv_[s];
 	}
 	DSV4::attend( q_.ptr<const backend::half_t>(), win_ring_, comp, idx_sel_, idx_nsel_, lw.sink.ptr<const float>(), rope, o_g_.ptr<backend::half_t>(), lh_, wl, m, d_rows_,
-		win_slot_stride_, lw.ratio > 0 ? comp_pool_of( lw.kv_src ) : DSPool{}, m <= pod::MAX_BATCH ? attend_ws_ : nullptr, stream, layer > trunc_layer_ ? win_floor_ : 0 );
+		win_slot_stride_, lw.ratio > 0 ? comp_pool_of( lw.kv_src ) : DSPool{}, attend_ws_, stream, layer > trunc_layer_ ? win_floor_ : 0 );
 	const int G = DSV4::GROUP_HEADS * DSV4::HD, O = config_.o_lora_rank;
 	if ( hess_.on() )
 		for ( int g = 0; g < gl_; ++g ) hess_.accumulate( layer, 6 + rank_ * gl_ + g, o_g_.ptr<backend::half_t>() + static_cast<size_t>( g ) * m * G, G, m, stream );
