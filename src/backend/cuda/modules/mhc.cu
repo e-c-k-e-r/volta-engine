@@ -829,12 +829,19 @@ void HyperConnection::collapse(
 	dim3 grid_a( n_chunks_a, rows );
 	dim3 grid_c( n_chunks_c, rows );
 
-	hc_mix_partials_kernel<4, 24, float><<<grid_a, NUM_THREADS_A, 0, stream>>>(
-		streams,
-		fn,
-		row_len,
-		chunk_cols
-	);
+	if ( rows > pod::MAX_BATCH && runtime::options().hc_rows ) {
+		// Prefill: row-blocked partials (the mixing matrix read once per four rows), bit-identical to the one-row blocks
+		constexpr int RB = 4;
+		hc_mix_partials_rows_kernel<4, 24, RB><<<dim3( n_chunks_a, ( rows + RB - 1 ) / RB ), NUM_THREADS_A, 0, stream>>>( streams, fn, row_len, chunk_cols, rows );
+	}
+	else {
+		hc_mix_partials_kernel<4, 24, float><<<grid_a, NUM_THREADS_A, 0, stream>>>(
+			streams,
+			fn,
+			row_len,
+			chunk_cols
+		);
+	}
 
 	hc_mix_finalize_kernel<4, 24, false, true><<<grid_c, NUM_THREADS, 0, stream>>>(
 		streams,
