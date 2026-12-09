@@ -101,8 +101,9 @@ build/volta_server --model-dir <Qwen3.8-27B-exl3> --speculative --set speculator
     sums the all-reduce starting from its own part), so the results match the unsharded cache up to that rounding.
   * with the expert tier, `expert_stage` copies a layer's cold experts once into device scratch for prefill chunks, `route_resident_bias` adds a bias to the
     router score of resident experts (near-ties go to the device; it changes the routing), `cpu_experts` hands part of the cold experts to the CPU.
-  * `prefill_window` (default 8) prefills several chunks layer by layer so the routed experts run once over all their rows; `moe_heavy_rows=256` runs an
-    expert that at least 256 rows of a chunk or window route to as FP16 dequantization + a tensor-core GEMM.
+  * `prefill_window` (default 8) prefills several chunks layer by layer so the routed experts run once over all their rows; `moe_heavy_rows` runs an
+    expert that at least that many rows of a chunk or window route to as FP16 dequantization + a tensor-core GEMM; it pays once a window
+    gives an expert about 100 rows (128 with a window of 8 on GLM, 96 with 4 on DeepSeek).
   * `mem_log=true` prints the per-GPU breakdown at startup as `[mem]` lines.
 * 256K context with the drafter on four 32 GB GPUs: `configs/glm_256k.json` (four slots sharing a 262144-token pool, `kv_format=nvfp4`, `expert_cache=auto`,
   NVFP4 dense groups, images off). Two slots with every expert resident:

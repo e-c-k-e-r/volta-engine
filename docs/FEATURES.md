@@ -45,7 +45,7 @@ The model type is read from the checkpoint, never configured. Anything else is a
 | Two-tier expert residency (hot experts on the GPU, the rest in pinned host RAM, rebalanced online) | opt-in | `expert_cache` (a fraction, or `auto` on GLM), `expert_adapt_every`, `expert_swaps`, `expert_heat_file` | `test_moe`, `bench_expert_heat` |
 | Cache-aware routing (a bias on the router score of resident experts, GLM) | opt-in | `route_resident_bias` | `test_router_steer` |
 | Routed experts in host memory computed by the CPU during decode, in parallel with the PCIe reads of the others (AVX2 EXL3 kernel on a repacked copy, NVFP4 read in place; a pool per NUMA node, each expert split between them) | opt-in | `cpu_experts`, `cpu_expert_cpus`, `cpu_expert_node`, `cpu_expert_spin_us` | `test_cpu_experts`, `test_cpu_bridge` |
-| Prefill: experts routed by many rows of a chunk or window run as FP16 dequantization + a tensor-core GEMM, the rest on the quantized kernel (logits then depend on how a prompt is chunked) | opt-in | `moe_heavy_rows` (256 in the GLM configs) | `bench_moe_prefill` |
+| Prefill: experts routed by many rows of a chunk or window run as FP16 dequantization + a tensor-core GEMM, the rest on the quantized kernel (logits then depend on how a prompt is chunked) | opt-in | `moe_heavy_rows` (256 in `configs/glm_256k.json`; 128 for GLM at a window of 8, 96 for DeepSeek at 4) | `bench_moe_prefill` |
 
 ## Attention and the cache
 
