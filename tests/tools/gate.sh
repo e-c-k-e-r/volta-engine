@@ -166,7 +166,8 @@ needles() {
 	run needle_qwen gpu ./test_longctx --tokens 8000 --depth 50
 	run needle_qwen_spec gpu ./test_longctx --spec --tokens 8000 --depth 70
 	run needle_glm gpu ./test_longctx --model glm5_next --tokens 8000 --depth 50
-	run needle_glm_spec gpu ./test_longctx --model glm5_next --spec --tokens 8000 --depth 30
+	# all experts resident beside the BF16 drafter no longer fit a 32 GB card with the volta-cal checkpoint: the expert cache sizes itself
+	run needle_glm_spec sh -c "ENGINE_EXPERT_CACHE=auto taskset -c 0-9 ./test_longctx --model glm5_next --spec --tokens 8000 --depth 30"
 	ENGINE_PREFILL_WINDOW=4 ENGINE_MAX_SEQ=16384 run needle_glm_window gpu ./test_longctx --model glm5_next --tokens 14000 --depth 10   # GLM defaults to a 12288 window
 	run needle_flash gpu ./test_longctx --model qwen4_exp --tokens 8000 --depth 50
 	run needle_flash_qsa gpu ./test_longctx --model qwen4_exp --tokens 12000 --depth 40
