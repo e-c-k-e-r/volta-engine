@@ -555,7 +555,7 @@ struct GdnRowsArgs {
 };
 
 constexpr int kGdnRowsCols = 16;     // columns a block
-constexpr int kGdnGateElems = 8;     // gate projection elements a thread: hidden 2048 over 256 threads
+// gate projection elements a thread (GE): hidden over 256 threads, 8 for Qwen4-35B-A3B (2048) and 10 for Flash-Next (2560)
 
 // Conv state of one channel (causal_conv1d_silu_rows_kernel's registers)
 struct GdnConvChan {
@@ -610,7 +610,7 @@ __device__ __forceinline__ float gdn_conv_row( const GdnRowsArgs& p, GdnConvChan
 
 // The kernel walks the rows in runtime loops (a launch runs its code once, so unrolled row loops stall on instruction fetches); the work of a
 // row that does not depend on the state (the l2 norms) runs a warp a row
-template <int TM>
+template <int TM, int GE>
 __global__ void __launch_bounds__( 256 ) gdn_rows_fused_kernel( const GdnRowsArgs p ) {
 	__shared__ half s_in[TM][256 + kGdnRowsCols];   // raw inputs of the k head's q / k channels and the block's v channels; then the conv outputs
 	__shared__ half s_v[TM][kGdnRowsCols];
@@ -654,10 +654,10 @@ __global__ void __launch_bounds__( 256 ) gdn_rows_fused_kernel( const GdnRowsArg
 		s_g[tid] = p.gate[tid * p.h_v + head];
 		s_b[tid] = p.beta[tid * p.h_v + head];
 	}
-	float ga[kGdnGateElems], gb[kGdnGateElems], xn[kGdnGateElems];
+	float ga[GE], gb[GE], xn[GE];
 	if ( !gates_in ) {
 		#pragma unroll
-		for ( int j = 0; j < kGdnGateElems; ++j ) {
+		for ( int j = 0; j < GE; ++j ) {
 			ga[j] = __half2float( p.wa[static_cast<size_t>( head ) * p.hidden + tid + 256 * j] );
 			gb[j] = __half2float( p.wb[static_cast<size_t>( head ) * p.hidden + tid + 256 * j] );
 			xn[j] = __half2float( p.x[tid + 256 * j] );
@@ -668,16 +668,16 @@ __global__ void __launch_bounds__( 256 ) gdn_rows_fused_kernel( const GdnRowsArg
 	// next row's inputs in flight
 	#pragma unroll 1
 	for ( int m = 0; m < ( gates_in ? 0 : rows ); ++m ) {
-		float xc[kGdnGateElems];
+		float xc[GE];
 		#pragma unroll
-		for ( int j = 0; j < kGdnGateElems; ++j ) xc[j] = xn[j];
+		for ( int j = 0; j < GE; ++j ) xc[j] = xn[j];
 		if ( m + 1 < rows ) {
 			#pragma unroll
-			for ( int j = 0; j < kGdnGateElems; ++j ) xn[j] = __half2float( p.x[static_cast<size_t>( m + 1 ) * p.hidden + tid + 256 * j] );
+			for ( int j = 0; j < GE; ++j ) xn[j] = __half2float( p.x[static_cast<size_t>( m + 1 ) * p.hidden + tid + 256 * j] );
 		}
 		float dot_a = 0.0f, dot_b = 0.0f;
 		#pragma unroll
-		for ( int j = 0; j < kGdnGateElems; ++j ) {
+		for ( int j = 0; j < GE; ++j ) {
 			dot_a = fmaf( ga[j], xc[j], dot_a );
 			dot_b = fmaf( gb[j], xc[j], dot_b );
 		}
@@ -3151,7 +3151,7 @@ void GDN::rows_replay( float* gdn_state, size_t slot_stride, size_t layer_stride
 		slot, first_row, nrows, num_k_heads, num_v_heads );
 }
 
-bool GDN::rows_fused_supported( int hidden_size, int head_dim ) { return hidden_size == 256 * kGdnGateElems && head_dim == 128; }
+bool GDN::rows_fused_supported( int hidden_size, int head_dim ) { return ( hidden_size == 2048 || hidden_size == 2560 ) && head_dim == 128; }
 
 void GDN::rows_fused(
 	const pod::TensorView& norm_hidden,
@@ -3223,8 +3223,12 @@ void GDN::rows_fused(
 	p.gate = gate != nullptr ? gate->ptr<const float>() : nullptr;
 	p.beta = beta != nullptr ? beta->ptr<const float>() : nullptr;
 	const dim3 grid( head_dim / kGdnRowsCols, num_v_heads );
-	if ( rows <= 8 ) gdn_rows_fused_kernel<8><<<grid, 256, 0, stream>>>( p );
-	else gdn_rows_fused_kernel<16><<<grid, 256, 0, stream>>>( p );
+	if ( hidden_size == 2560 ) {
+		if ( rows <= 8 ) gdn_rows_fused_kernel<8, 10><<<grid, 256, 0, stream>>>( p );
+		else gdn_rows_fused_kernel<16, 10><<<grid, 256, 0, stream>>>( p );
+	}
+	else if ( rows <= 8 ) gdn_rows_fused_kernel<8, 8><<<grid, 256, 0, stream>>>( p );
+	else gdn_rows_fused_kernel<16, 8><<<grid, 256, 0, stream>>>( p );
 }
 
 void GDN::gated_rmsnorm(

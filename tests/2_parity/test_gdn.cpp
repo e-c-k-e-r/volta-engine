@@ -18,7 +18,7 @@ int main() {
 	CUDA_CHECK( cudaStreamCreate( &stream ) );
 
 	pod::MemoryArena arena;
-	bool ok = engine::core::arena_create( arena, 0, 128ULL * 1024 * 1024 );
+	bool ok = engine::core::arena_create( arena, 0, 256ULL * 1024 * 1024 );
 	ENGINE_ASSERT( ok, "Failed to create arena" );
 
 	// Test Qwen TP=4 shape: 4 K heads, 12 V heads, head_dim 128
@@ -182,11 +182,14 @@ int main() {
 
 	std::printf( "    -> GDN 20/20 steps PASS (cos_sim >= 0.9999).\n" );
 
-	// GDN::rows_fused against the five kernels it replaces, bit for bit: Qwen4-35B-A3B's TP=4 shape, three slots, snapshots on, the
-	// states carried from one row pattern to the next
-	if ( engine::modules::GDN::rows_fused_supported( 2048, d ) ) {
+	// GDN::rows_fused against the five kernels it replaces, bit for bit: Qwen4-35B-A3B's and Flash-Next's TP=4 shapes, three slots, snapshots
+	// on, the states carried from one row pattern to the next
+	struct FusedShape { int hid, fk, fv; };
+	for ( const FusedShape& fs : { FusedShape{ 2048, 4, 8 }, FusedShape{ 2560, 4, 12 } } ) {
 		using engine::modules::GDN;
-		const int fk = 4, fv = 8, hid = 2048, ch = ( 2 * fk + fv ) * d, S = 3, R = GDN::kRowsFusedMax;
+		if ( !GDN::rows_fused_supported( fs.hid, d ) ) continue;
+		std::printf( "    rows_fused: hidden %d, %d k heads, %d v heads\n", fs.hid, fs.fk, fs.fv );
+		const int fk = fs.fk, fv = fs.fv, hid = fs.hid, ch = ( 2 * fk + fv ) * d, S = 3, R = GDN::kRowsFusedMax;
 		const size_t st_floats = static_cast<size_t>( fv ) * d * d, hist_floats = static_cast<size_t>( ch ) * 3;
 		uint32_t seed = 12345u;
 		auto rnd = [&]() {
