@@ -289,7 +289,9 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
 
 * **Flash-Next's n-gram (PLE) rows gathered on the GPU from a pinned host table** (1Cat-vLLM's `ple_gather_pinned_fp8_kernel`, overlapping layer 0):
   the host lookup it would replace costs 0.07-0.13 ms a decode forward with the table's pages cached (`ple_log` over 600 steps: 0.6-1.1% of the
-  10.7-11.2 ms step); the larger swings are cold pages.
+  10.7-11.2 ms step); the larger swings are cold pages. Measured again with the gather Qwen4-35B-A3B uses (its 47.7 GiB FP8 table pinned, the
+  pin limit raised from a quarter to a third of host memory): served MTP at C=1, three code prompts, two servers an arm, 14.11 -> 14.09 ms a
+  round.
 * **Copy-engine DMA staging of cold experts for DeepSeek prefill** (double buffer, event-ordered): 17.9 vs 13.8 s against the kernels'
   zero-copy reads.
 * **One-layer-ahead (L+1) expert prefetch for decode:** a decode layer is ~0.37 ms and a cold expert ~0.8 ms on its own (~3 ms with four
