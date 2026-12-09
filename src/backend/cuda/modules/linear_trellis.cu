@@ -91,11 +91,6 @@ void LinearTrellis::forward(
 	const half* suh_ptr = suh.ptr<const half>();
 	const half* svh_ptr = svh.ptr<const half>();
 
-	// GLM 5-bit n=6144 projection (the KDA input) at 4..12 rows: the emulated-MMA GEMV falls to ~120 GB/s while the 16x512 tensor-core
-	// GEMM tile keeps ~190 (bench_shapes cold sweep over 24 weight copies: 129 -> 82 us). Every other shape measures level or
-	// better on the GEMV with cold weights (the L2-resident loop of a single matrix says otherwise and is misleading).
-	int gemm_shape = 0;
-	if ( bits == 5 && m >= 4 && m <= 12 && mul1 && !c_fp32 && n == 6144 && ( k % 16 == 0 ) ) gemm_shape = 4;
 #if defined(USE_ROCM)
 	// ROCm: the fused GEMM runs on emulated mma, 15-125x slower than reconstruct + hipBLAS at M = 16..64 (test_prefill_linear on a
 	// 7900 XTX). Up to EXL3_GEMV_ROCM_MAX_M rows the v_dot2 GEMV (src/kernels/rocm/trellis/exl3_gemv.cu), above that reconstruct
@@ -104,7 +99,6 @@ void LinearTrellis::forward(
 	const bool wmma = m > gemv_max && m <= wmma_max && !c_fp32 && ( k % 128 == 0 ) && ( n % 128 == 0 ) && bits <= 8;
 	// the half-integer rates (width codes above 8) have no GEMV or GEMM instances: dequantize and run hipBLAS at any row count
 	const bool recon = ( m > gemv_max && !wmma ) || bits > 8;
-	gemm_shape = 0;
 #else
 	// The half-integer rates (width codes above 8) have no GEMM / GEMV instances: dequantize and run cuBLAS at any row count
 	const bool recon = ( recon_threshold() > 0 && m > recon_threshold() ) || bits > 8;
@@ -118,9 +112,6 @@ void LinearTrellis::forward(
 		exl3_gemm_rocm( x_ptr, trellis_ptr, out_ptr, suh_ptr, A_had, svh_ptr, m, k, n, bits, mcg, mul1, c_fp32, stream );
 	}
 #endif
-	else if ( gemm_shape > 0 ) {
-		EXL3_TILES_CALL( volta_tiles, exl3_gemm, x_ptr, trellis_ptr, out_ptr, suh_ptr, A_had, svh_ptr, m, k, n, bits, mcg, mul1, c_fp32, stream, gemm_shape );
-	}
 #if defined(USE_ROCM)
 	else if ( m <= gemv_max && ( k % 128 == 0 ) && ( n % 128 == 0 ) ) {
 #else

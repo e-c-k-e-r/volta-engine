@@ -1240,13 +1240,14 @@ void attend_q( const pod::KVRef& kv, const pod::TensorView& q_lat, pod::TensorVi
 	const bool prefill_per_row = false;
 #endif
 	const bool sparse_path = decode_rows || ( rows > pod::MAX_BATCH && ( sel_idx != nullptr || prefill_per_row ) );
-	// Rows with a selection, two at a time over the union of their lists (mla_pairs): a key tile serves both rows' 16 heads. From 4 rows: at 2
-	// the pair's single block row leaves the per-row kernel's parallelism unmatched
+	// Rows with a selection, two at a time over the union of their lists (mla_pairs): a key tile serves both rows' 16 heads. Above the decode rows
+	// only: a pair's sums run over its union, so a decode or verify row would not compute as it does alone (and at up to 8 rows the per-row
+	// kernel is as fast)
 	static const bool pairs_on = runtime::options().mla_pairs;
 #if defined(USE_ROCM)
 	const bool pairs = false;   // the two-row tile does not fit an RDNA workgroup
 #else
-	const bool pairs = pairs_on && sel_idx != nullptr && sel_n != nullptr && rows >= 4 && rows <= pod::MAX_ROWS && slot.row == 0;
+	const bool pairs = pairs_on && sel_idx != nullptr && sel_n != nullptr && !decode_rows && rows <= pod::MAX_ROWS && slot.row == 0;
 #endif
 	if ( heads > 16 && ( !sparse_path || pairs ) ) {
 		// The other kernels take 16 heads: one group of 16 at a time (q_lat / o_lat are stored by group, the workspace is reused)

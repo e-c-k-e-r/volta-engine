@@ -3,7 +3,7 @@
 // and as joint blocks of two slots, L / 2 rows each (what a joint round verifies), and compares every row's top candidates with the one-row
 // run: argmax flips, rows whose top-8 logits are bit-identical, and the largest difference of the plain pick's logit. A source of
 // difference is attributed by rerunning with one option changed (ENGINE_DEBUG_ROUTER_FUSED=0, ...).
-//   diag_rows [--model qwen3_5 | qwen4_exp | glm5_next | deepseek_v41 | DIR] [--tokens N] [--rows 2,4,8,16] [--no-joint]
+//   diag_rows [--model qwen3_5 | qwen4_exp | glm5_next | deepseek_v41 | DIR] [--tokens N] [--rows 2,4,8,16] [--no-joint] [--verbose] [--trace L [--trace-at S]]
 #include "engine/runtime/test_driver.h"
 #include "engine/loader/tokenizer.h"
 #include "engine/loader/deepseek_encoding.h"
@@ -67,6 +67,7 @@ int main( int argc, char** argv ) {
 		}
 	}
 	const bool joint = !has( "--no-joint" );
+	const bool verbose = has( "--verbose" );   // the rows of the causal blocks that differ, with their positions
 	const bool glm = tm.is( "glm5_next" ), ds = tm.is( "deepseek_v41" );
 	engine::loader::Tokenizer tok;
 	ENGINE_ASSERT( tok.load( tm.dir.c_str() ), "tokenizer load failed" );
@@ -102,14 +103,15 @@ int main( int argc, char** argv ) {
 	ENGINE_ASSERT( mc.init( cfg ), "ModelCluster init failed" );
 	// --trace L (with trace_layers set): prompt 0, L one-row steps, then the same L positions as one causal block, nothing else (the model's
 	// layer trace then holds both for a row-by-row comparison)
-	int trace_l = 0;
+	int trace_l = 0, trace_at = 0;
 	for ( int a = 1; a + 1 < argc; ++a ) if ( std::string( argv[a] ) == "--trace" ) trace_l = std::atoi( argv[a + 1] );
+	for ( int a = 1; a + 1 < argc; ++a ) if ( std::string( argv[a] ) == "--trace-at" ) trace_at = std::atoi( argv[a + 1] );   // generated tokens before the block
 	if ( trace_l > 0 ) {
 		mc.reset_slot( 0 );
 		int t = mc.prefill( prompts[0].data(), static_cast<int>( prompts[0].size() ), 0 );
 		const int pos0 = static_cast<int>( prompts[0].size() );
 		std::vector<int> ts;
-		for ( int s = 0; s < trace_l; ++s ) {
+		for ( int s = 0; s < trace_at + trace_l; ++s ) {
 			ts.push_back( t );
 			mc.forward( &t, 1, pos0 + s, 0 );
 			int pred[1];
@@ -118,8 +120,9 @@ int main( int argc, char** argv ) {
 		}
 		mc.reset_slot( 0 );
 		mc.prefill( prompts[0].data(), static_cast<int>( prompts[0].size() ), 0 );
-		mc.forward( ts.data(), trace_l, pos0, 0 );
-		std::printf( "traced %d one-row steps and one block of %d at position %d\n", trace_l, trace_l, pos0 );
+		for ( int s = 0; s < trace_at; ++s ) mc.forward( &ts[s], 1, pos0 + s, 0 );
+		mc.forward( ts.data() + trace_at, trace_l, pos0 + trace_at, 0 );
+		std::printf( "traced %d one-row steps and one block of %d at position %d\n", trace_l, trace_l, pos0 + trace_at );
 		mc.shutdown();
 		return 0;
 	}
@@ -166,7 +169,12 @@ int main( int argc, char** argv ) {
 				mc.forward( &toks[p][i], L, pos0 + i, 0 );
 				std::vector<Candidates> c( L );
 				mc.sample_topk( L, c.data() );
-				for ( int j = 0; j < L; ++j ) st.add( ref[p][i + j], c[j] );
+				for ( int j = 0; j < L; ++j ) {
+					if ( verbose && ( c[j].ids[0] != ref[p][i + j].ids[0] || c[j].logits[0] != ref[p][i + j].logits[0] ) )
+						std::printf( "  L %d prompt %zu: row %d of the block at position %d (generated token %d) differs: top logit %.4f against %.4f\n", L, p, j,
+							pos0 + i + j, i + j, c[j].logits[0], ref[p][i + j].logits[0] );
+					st.add( ref[p][i + j], c[j] );
+				}
 			}
 		}
 		char what[64];
