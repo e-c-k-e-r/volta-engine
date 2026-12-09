@@ -860,6 +860,7 @@ void MoERouter::accumulate(
 	int hidden_size,
 	cudaStream_t stream
 ) {
+	if ( hidden_size <= 0 ) return;   // no rows (a prefill window's chunk that a truncated layer skips): a launch of no blocks is an error
 	int threads = 256;
 	int blocks = ( hidden_size + threads - 1 ) / threads;
 	moe_accumulate_kernel<<<dim3( blocks ), dim3( threads ), 0, stream>>>(
