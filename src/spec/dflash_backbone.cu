@@ -36,13 +36,14 @@ void DFlashSpeculator::ingest_context( const half* tapped_states, int n_ctx, int
 	// own columns of the taps to a partial [rows, H] and the all-reduce sums them.
 	ENGINE_ASSERT( tp_size_ == 1 || ring_ != nullptr, "DFlashSpeculator::ingest_context: TP > 1 needs set_ring" );
 	if ( n_ctx > 0 && fc_.is_valid() ) {
-		for ( int base = 0; base < n_ctx; base += ctx_chunk_ ) {
-			const int cnt = MIN( ctx_chunk_, n_ctx - base );
-			// taps_ring_cap > 0 means `tapped_states` is a position-indexed ring rather than a packed
-			// [n_ctx, 5*H] block, so the chunk's first row sits at (ctx_pos0 + base) % cap.
-			const size_t tap_off = ( taps_ring_cap > 0 )
-				? static_cast<size_t>( ( ctx_pos0 + base ) % taps_ring_cap ) * row
-				: static_cast<size_t>( base ) * row;
+		for ( int base = 0, cnt = 0; base < n_ctx; base += cnt ) {
+			// taps_ring_cap > 0 means `tapped_states` is a position-indexed ring rather than a packed [n_ctx, 5*H] block, so the chunk's first
+			// row sits at (ctx_pos0 + base) % cap, and a chunk ends at the ring's end: its rows are read as one block, and the rows past the
+			// end are the next slot's ring
+			const int ring_row = taps_ring_cap > 0 ? ( ctx_pos0 + base ) % taps_ring_cap : 0;
+			cnt = MIN( ctx_chunk_, n_ctx - base );
+			if ( taps_ring_cap > 0 ) cnt = MIN( cnt, taps_ring_cap - ring_row );
+			const size_t tap_off = static_cast<size_t>( taps_ring_cap > 0 ? ring_row : base ) * row;
 			const pod::TensorView taps_in = pod::make_tensor_2d(
 				const_cast<half*>( tapped_states ) + tap_off,
 				pod::DType::FP16, cnt, row );
