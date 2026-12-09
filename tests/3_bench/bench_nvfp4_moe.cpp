@@ -1,7 +1,7 @@
 // Fused NVFP4 routed-expert path (gate/up/SiLU + down + weighted sum, one row, 2 launches) on Flash-Next's expert shapes with synthetic weights:
 // parity against the chained LinearNVFP4 calls, then time per layer (graph replay over 32 distinct route sets) as the number of local routes varies.
 // Compare with bench_moe_routes (EXL3 trellis experts: ~141 us per layer at 10 local routes).
-//   bench_nvfp4_moe            (BENCH_QWEN4=1: Qwen4-35B-A3B's shapes, hidden 2048, inter 512, 64 of 256 experts, top 8)
+//   bench_nvfp4_moe            (BENCH_QWEN4=1: Qwen4-35B-A3B's shapes, hidden 2048, inter 512, 64 of 256 experts, top 8; BENCH_SLICE=1: below)
 // BENCH_SHARED=1 (with BENCH_QWEN4): only the shared expert routed by the row kernels (NVFP4ExpertTable::sh_gate), four ranks of the same 64 experts
 // at 1 / 2 / 5 / 8 rows: the owner (fewest distinct chosen experts) adds sigmoid( x . g ) times the shared expert to its routed output (against
 // the chained LinearNVFP4 calls), the other ranks' outputs equal their routed-only output bit for bit, and every rank fills the rows' slots.
@@ -21,12 +21,149 @@
 static uint32_t g_seed = 12345u;
 static uint32_t rnd() { g_seed = g_seed * 1664525u + 1013904223u; return g_seed >> 8; }
 
+// BENCH_SLICE=1: Qwen4-35B-A3B's experts cut over four ranks (a rank's tables: every one of 256 experts at a 128-column gate / up slice and a
+// 128-row down slice). The whole-expert kernels on the slices (forward_rows) against NVFP4MoE::forward_slices (cosine of the outputs), every
+// row alone (the one-row path) against its row of the call (bit for bit), then per layer over 32 random route sets: forward_rows and
+// forward_slices on the slices, and the expert-parallel layout of the same experts (whole experts, 64 a rank) per rank alone: the mean rank
+// and the slowest rank of a route set
+static int bench_slices( pod::MemoryArena& arena, cudaStream_t stream ) {
+	const int H = 2048, I = 128, E = 256, K = 8, SETS = 32;
+	auto upload = [&]( const void* p, size_t bytes ) { void* d = engine::core::arena_alloc( arena, bytes ); CUDA_CHECK( cudaMemcpy( d, p, bytes, cudaMemcpyHostToDevice ) ); return d; };
+	auto matrix = [&]( int k, int n, const uint8_t*& c, const uint8_t*& sc ) {
+		std::vector<uint8_t> hc( static_cast<size_t>( n ) * k / 2 ), hs( static_cast<size_t>( n ) * k / 16 );
+		for ( auto& v : hc ) v = static_cast<uint8_t>( rnd() );
+		for ( auto& v : hs ) v = static_cast<uint8_t>( 0x30 + ( rnd() & 7 ) );
+		c = static_cast<const uint8_t*>( upload( hc.data(), hc.size() ) );
+		sc = static_cast<const uint8_t*>( upload( hs.data(), hs.size() ) );
+	};
+	std::vector<const uint8_t*> pgc( E ), pgs( E ), puc( E ), pus( E ), pdc( E ), pds( E );
+	std::vector<float> gg( E, 0.004f ), ug( E, 0.005f ), dg( E, 0.006f );
+	for ( int e = 0; e < E; ++e ) { matrix( H, I, pgc[e], pgs[e] ); matrix( H, I, puc[e], pus[e] ); matrix( I, H, pdc[e], pds[e] ); }
+	engine::modules::NVFP4ExpertTable t;
+	t.gate_c = static_cast<const uint8_t* const*>( upload( pgc.data(), E * sizeof( void* ) ) );
+	t.gate_s = static_cast<const uint8_t* const*>( upload( pgs.data(), E * sizeof( void* ) ) );
+	t.up_c = static_cast<const uint8_t* const*>( upload( puc.data(), E * sizeof( void* ) ) );
+	t.up_s = static_cast<const uint8_t* const*>( upload( pus.data(), E * sizeof( void* ) ) );
+	t.down_c = static_cast<const uint8_t* const*>( upload( pdc.data(), E * sizeof( void* ) ) );
+	t.down_s = static_cast<const uint8_t* const*>( upload( pds.data(), E * sizeof( void* ) ) );
+	t.gate_g = static_cast<const float*>( upload( gg.data(), E * sizeof( float ) ) );
+	t.up_g = static_cast<const float*>( upload( ug.data(), E * sizeof( float ) ) );
+	t.down_g = static_cast<const float*>( upload( dg.data(), E * sizeof( float ) ) );
+	t.num_local = E; t.min_expert = 0; t.hidden = H; t.inter = I;
+	// the expert-parallel layout of the same experts: whole experts (inter 4 I), 64 a rank
+	const int RANKS = 4, EL = E / RANKS;
+	std::vector<const uint8_t*> wgc( E ), wgs( E ), wuc( E ), wus( E ), wdc( E ), wds( E );
+	for ( int e = 0; e < E; ++e ) { matrix( H, 4 * I, wgc[e], wgs[e] ); matrix( H, 4 * I, wuc[e], wus[e] ); matrix( 4 * I, H, wdc[e], wds[e] ); }
+	auto up_ptrs = [&]( std::vector<const uint8_t*>& v ) { return static_cast<const uint8_t* const*>( upload( v.data(), E * sizeof( void* ) ) ); };
+	const uint8_t* const* wp[6] = { up_ptrs( wgc ), up_ptrs( wgs ), up_ptrs( wuc ), up_ptrs( wus ), up_ptrs( wdc ), up_ptrs( wds ) };
+	engine::modules::NVFP4ExpertTable tw[RANKS];
+	for ( int rk = 0; rk < RANKS; ++rk ) {
+		tw[rk] = t;
+		tw[rk].gate_c = wp[0] + rk * EL; tw[rk].gate_s = wp[1] + rk * EL; tw[rk].up_c = wp[2] + rk * EL; tw[rk].up_s = wp[3] + rk * EL;
+		tw[rk].down_c = wp[4] + rk * EL; tw[rk].down_s = wp[5] + rk * EL;
+		tw[rk].gate_g = t.gate_g + rk * EL; tw[rk].up_g = t.up_g + rk * EL; tw[rk].down_g = t.down_g + rk * EL;
+		tw[rk].num_local = EL; tw[rk].min_expert = rk * EL; tw[rk].inter = 4 * I;
+	}
+	cudaEvent_t e0, e1;
+	CUDA_CHECK( cudaEventCreate( &e0 ) );
+	CUDA_CHECK( cudaEventCreate( &e1 ) );
+	for ( int R : { 1, 2, 4, 8, 16 } ) {
+		std::vector<half> hx( static_cast<size_t>( R ) * H ), hw( static_cast<size_t>( R ) * K );
+		for ( auto& v : hx ) v = __float2half( ( rnd() / 16777216.0f ) * 2.0f - 1.0f );
+		for ( auto& v : hw ) v = __float2half( 0.05f + 0.01f * ( rnd() % 10 ) );
+		std::vector<int> hi( static_cast<size_t>( SETS ) * R * K );
+		for ( int s = 0; s < SETS; ++s ) {
+			for ( int r = 0; r < R; ++r ) {
+				bool used[E] = {};
+				for ( int k = 0; k < K; ++k ) {
+					int e;
+					do { e = rnd() % E; } while ( used[e] );
+					used[e] = true;
+					hi[( static_cast<size_t>( s ) * R + r ) * K + k] = e;
+				}
+			}
+		}
+		half* x = static_cast<half*>( upload( hx.data(), hx.size() * sizeof( half ) ) );
+		half* w = static_cast<half*>( upload( hw.data(), hw.size() * sizeof( half ) ) );
+		int* idx = static_cast<int*>( upload( hi.data(), hi.size() * sizeof( int ) ) );
+		half* hbuf = static_cast<half*>( engine::core::arena_alloc( arena, static_cast<size_t>( R ) * K * 4 * I * sizeof( half ) ) );
+		float* partial = static_cast<float*>( engine::core::arena_alloc( arena, static_cast<size_t>( R ) * K * H * sizeof( float ) ) );
+		int* disp = static_cast<int*>( engine::core::arena_alloc( arena, engine::modules::nvfp4_disp_ints( E ) * sizeof( int ) ) );
+		int* counters = static_cast<int*>( engine::core::arena_alloc( arena, H / 32 * sizeof( int ) ) );
+		half* o1 = static_cast<half*>( engine::core::arena_alloc( arena, static_cast<size_t>( R ) * H * sizeof( half ) ) );
+		half* o2 = static_cast<half*>( engine::core::arena_alloc( arena, static_cast<size_t>( R ) * H * sizeof( half ) ) );
+		CUDA_CHECK( cudaMemset( counters, 0, H / 32 * sizeof( int ) ) );
+		engine::modules::NVFP4MoE::forward_rows( t, x, idx, w, R, K, hbuf, partial, disp, counters, nullptr, 0.0f, o1, stream );
+		engine::modules::NVFP4MoE::forward_slices( t, x, idx, w, R, K, hbuf, partial, disp, counters, nullptr, 0.0f, o2, stream );
+		CUDA_CHECK( cudaStreamSynchronize( stream ) );
+		std::vector<half> a( static_cast<size_t>( R ) * H ), b( a.size() );
+		CUDA_CHECK( cudaMemcpy( a.data(), o1, a.size() * sizeof( half ), cudaMemcpyDeviceToHost ) );
+		CUDA_CHECK( cudaMemcpy( b.data(), o2, b.size() * sizeof( half ), cudaMemcpyDeviceToHost ) );
+		double dot = 0, na = 0, nb = 0, maxd = 0;
+		for ( size_t i = 0; i < a.size(); ++i ) {
+			const double u = __half2float( a[i] ), v = __half2float( b[i] );
+			dot += u * v; na += u * u; nb += v * v; maxd = std::fmax( maxd, std::fabs( u - v ) );
+		}
+		// every row alone (the one-row path) against its row of the call
+		int alone_diff = 0;
+		{
+			half* o3 = static_cast<half*>( engine::core::arena_alloc( arena, static_cast<size_t>( H ) * sizeof( half ) ) );
+			std::vector<half> c( H );
+			for ( int r = 0; r < R; ++r ) {
+				engine::modules::NVFP4MoE::forward_slices( t, x + static_cast<size_t>( r ) * H, idx + static_cast<size_t>( r ) * K, w + static_cast<size_t>( r ) * K, 1, K, hbuf,
+					partial, disp, counters, nullptr, 0.0f, o3, stream );
+				CUDA_CHECK( cudaMemcpy( c.data(), o3, H * sizeof( half ), cudaMemcpyDeviceToHost ) );
+				for ( int j = 0; j < H; ++j ) alone_diff += __half_as_ushort( c[j] ) != __half_as_ushort( b[static_cast<size_t>( r ) * H + j] );
+			}
+		}
+		auto timeit = [&]( auto&& fn ) {
+			for ( int i = 0; i < 20; ++i ) fn( i % SETS );
+			CUDA_CHECK( cudaEventRecord( e0, stream ) );
+			const int N = 400;
+			for ( int i = 0; i < N; ++i ) fn( i % SETS );
+			CUDA_CHECK( cudaEventRecord( e1, stream ) );
+			CUDA_CHECK( cudaEventSynchronize( e1 ) );
+			float ms = 0.f;
+			CUDA_CHECK( cudaEventElapsedTime( &ms, e0, e1 ) );
+			return ms * 1000.f / N;
+		};
+		const float t_rows = timeit( [&]( int s ) { engine::modules::NVFP4MoE::forward_rows( t, x, idx + static_cast<size_t>( s ) * R * K, w, R, K, hbuf, partial, disp, counters,
+			nullptr, 0.0f, o1, stream ); } );
+		const float t_sl = timeit( [&]( int s ) { engine::modules::NVFP4MoE::forward_slices( t, x, idx + static_cast<size_t>( s ) * R * K, w, R, K, hbuf, partial,
+			disp, counters, nullptr, 0.0f, o2, stream ); } );
+		// expert parallel: every (route set, rank) pass timed alone (10 calls), the mean rank and the mean over sets of the slowest rank
+		double ep_sum = 0.0, ep_max = 0.0;
+		for ( int st = 0; st < SETS; ++st ) {
+			float mx = 0.f;
+			for ( int rk = 0; rk < RANKS; ++rk ) {
+				auto call = [&]() { engine::modules::NVFP4MoE::forward_rows( tw[rk], x, idx + static_cast<size_t>( st ) * R * K, w, R, K, hbuf, partial, disp, counters,
+					nullptr, 0.0f, o1, stream ); };
+				call();
+				CUDA_CHECK( cudaEventRecord( e0, stream ) );
+				for ( int i = 0; i < 10; ++i ) call();
+				CUDA_CHECK( cudaEventRecord( e1, stream ) );
+				CUDA_CHECK( cudaEventSynchronize( e1 ) );
+				float ms = 0.f;
+				CUDA_CHECK( cudaEventElapsedTime( &ms, e0, e1 ) );
+				ep_sum += ms * 100.f;
+				mx = std::fmax( mx, ms * 100.f );
+			}
+			ep_max += mx;
+		}
+		std::printf( "  slices rows %2d (%3d routes): cosine %.6f max |diff| %.3g; forward_rows %6.1f us, forward_slices %6.1f us (%.2f us a route); "
+			"whole experts 4 ranks: mean rank %6.1f us, slowest rank %6.1f us; rows alone differ in %d halves\n", R, R * K, dot / std::sqrt( na * nb ), maxd, t_rows, t_sl,
+			t_sl / ( R * K ), ep_sum / ( SETS * RANKS ), ep_max / SETS, alone_diff );
+	}
+	return 0;
+}
+
 int main() {
 	CUDA_CHECK( cudaSetDevice( 0 ) );
 	cudaStream_t stream;
 	CUDA_CHECK( cudaStreamCreate( &stream ) );
 	pod::MemoryArena arena;
 	ENGINE_ASSERT( engine::core::arena_create( arena, 0, 2ULL * 1024 * 1024 * 1024 ), "arena" );
+	if ( std::getenv( "BENCH_SLICE" ) != nullptr ) return bench_slices( arena, stream );
 	const bool q4 = std::getenv( "BENCH_QWEN4" ) != nullptr && std::atoi( std::getenv( "BENCH_QWEN4" ) ) != 0;
 	const int H = q4 ? 2048 : 2560, I = q4 ? 512 : 640, E = q4 ? 64 : 128, K = q4 ? 8 : 10, SETS = 32, TOT = 4 * E;
 	auto alloc_matrix = [&]( int k, int n, pod::TensorView& c, pod::TensorView& s ) {

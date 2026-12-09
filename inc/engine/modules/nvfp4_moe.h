@@ -62,6 +62,17 @@ struct NVFP4MoE {
 		backend::half_t* h, backend::half_t* partial, int* sorted, int* tiles, int* hdr, uint32_t* heat, float act_limit, backend::half_t* out,
 		backend::stream_t stream
 	);
+	// Experts cut over the ranks (MoELayerWeights::sliced: every rank a 128-wide slice of every expert's intermediate width, t.inter = 128), decode
+	// rows: forward_rows' routes and results, this rank's share of every route (out: each row's routes summed in route order, weighted; the
+	// all-reduce after the MoE sums the ranks). Rows from 2 group by expert (disp, or the router's dispatch with disp_ready); one row without a
+	// dispatch runs a block row a route. The shared expert routed here (t.sh_gate) as forward_rows takes it. Hidden 2048 (slices_ok); partial and
+	// counters as forward_rows'.
+	static bool slices_ok( const NVFP4ExpertTable& t, int rows, int topk );
+	static void forward_slices(
+		const NVFP4ExpertTable& t, const backend::half_t* x, const int* route_idx, const backend::half_t* route_w, int rows, int topk,
+		backend::half_t* h, float* partial, int* disp, int* counters, uint32_t* heat, float act_limit, backend::half_t* out, backend::stream_t stream,
+		bool disp_ready = false
+	);
 };
 
 } // namespace engine::modules

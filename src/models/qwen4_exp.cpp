@@ -456,12 +456,25 @@ bool Qwen4ExpPipeline::init( int device_id, pod::MemoryArena& arena, engine::com
 		hist_tok_.assign( S, std::vector<int>( config_.max_seq, 0 ) );
 		hist_seg_.assign( S, std::vector<int>( config_.max_seq, 0 ) );
 	}
-	// MoE: router outputs, the dispatch / expert scratch for this rank's experts, and the shared expert's buffers
+	// MoE: router outputs, the dispatch / expert scratch for this rank's experts, and the shared expert's buffers. expert_shard=1: the NVFP4 routed
+	// experts and the shared expert cut over the ranks, a 128-wide slice of every expert's intermediate width a rank (resident experts, no CPU
+	// experts, the shared expert NVFP4 too; the MTP head's experts stay whole)
+	{
+		const std::string& dg = runtime::options().nvfp4_dense;
+		auto listed = [&]( const char* g ) { return ( "," + dg + "," ).find( std::string( "," ) + g + "," ) != std::string::npos; };
+		const bool sh_nv = dg == "all" || listed( "shared" ) || ( listed( "shared_gate" ) && listed( "shared_up" ) && listed( "shared_down" ) );
+		expert_shard_ = runtime::options().expert_shard == 1 && tp_ > 1 && ( nv_model_ || !runtime::options().nvfp4_experts.empty() ) && sh_nv &&
+			engine::modules::ExpertTier::resident_fraction() >= 1.0 && runtime::options().cpu_experts <= 0.0 && config_.moe_intermediate == 128 * tp_ &&
+			config_.shared_intermediate == config_.moe_intermediate && runtime::options().hessian_dir.empty() && runtime::options().loop_dir.empty();
+		if ( runtime::options().expert_shard == 1 && !expert_shard_ && rank_ == 0 )
+			LOG_WARN( "Qwen4ExpPipeline: expert_shard=1 needs NVFP4 experts and shared expert (nvfp4_dense), all experts resident, no cpu_experts, tp > 1 and a 128-wide slice a rank; whole experts\n" );
+	}
+	const int local_experts = expert_shard_ ? config_.num_experts : config_.num_experts / tp_;
 	topk_idx_ = static_cast<int*>( engine::core::arena_alloc( arena, static_cast<size_t>( R ) * config_.top_k * sizeof( int ) ) );
 	topk_w_ = static_cast<backend::half_t*>( engine::core::arena_alloc( arena, static_cast<size_t>( R ) * config_.top_k * sizeof( backend::half_t ) ) );
 	sh_route_idx_ = static_cast<int*>( engine::core::arena_alloc( arena, static_cast<size_t>( pod::MAX_BATCH ) * ( config_.top_k + 1 ) * sizeof( int ) ) );
 	sh_route_w_ = static_cast<backend::half_t*>( engine::core::arena_alloc( arena, static_cast<size_t>( pod::MAX_BATCH ) * ( config_.top_k + 1 ) * sizeof( backend::half_t ) ) );
-	moe_scratch_ = engine::modules::MoE::alloc_scratch( arena, config_.num_experts / tp_, config_.top_k, H, config_.moe_intermediate, R, nv_model_ || !runtime::options().nvfp4_experts.empty() || !runtime::options().mtp_head_dir.empty() );
+	moe_scratch_ = engine::modules::MoE::alloc_scratch( arena, local_experts, config_.top_k, H, config_.moe_intermediate, R, nv_model_ || !runtime::options().nvfp4_experts.empty() || !runtime::options().mtp_head_dir.empty() );
 	streams_base_ = streams_.ptr<float>();
 	if ( window_ > 1 ) {
 		const size_t W = static_cast<size_t>( window_ ), hc = static_cast<size_t>( config_.hc_mult ), K = static_cast<size_t>( config_.top_k );
@@ -472,10 +485,10 @@ bool Qwen4ExpPipeline::init( int device_id, pod::MemoryArena& arena, engine::com
 		win_topk_idx_ = static_cast<int*>( engine::core::arena_alloc( arena, W * R * K * sizeof( int ) ) );
 		win_topk_w_ = static_cast<backend::half_t*>( engine::core::arena_alloc( arena, W * R * K * sizeof( backend::half_t ) ) );
 #if defined(ENGINE_BACKEND_CUDA) && ENGINE_BACKEND_CUDA == 1
-		if ( win_tiled_ ) engine::modules::MoE::alloc_tiled( arena, moe_scratch_, window_ * R, config_.top_k, config_.num_experts / tp_, H, config_.moe_intermediate );
+		if ( win_tiled_ ) engine::modules::MoE::alloc_tiled( arena, moe_scratch_, window_ * R, config_.top_k, local_experts, H, config_.moe_intermediate );
 #endif
 	}
-	int sh_shape[2] = { RW, config_.shared_intermediate };
+	int sh_shape[2] = { RW, expert_shard_ ? config_.shared_intermediate / tp_ : config_.shared_intermediate };
 	sh_gate_buf_ = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, sh_shape, 2 );
 	sh_up_buf_ = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, sh_shape, 2 );
 	sh_inter_buf_ = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, sh_shape, 2 );
@@ -797,9 +810,11 @@ bool Qwen4ExpPipeline::load_weights( const char* model_dir, backend::stream_t st
 		if ( gguf_experts && moe_scratch_.gguf_ws == nullptr ) {
 			moe_scratch_.gguf_ws = engine::core::arena_alloc( *arena_, engine::modules::MoEGguf::scratch_bytes( config_.top_k, H, config_.moe_intermediate ), 256 );
 		}
-		const int per_rank = config_.num_experts / tp;
+		const bool shard = expert_shard_ && nv_experts && !in_mtp;   // a 1 / tp slice of every expert
+		const int per_rank = shard ? config_.num_experts : config_.num_experts / tp;
 		ENGINE_ASSERT( per_rank <= MOE_MAX_EXPERTS, "Qwen4ExpPipeline: experts per rank exceed MOE_MAX_EXPERTS" );
 		mw.num_local_experts = per_rank;
+		mw.sliced = shard;
 		mw.num_experts = config_.num_experts;
 		mw.host_experts = engine::modules::ExpertTier::resident_fraction() < 1.0;
 		mw.top_k = config_.top_k;
@@ -845,7 +860,7 @@ bool Qwen4ExpPipeline::load_weights( const char* model_dir, backend::stream_t st
 		ExpertStacks stacks;
 		const bool stacked = tier_layer < 0 && gguf_experts && runtime::options().expert_synth < 2 && alloc_expert_stacks( repo, *arena_, pre, rank_ * per_rank, per_rank, stacks );
 		for ( int e = 0; e < per_rank; ++e ) {
-			const int gid = rank_ * per_rank + e;
+			const int gid = shard ? e : rank_ * per_rank + e;
 			if ( fused_experts ) {
 				// gate_up_proj rows: the gate's I rows, then the up's (chunk( 2 ) of the fused projection); each [n, k] as the dense FP16 form (tagged k, n)
 				const size_t I = config_.moe_intermediate;
@@ -886,10 +901,12 @@ bool Qwen4ExpPipeline::load_weights( const char* model_dir, backend::stream_t st
 				continue;
 			}
 			if ( nv_experts ) {
-				// modelopt NVFP4 experts: [N, K/2] codes, E4M3 block scales, one FP32 global scale per matrix
-				std::snprintf( nm, sizeof( nm ), "%s.mlp.experts.%d.gate_proj", pre, gid ); mw.gate[e] = check( nv_repo->load_nvfp4_slice( nm, *arena_, true, 0, 1, stream, 0, cp[0] ), nm );
-				std::snprintf( nm, sizeof( nm ), "%s.mlp.experts.%d.up_proj", pre, gid ); mw.up[e] = check( nv_repo->load_nvfp4_slice( nm, *arena_, true, 0, 1, stream, 0, cp[1] ), nm );
-				std::snprintf( nm, sizeof( nm ), "%s.mlp.experts.%d.down_proj", pre, gid ); mw.down[e] = check( nv_repo->load_nvfp4_slice( nm, *arena_, true, 0, 1, stream, 0, cp[2] ), nm );
+				// modelopt NVFP4 experts: [N, K/2] codes, E4M3 block scales, one FP32 global scale per matrix; sliced: this rank's rows of gate / up and
+				// the matching K columns of down
+				const int part = shard ? rank_ : 0, parts = shard ? tp : 1;
+				std::snprintf( nm, sizeof( nm ), "%s.mlp.experts.%d.gate_proj", pre, gid ); mw.gate[e] = check( nv_repo->load_nvfp4_slice( nm, *arena_, true, part, parts, stream, 0, cp[0] ), nm );
+				std::snprintf( nm, sizeof( nm ), "%s.mlp.experts.%d.up_proj", pre, gid ); mw.up[e] = check( nv_repo->load_nvfp4_slice( nm, *arena_, true, part, parts, stream, 0, cp[1] ), nm );
+				std::snprintf( nm, sizeof( nm ), "%s.mlp.experts.%d.down_proj", pre, gid ); mw.down[e] = check( nv_repo->load_nvfp4_slice( nm, *arena_, !shard, part, parts, stream, 0, cp[2] ), nm );
 				continue;
 			}
 			std::snprintf( nm, sizeof( nm ), "%s.mlp.experts.%d.gate_proj", pre, gid ); mw.gate[e] = check( repo.load_linear( nm, *arena_, 4, stream, cp[0] ), nm );
@@ -901,11 +918,19 @@ bool Qwen4ExpPipeline::load_weights( const char* model_dir, backend::stream_t st
 		mw.heat = static_cast<uint32_t*>( engine::core::arena_alloc( *arena_, static_cast<size_t>( per_rank ) * sizeof( uint32_t ), 128 ) );
 		backend::memset_async( mw.heat, 0, static_cast<size_t>( per_rank ) * sizeof( uint32_t ), stream );
 		// The shared expert runs on rank 0 only (moe_forward), so only rank 0 holds it; routed with the experts at decode rows (moe_shared_routed,
-		// NVFP4 experts and shared expert, resident) every rank does, the owner chosen per call
+		// NVFP4 experts and shared expert, resident) every rank does, the owner chosen per call. Sliced experts: every rank its slice of the shared
+		// expert too, a route of every rank at decode rows
 		const size_t wb_shared_start = arena_->offset_bytes;
-		const bool sh_routed = runtime::options().moe_shared_routed && tp > 1 && nv_experts && tier_layer < 0 && nv_on( "shared_gate" ) && nv_on( "shared_up" ) &&
-			nv_on( "shared_down" ) && config_.shared_intermediate == config_.moe_intermediate;
-		if ( rank_ == 0 || sh_routed ) {
+		const bool sh_routed = ( runtime::options().moe_shared_routed || shard ) && tp > 1 && nv_experts && tier_layer < 0 && nv_on( "shared_gate" ) &&
+			nv_on( "shared_up" ) && nv_on( "shared_down" ) && config_.shared_intermediate == config_.moe_intermediate;
+		ENGINE_ASSERT( !shard || sh_routed, "Qwen4ExpPipeline: sliced experts need the shared expert in NVFP4" );
+		if ( shard ) {
+			std::snprintf( nm, sizeof( nm ), "%s.mlp.shared_expert.gate_proj", pre ); lw.shared_gate = nv_slice( nm, true, rank_, tp, 0 );
+			std::snprintf( nm, sizeof( nm ), "%s.mlp.shared_expert.up_proj", pre ); lw.shared_up = nv_slice( nm, true, rank_, tp, 0 );
+			std::snprintf( nm, sizeof( nm ), "%s.mlp.shared_expert.down_proj", pre ); lw.shared_down = nv_slice( nm, false, rank_, tp, 0 );
+			std::snprintf( nm, sizeof( nm ), "%s.mlp.shared_expert_gate.weight", pre ); lw.shared_expert_gate = dense( nm );
+		}
+		else if ( rank_ == 0 || sh_routed ) {
 			std::snprintf( nm, sizeof( nm ), "%s.mlp.shared_expert.gate_proj", pre ); lw.shared_gate = load_full_g( "shared_gate", nm, 4 );
 			std::snprintf( nm, sizeof( nm ), "%s.mlp.shared_expert.up_proj", pre ); lw.shared_up = load_full_g( "shared_up", nm, 4 );
 			std::snprintf( nm, sizeof( nm ), "%s.mlp.shared_expert.down_proj", pre ); lw.shared_down = load_full_g( "shared_down", nm, 4 );
@@ -1850,21 +1875,23 @@ void Qwen4ExpPipeline::moe_route( const Qwen4ExpLayerWeights& lw, int m, backend
 
 bool Qwen4ExpPipeline::moe_forward( const Qwen4ExpLayerWeights& lw, int m, backend::stream_t stream, bool defer_shared ) {
 	const int H = config_.hidden_size;
-	const int per_rank = config_.num_experts / tp_;
+	// sliced experts (expert_shard): every rank all experts, a slice of each, and its slice of the shared expert
+	const bool sliced = lw.experts.sliced;
+	const int per_rank = lw.experts.num_local_experts, e_beg = sliced ? 0 : rank_ * per_rank;
 	// Decode rows with the shared expert routed (moe_shared_routed): one more route a row, filled and run by the expert kernels of the rank that drew
-	// the fewest distinct experts
+	// the fewest distinct experts (sliced: of every rank, at any decode rows; the router's dispatch up to its fused rows)
 	const bool sh_routed = lw.experts.shared_ptrs != nullptr && !lora_ && !seq_rows( m ) && m <= pod::MAX_BATCH && !tier_.active() &&
-		engine::modules::MoERouter::shared_route_ok( m, H, config_.num_experts, config_.top_k );
+		( sliced || engine::modules::MoERouter::shared_route_ok( m, H, config_.num_experts, config_.top_k ) );
 	// Decode rows on CUDA: the shared expert (rank 0) runs on a side stream beside the router and the fused MoE kernels; neither side touches the
 	// other's scratch (the fused kernels use no trellis workspace), and the gated add waits for both
-	const bool overlap = !sh_routed && rank_ == 0 && side_stream_ != nullptr && engine::modules::MoE::fused_decode( lw.experts, moe_scratch_, m );
+	const bool overlap = !sh_routed && ( rank_ == 0 || sliced ) && side_stream_ != nullptr && engine::modules::MoE::fused_decode( lw.experts, moe_scratch_, m );
 	backend::stream_t sh_stream = overlap ? side_stream_ : stream;
 	if ( overlap ) backend::stream_fork( stream, sh_stream );
-	if ( rank_ == 0 && !sh_routed ) shared_expert( lw, m, sh_stream, defer_shared );
+	if ( ( rank_ == 0 || sliced ) && !sh_routed ) shared_expert( lw, m, sh_stream, defer_shared );
 	// Grouped NVFP4 decode rows (2 or more; resident experts): the router's launch builds the expert dispatch too
 	engine::modules::MoERouter::Dispatch dispatch;
 	const bool want_disp = lw.experts.type == pod::QuantType::NVFP4 && m >= 2 && !seq_rows( m ) && !tier_.active();
-	if ( want_disp ) dispatch = { moe_scratch_.nv_disp, rank_ * per_rank, lw.experts.num_local_experts, lw.experts.heat };
+	if ( want_disp ) dispatch = { moe_scratch_.nv_disp, e_beg, per_rank, lw.experts.heat };
 	if ( sh_routed ) {
 		engine::modules::MoERouter::route_softmax_topk( mixed_, lw.router, sh_route_idx_, sh_route_w_, H, config_.num_experts, config_.top_k, stream, m,
 			want_disp ? &dispatch : nullptr, true );
@@ -1877,14 +1904,14 @@ bool Qwen4ExpPipeline::moe_forward( const Qwen4ExpLayerWeights& lw, int m, backe
 	const bool staged = seq_rows( m ) && tier_li >= 0 && tier_.prefill_staging() && tier_.stage_begin( tier_li, stream );
 	if ( staged && tier_li + 1 < tier_layers_ ) tier_.stage_prefetch( tier_li + 1, stream );
 	const bool on_cpu = cpu_.usable( tier_, tier_li, m );
-	if ( on_cpu ) engine::modules::CpuExperts::post( mixed_.ptr<const backend::half_t>(), topk_idx_, topk_w_, m, config_.top_k, H, rank_ * per_rank, ( rank_ + 1 ) * per_rank,
+	if ( on_cpu ) engine::modules::CpuExperts::post( mixed_.ptr<const backend::half_t>(), topk_idx_, topk_w_, m, config_.top_k, H, e_beg, e_beg + per_rank,
 		tier_.layers[tier_li].cpu_owner_dev, cpu_.frac, lw.experts.heat, cpu_.mb, cpu_.ctl, tier_li, stream );
-	engine::modules::MoE::forward( mixed_, lw.experts, sh_routed ? sh_route_idx_ : topk_idx_, sh_routed ? sh_route_w_ : topk_w_, y_, rank_ * per_rank,
-		( rank_ + 1 ) * per_rank, moe_scratch_, 0.0f, stream, dispatch.built, sh_routed ? lw.shared_expert_gate.ptr<const backend::half_t>() : nullptr );
+	engine::modules::MoE::forward( mixed_, lw.experts, sh_routed ? sh_route_idx_ : topk_idx_, sh_routed ? sh_route_w_ : topk_w_, y_, e_beg,
+		e_beg + per_rank, moe_scratch_, 0.0f, stream, dispatch.built, sh_routed ? lw.shared_expert_gate.ptr<const backend::half_t>() : nullptr );
 	if ( on_cpu ) engine::modules::CpuExperts::wait_add( y_.ptr<backend::half_t>(), m, H, cpu_.mb, cpu_.ctl, stream );
 	if ( staged ) tier_.stage_end( tier_li, stream );
 	if ( overlap ) backend::stream_join( stream, sh_stream );
-	if ( rank_ == 0 && !defer_shared && !sh_routed ) {
+	if ( ( rank_ == 0 || sliced ) && !defer_shared && !sh_routed ) {
 		engine::modules::GatedResidual::add_sigmoid_gated( y_.ptr<backend::half_t>(), sh_out_.ptr<const backend::half_t>(), mixed_.ptr<const backend::half_t>(),
 			lw.shared_expert_gate.ptr<const backend::half_t>(), m, H, stream );
 	}
@@ -2230,7 +2257,7 @@ void Qwen4ExpPipeline::mlp_site( const Qwen4ExpLayerWeights& lw, int L, int m, b
 	hess_layer_ = L >= 0 ? L : config_.num_layers;
 	hessian( hess_layer_, 1, mixed_.data, H, m, stream );
 	if ( L >= 0 ) trace_rows( 400 + L, mixed_.data, false, m, stream );
-	const bool defer_shared = fuses_site( m, next_norm );
+	const bool defer_shared = fuses_site( m, next_norm ) && !lw.experts.sliced;   // sliced: every rank adds its slice's share itself
 	const bool sh_routed = moe_forward( lw, m, stream, defer_shared );
 	site_reduce( m, next_norm, stream, defer_shared && rank_ == 0 && !sh_routed );
 	if ( L >= 0 ) trace_rows( 500 + L, y_.data, false, m, stream );
@@ -2403,7 +2430,6 @@ void Qwen4ExpPipeline::forward_window( const int* tokens, const pod::BatchRows* 
 	}
 	wide();
 	int linear_idx = 0, attn_idx = 0;
-	const int per_rank = config_.num_experts / tp_;
 	for ( int L = 0; L < config_.num_layers; ++L ) {
 		auto& lw = layers_[L];
 		if ( L == config_.ple_layer ) {
@@ -2440,8 +2466,9 @@ void Qwen4ExpPipeline::forward_window( const int* tokens, const pod::BatchRows* 
 			moe_route( lw, chunks[c].count, stream );
 		}
 		wide();
-		engine::modules::MoE::forward( mixed_, lw.experts, topk_idx_, topk_w_, y_, rank_ * per_rank, ( rank_ + 1 ) * per_rank, moe_scratch_, 0.0f, stream );
-		if ( rank_ == 0 ) {
+		const int per_rank = lw.experts.num_local_experts, e_beg = lw.experts.sliced ? 0 : rank_ * per_rank;
+		engine::modules::MoE::forward( mixed_, lw.experts, topk_idx_, topk_w_, y_, e_beg, e_beg + per_rank, moe_scratch_, 0.0f, stream );
+		if ( rank_ == 0 || lw.experts.sliced ) {   // sliced: every rank its slice of the shared expert
 			shared_expert( lw, total, stream, false );
 			engine::modules::GatedResidual::add_sigmoid_gated( y_.ptr<backend::half_t>(), sh_out_.ptr<const backend::half_t>(), mixed_.ptr<const backend::half_t>(),
 				lw.shared_expert_gate.ptr<const backend::half_t>(), total, H, stream );

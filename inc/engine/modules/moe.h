@@ -35,6 +35,9 @@ struct MoELayerWeights {
 	// NVFP4: a device table as device_ptrs' with num_local_experts + 1 entries, the last the shared expert (MoE::init_shared_ptrs), for decode rows
 	// whose routes carry it as one more route a row (MoE::forward's shared_gate_w); else null
 	void* shared_ptrs = nullptr;
+	// NVFP4: every rank holds a slice of every expert's intermediate width (gate / up its output columns, down its K rows; num_local_experts =
+	// num_experts), so a rank's result is its share of every route's sums. Decode rows run NVFP4MoE::forward_slices
+	bool sliced = false;
 };
 
 // Device scratch for one MoE dispatch (single token, top_k routes). Allocated once at init.
@@ -130,7 +133,8 @@ struct MoERouter {
 		backend::stream_t stream = nullptr,
 		int rows = 1,
 		Dispatch* dispatch = nullptr,   // the NVFP4 dispatch built in the same launch when it can (dispatch->built)
-		bool shared_slot = false        // the indices / weights top_k + 1 a row, the last left for the shared expert (MoE::forward's shared_gate_w; shared_route_ok)
+		bool shared_slot = false        // the indices / weights top_k + 1 a row, the last left for the shared expert (MoE::forward's shared_gate_w; decode rows, the
+		                                // dispatch only from the fused router: shared_route_ok)
 	);
 	// True when route_softmax_topk can leave the shared expert's slot for this many rows (the fused router's decode rows)
 	static bool shared_route_ok( int rows, int hidden_size, int num_experts, int top_k );

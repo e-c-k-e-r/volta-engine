@@ -434,6 +434,9 @@ private:
 	// The model directory is a modelopt NVFP4 checkpoint: its routed experts NVFP4, everything else BF16 (FP16 here unless nvfp4_dense
 	// quantizes a group), the MTP head's experts FP8 (quantized to NVFP4 at load)
 	bool nv_model_ = false;
+	// expert_shard=1: the NVFP4 routed experts and the shared expert cut over the ranks (a 128-wide slice of every expert's intermediate width a
+	// rank; MoELayerWeights::sliced), so the ranks run every route at a quarter of the bytes and finish together
+	bool expert_shard_ = false;
 
 	// MTP head
 	bool mtp_on_ = false;

@@ -313,7 +313,8 @@ void router_select_kernel(
 	}
 }
 
-// Softmax routing: top_k largest raw logits (ties to the lowest expert index), weights = softmax over those logits
+// Softmax routing: top_k largest raw logits (ties to the lowest expert index), weights = softmax over those logits. stride > top_k: a row's
+// indices / weights stride apart, the slots past top_k left empty (index -1) for the expert kernels to fill (the shared expert's)
 __global__ __launch_bounds__( 512 )
 void router_softmax_select_kernel(
 	const float* __restrict__ partials,
@@ -322,15 +323,16 @@ void router_softmax_select_kernel(
 	int num_experts,
 	int top_k,
 	int k_slices,
-	int round_fp16
+	int round_fp16,
+	int stride
 ) {
 	__shared__ __align__( 16 ) float c_val[16 * 16 * 2];
 	__shared__ __align__( 16 ) int c_idx[16 * 16 * 2];
 	__shared__ int s_sel[16];
 	__shared__ float s_val[16];
 	const int m = blockIdx.x;
-	topk_indices += m * top_k;
-	topk_weights += m * top_k;
+	topk_indices += m * stride;
+	topk_weights += m * stride;
 	const int expert = threadIdx.x;
 	const bool valid = expert < num_experts;
 	float logit = 0.0f;
@@ -348,6 +350,7 @@ void router_softmax_select_kernel(
 		topk_indices[lane] = s_sel[lane];
 		topk_weights[lane] = __float2half_rn( ex / sum );
 	}
+	else if ( lane < stride ) topk_indices[lane] = -1;
 }
 
 // Decode rows (1 to 8) of the softmax router in one launch, on the tensor cores. A warp's m8n8k4 steps take the rows (A, padded to 8) times 64
@@ -793,7 +796,8 @@ void MoERouter::route_softmax_topk(
 	bool shared_slot
 ) {
 	ENGINE_ASSERT( rows >= 1 && rows <= pod::MAX_ROWS, "MoERouter::route_softmax_topk: rows out of range" );
-	ENGINE_ASSERT( !shared_slot || shared_route_ok( rows, hidden_size, num_experts, top_k ), "MoERouter::route_softmax_topk: the shared expert's slot needs the fused router" );
+	ENGINE_ASSERT( !shared_slot || ( top_k < 16 && rows <= pod::MAX_BATCH ) || shared_route_ok( rows, hidden_size, num_experts, top_k ),
+		"MoERouter::route_softmax_topk: the shared expert's slot needs decode rows" );
 	ENGINE_ASSERT( top_k <= 16 && num_experts <= ROUTER_MAX_EXPERTS && hidden_size % 128 == 0 && hidden_size / 128 <= ROUTER_MAX_KSLICES,
 		"MoERouter::route_softmax_topk: top_k / num_experts / hidden_size out of range" );
 	static const int round_fp16 = engine::runtime::options().router_fp16 ? 1 : 0;
@@ -824,7 +828,8 @@ void MoERouter::route_softmax_topk(
 	}
 	int k_slices = 0;
 	const float* partials = launch_router_logits( x.ptr<const half>(), router_weights.ptr<const half>(), hidden_size, num_experts, rows, &k_slices, stream );
-	router_softmax_select_kernel<<<dim3( rows ), dim3( 512 ), 0, stream>>>( partials, d_topk_indices, d_topk_weights, num_experts, top_k, k_slices, round_fp16 );
+	router_softmax_select_kernel<<<dim3( rows ), dim3( 512 ), 0, stream>>>( partials, d_topk_indices, d_topk_weights, num_experts, top_k, k_slices, round_fp16,
+		top_k + ( shared_slot ? 1 : 0 ) );
 }
 
 void MoERouter::combine(
@@ -1306,7 +1311,7 @@ void MoE::forward(
 	if ( weights.type == pod::QuantType::NVFP4 ) {
 		ENGINE_ASSERT( scratch.nv_ctr != nullptr && weights.device_ptrs != nullptr && act_limit >= 0.0f, "MoE::forward: NVFP4 experts need nvfp4 scratch and init_device_ptrs" );
 		const bool with_shared = shared_gate_w != nullptr;
-		ENGINE_ASSERT( !with_shared || ( weights.shared_ptrs != nullptr && weights.staged_ptrs == nullptr && rows <= pod::MAX_BATCH && ( rows == 1 || nv_disp_ready ) &&
+		ENGINE_ASSERT( !with_shared || ( weights.shared_ptrs != nullptr && weights.staged_ptrs == nullptr && rows <= pod::MAX_BATCH && ( rows == 1 || nv_disp_ready || weights.sliced ) &&
 			weights.num_local_experts % 32 == 0 && weights.num_experts > 0 && weights.num_experts <= 512 ), "MoE::forward: the shared route needs init_shared_ptrs, decode rows and the router's dispatch" );
 		// with_shared: the table with the shared expert as one more local expert, routes top_k + 1 wide
 		const int E = weights.num_local_experts + ( with_shared ? 1 : 0 ), topk = weights.top_k + ( with_shared ? 1 : 0 );
@@ -1334,6 +1339,11 @@ void MoE::forward(
 			static_cast<long long>( rows ) * weights.top_k >= static_cast<long long>( tiled_routes ) * ( weights.num_experts > 0 ? weights.num_experts : 4 * E ) ) {
 			NVFP4MoE::forward_tiled( t, x.ptr<const half>(), d_topk_indices, d_topk_weights, rows, weights.top_k, scratch.nv_th, scratch.nv_tp, scratch.nv_sorted,
 				scratch.nv_tiles, scratch.nv_hdr, weights.heat, act_limit, out.ptr<half>(), stream );
+			return;
+		}
+		if ( weights.sliced && weights.staged_ptrs == nullptr && NVFP4MoE::slices_ok( t, rows, topk ) ) {
+			NVFP4MoE::forward_slices( t, x.ptr<const half>(), d_topk_indices, d_topk_weights, rows, topk, scratch.nv_h, scratch.nv_partial, scratch.nv_disp, scratch.nv_ctr,
+				with_shared ? nullptr : weights.heat, act_limit, out.ptr<half>(), stream, nv_disp_ready );
 			return;
 		}
 		for ( int r0 = 0; r0 < rows; r0 += MOE_NVFP4_ROWS ) {

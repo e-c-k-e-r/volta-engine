@@ -177,6 +177,15 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
   tile's last warp summing the routes), 8 rows 7.51 -> 7.69 ms, 4 rows 6.81 -> 7.01, 1 row 5.51 -> 5.69. With balanced experts rank 0 becomes
   the late rank (its shared expert's side stream, join and gated add: the other ranks wait ~8 us a layer at the next site); without any shared
   expert (timing only) the sliced forward is still 7.49 against the expert-parallel one's 7.41 ms.
+  The slice kernels since (`expert_shard=1`, NVFP4MoE::forward_slices, the shared expert a route of every rank) leave the layout level:
+  bench_decode 1 / 4 / 8 / 16 rows 4.94 / 5.94 / 6.83 / 9.85 -> 4.86 / 5.86 / 6.82 / 10.04 ms, prefill 8K tokens -2%. In-graph stamps at 8 rows:
+  the expert-parallel ranks 38.8 us a layer on average, 46.8 for the slowest rank of a layer; the sliced ranks 47.7 to 48.7 (gate / up at
+  parity per byte, the per-route down ~5 us slower than the expert-parallel one). bench_nvfp4_moe on random routes overstates the slices
+  (8 rows 52.6 against a slowest rank of 66.9 us): a verify block's tokens share experts, which the expert-parallel kernels group by.
+  Tried for the slice down, all slower in-graph at 8 rows: grouping an expert's routes through the dispatch (its tile read once, up to 8
+  routes as MMA rows; 57.7 us, the per-item dispatch / table / weight loads in series and 116-126 registers), the expert-parallel down
+  kernel at one warp a block (57.2 us). The gate / up chain fully unrolled (2760 instructions) was level with a rolled one: half its stalls
+  were instruction fetch.
 * **Qwen4-35B-A3B's shared expert sliced over the ranks** (`shared_slice`, as GLM / DeepSeek): every rank's side stream then carries the
   latency-bound chain of four small projections beside the router and the experts. bench_decode 1 / 8 / 16 rows 5.89 / 8.67 / 11.55 ->
   6.00 / 8.86 / 11.71 ms. Without the shared expert at all (timing only) the forward is 0.21-0.24 ms shorter, the bound for fusing it into

@@ -805,6 +805,258 @@ void NVFP4MoE::forward_rows( const NVFP4ExpertTable& t, const half* x, const int
 			route_idx, route_w, rows, topk, partial, counters, out );
 }
 
+// ---- Expert slices (decode rows) ---------------------------------------------------------------------------------------------------------
+// Every rank holds a 128-wide slice of every expert's intermediate width (gate / up: 128 output columns, down: 128 K rows), so every rank runs
+// every route at a quarter of the bytes and the ranks finish together. A slice block reads little (72 KB for gate / up, 2.3 KB a route and
+// tile for down), so these kernels are bound by the loads they keep in flight, and (run once a layer between other kernels) by their code
+// fetched cold. All of them use the m8n8k4 fragment layout (mma884, every target).
+//
+// Gate / up, rows from 2 (one row runs nvfp4_moe_gate_up's 16-warp form): a block an (active expert, 32-column tile); warp w the K slices 2 w
+// and 2 w + 1 (8 groups each) of both matrices in one chain with its weight loads two groups ahead, three blocks a multiprocessor. The 16
+// slices are summed in slice order as nvfp4_moe_gate_up<16, ...> sums them, so a row's bits match the one-row form and do not depend on the
+// other rows. Rows past the expert's count read the first row's input (their results are dropped), so no lane branches on its row. Block row
+// y is the y-th active expert of the dispatch; with the shared expert routed here (SH) block row 0 is the shared expert, which every rank
+// holds a slice of (its tile 0 blocks write the rows' slots)
+constexpr int SG_GW = 16;   // K groups a warp: hidden 2048 over 8 warps, two slices of 8
+template <bool SH>
+__global__ __launch_bounds__( 256, 3 )
+void nvfp4_moe_gate_up_slices( NVFP4ExpertTable t, const half* __restrict__ x, const int* __restrict__ disp, const int* __restrict__ route_idx,
+	int topk, float act_limit, half* __restrict__ h, int rows ) {
+	__shared__ __align__( 16 ) float cs[16][2][8 * 32];   // [slice][gate / up][row * 32 + col]
+	const int E = t.num_local - ( SH ? 1 : 0 );           // the dispatch's experts
+	int e, cnt;
+	const int* list = route_idx;
+	const bool sh_blk = SH && blockIdx.y == 0;
+	if ( sh_blk ) {
+		if ( blockIdx.x == 0 ) nvfp4_shared_slot( t, x, rows, topk, true );
+		e = E;
+		cnt = rows;
+	}
+	else {
+		const int y = static_cast<int>( blockIdx.y ) - ( SH ? 1 : 0 );
+		if ( y >= disp[0] ) return;
+		e = disp[DISP_HDR + E + y];
+		cnt = disp[DISP_HDR + e];
+		list = disp + DISP_HDR + 2 * E + e * ROWS_CAP;
+	}
+	#define SG_ROUTE( j ) ( sh_blk ? ( j ) * topk + topk - 1 : list[j] )
+	const int K = t.hidden, I = t.inter, G = K >> 4;
+	const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, tile = blockIdx.x;
+	const int r = ( lane & 3 ) + ( ( lane & 16 ) ? 4 : 0 );   // the lane's A row (m8n8k4)
+	const size_t off = ( static_cast<size_t>( tile ) * G + warp * SG_GW ) * 32 + lane;
+	const uint2* gc = reinterpret_cast<const uint2*>( t.gate_c[e] ) + off;
+	const uint2* uc = reinterpret_cast<const uint2*>( t.up_c[e] ) + off;
+	const uint8_t* gs = t.gate_s[e] + off;
+	const uint8_t* us = t.up_s[e] + off;
+	const half2 gmg = __float2half2_rn( t.gate_g[e] * 16384.f );
+	const half2 gmu = __float2half2_rn( t.up_g[e] * 16384.f );
+	for ( int c0 = 0; c0 < cnt; c0 += 8 ) {
+		const int m = min( 8, cnt - c0 );
+		const uint4* xr = reinterpret_cast<const uint4*>( x + static_cast<size_t>( SG_ROUTE( c0 + ( r < m ? r : 0 ) ) / topk ) * K + warp * SG_GW * 16 );
+		uint2 pg[2], pu[2];
+		uint8_t psg[2], psu[2];
+		#pragma unroll
+		for ( int j = 0; j < 2; ++j ) {
+			pg[j] = __ldcs( gc + j * 32 );
+			pu[j] = __ldcs( uc + j * 32 );
+			psg[j] = __ldcs( gs + j * 32 );
+			psu[j] = __ldcs( us + j * 32 );
+		}
+		uint4 xa = __ldg( xr ), xb = __ldg( xr + 1 );
+		#pragma unroll 1
+		for ( int sl = 0; sl < 2; ++sl ) {
+			float cg[8] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f }, cu[8] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+			// two groups an iteration (rolled: the chain unrolled was 2760 instructions), the loads two groups ahead across the slices
+			#pragma unroll 1
+			for ( int g2 = sl * ( SG_GW / 2 ); g2 < ( sl + 1 ) * ( SG_GW / 2 ); g2 += 2 ) {
+				#pragma unroll
+				for ( int j = 0; j < 2; ++j ) {
+					const int g = g2 + j;
+					const uint2 qg = pg[j], qu = pu[j];
+					const uint8_t sgc = psg[j], suc = psu[j];
+					if ( g + 2 < SG_GW ) {
+						pg[j] = __ldcs( gc + ( g + 2 ) * 32 );
+						pu[j] = __ldcs( uc + ( g + 2 ) * 32 );
+						psg[j] = __ldcs( gs + ( g + 2 ) * 32 );
+						psu[j] = __ldcs( us + ( g + 2 ) * 32 );
+					}
+					const uint4 a01 = xa, a23 = xb;
+					if ( g + 1 < SG_GW ) {
+						xa = __ldg( xr + 2 * ( g + 1 ) );
+						xb = __ldg( xr + 2 * ( g + 1 ) + 1 );
+					}
+					const half2 scg = __hmul2( fp8e4m3_to_half2( sgc ), gmg ), scu = __hmul2( fp8e4m3_to_half2( suc ), gmu );
+					half2 b[8];
+					const unsigned* B = reinterpret_cast<const unsigned*>( b );
+					dequant8_tm( qg.x, scg, b + 0 );
+					dequant8_tm( qg.y, scg, b + 4 );
+					mma884( cg, a01.x, a01.y, B[0], B[1] );
+					mma884( cg, a01.z, a01.w, B[2], B[3] );
+					mma884( cg, a23.x, a23.y, B[4], B[5] );
+					mma884( cg, a23.z, a23.w, B[6], B[7] );
+					dequant8_tm( qu.x, scu, b + 0 );
+					dequant8_tm( qu.y, scu, b + 4 );
+					mma884( cu, a01.x, a01.y, B[0], B[1] );
+					mma884( cu, a01.z, a01.w, B[2], B[3] );
+					mma884( cu, a23.x, a23.y, B[4], B[5] );
+					mma884( cu, a23.z, a23.w, B[6], B[7] );
+				}
+			}
+			#pragma unroll
+			for ( int i = 0; i < 8; i++ ) {
+				const int o = nvfp4_acc_row_sm70( i, lane ) * 32 + nvfp4_acc_col_sm70( i, lane );
+				cs[2 * warp + sl][0][o] = cg[i];
+				cs[2 * warp + sl][1][o] = cu[i];
+			}
+		}
+		__syncthreads();
+		for ( int o = threadIdx.x; o < m * 32; o += 256 ) {
+			float g = 0.f, u = 0.f;
+			#pragma unroll
+			for ( int w = 0; w < 16; w++ ) { g += cs[w][0][o]; u += cs[w][1][o]; }
+			const float gh = __half2float( __float2half( g ) ), uh = __half2float( __float2half( u ) );
+			float act = engine::math::silu( gh ), up = uh;
+			if ( act_limit > 0.0f ) { up = fminf( fmaxf( up, -act_limit ), act_limit ); act = fminf( act, act_limit ); }
+			h[static_cast<size_t>( SG_ROUTE( c0 + ( o >> 5 ) ) ) * I + tile * 32 + ( o & 31 )] = __float2half( act * up );
+		}
+		__syncthreads();
+	}
+	#undef SG_ROUTE
+}
+
+// Down: a block a 32-column output tile and a part of every row's routes (parts 1 or 2: route slots [0, KH) or [KH, W), KH = ceil( W / 2 )).
+// The part's h rows and expert pointers are staged in shared memory once; a warp takes a route at a time with its 8 groups' loads issued
+// before the first MMA (the route in row 0). A route's 32 outputs are rounded to FP16 (as nvfp4_moe_down rounds a route's partial) into
+// shared memory. A row's sum is the two halves' sums in route order, added (two parts: each half's in FP32 partial, added by the tile's last
+// part), so the bits do not depend on the part count: this rank's share of the down sums, which meet in the all-reduce
+constexpr int DS_GROUPS = 8;
+__global__ __launch_bounds__( 512 )
+void nvfp4_moe_down_slices( NVFP4ExpertTable t, const half* __restrict__ h, const int* __restrict__ route_idx, const half* __restrict__ route_w,
+	int rows, int W, float* __restrict__ partial, int* __restrict__ counters, half* __restrict__ out ) {
+	extern __shared__ __align__( 16 ) unsigned char smem[];
+	constexpr int K = DS_GROUPS * 16;
+	__shared__ int s_last;
+	const int H = t.hidden, parts = gridDim.y, p = blockIdx.y, KH = ( W + 1 ) >> 1;
+	const int k0 = parts == 1 ? 0 : p * KH, kn = parts == 1 ? W : ( p == 0 ? KH : W - KH ), R = rows * kn;
+	half* s_h = reinterpret_cast<half*>( smem );                                                     // [R][K]
+	float* s_y = reinterpret_cast<float*>( s_h + static_cast<size_t>( R ) * K );                      // [R][32]
+	const uint2** s_dc = reinterpret_cast<const uint2**>( s_y + static_cast<size_t>( R ) * 32 );   // [R]: the route's tile codes (null: no expert here)
+	const uint8_t** s_ds = reinterpret_cast<const uint8_t**>( s_dc + R );
+	half2* s_gm = reinterpret_cast<half2*>( s_ds + R );
+	const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
+	const size_t off = static_cast<size_t>( blockIdx.x ) * DS_GROUPS * 32;
+	for ( int i = tid; i < R; i += blockDim.x ) {
+		const int rt = ( i / kn ) * W + k0 + i % kn;
+		const int e = route_idx[rt] - t.min_expert;
+		const bool v = static_cast<unsigned>( e ) < static_cast<unsigned>( t.num_local );
+		s_dc[i] = v ? reinterpret_cast<const uint2*>( t.down_c[e] ) + off : nullptr;
+		s_ds[i] = v ? t.down_s[e] + off : nullptr;
+		s_gm[i] = __float2half2_rn( v ? t.down_g[e] * 16384.f : 0.f );
+	}
+	for ( int j = tid; j < R * K / 8; j += blockDim.x ) {
+		const int i = j / ( K / 8 ), rt = ( i / kn ) * W + k0 + i % kn;
+		reinterpret_cast<uint4*>( s_h )[j] = __ldg( reinterpret_cast<const uint4*>( h + static_cast<size_t>( rt ) * K ) + j % ( K / 8 ) );
+	}
+	__syncthreads();
+	const bool row0 = ( lane & 19 ) == 0;   // the route in A row 0: ( lane & 3 ) + 4 ( lane >> 4 & 1 )
+	#pragma unroll 1
+	for ( int i = warp; i < R; i += nw ) {
+		const uint2* dc = s_dc[i];
+		const uint8_t* ds = s_ds[i];
+		if ( dc == nullptr ) continue;
+		uint2 q[DS_GROUPS];
+		uint8_t sc[DS_GROUPS];
+		#pragma unroll
+		for ( int g = 0; g < DS_GROUPS; ++g ) {
+			q[g] = __ldcs( dc + lane + g * 32 );
+			sc[g] = __ldcs( ds + lane + g * 32 );
+		}
+		const half2 gm = s_gm[i];
+		const half* hr = s_h + static_cast<size_t>( i ) * K;
+		float c[8] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+		#pragma unroll
+		for ( int g = 0; g < DS_GROUPS; ++g ) {
+			const half2 s2 = __hmul2( fp8e4m3_to_half2( sc[g] ), gm );
+			half2 bw[8];
+			dequant8_tm( q[g].x, s2, bw + 0 );
+			dequant8_tm( q[g].y, s2, bw + 4 );
+			const unsigned* B = reinterpret_cast<const unsigned*>( bw );
+			uint4 a01 = make_uint4( 0, 0, 0, 0 ), a23 = make_uint4( 0, 0, 0, 0 );
+			if ( row0 ) {
+				a01 = *reinterpret_cast<const uint4*>( hr + g * 16 );
+				a23 = *reinterpret_cast<const uint4*>( hr + g * 16 + 8 );
+			}
+			mma884( c, a01.x, a01.y, B[0], B[1] );
+			mma884( c, a01.z, a01.w, B[2], B[3] );
+			mma884( c, a23.x, a23.y, B[4], B[5] );
+			mma884( c, a23.z, a23.w, B[6], B[7] );
+		}
+		if ( ( lane & 17 ) == 0 ) {   // row 0: registers 0, 1, 4, 5
+			#pragma unroll
+			for ( int j = 0; j < 8; j += ( j & 1 ) ? 3 : 1 ) s_y[i * 32 + nvfp4_acc_col_sm70( j, lane )] = __half2float( __float2half( c[j] ) );
+		}
+	}
+	__syncthreads();
+	for ( int o = tid; o < rows * 32; o += blockDim.x ) {
+		const int row = o >> 5, col = o & 31;
+		float acc[2] = { 0.f, 0.f };
+		for ( int k = 0; k < kn; ++k ) {
+			const int i = row * kn + k;
+			if ( s_dc[i] != nullptr ) acc[k0 + k >= KH] += __half2float( route_w[row * W + k0 + k] ) * s_y[i * 32 + col];
+		}
+		if ( parts == 1 ) out[static_cast<size_t>( row ) * H + blockIdx.x * 32 + col] = __float2half( acc[0] + acc[1] );
+		else partial[( static_cast<size_t>( p ) * rows + row ) * H + blockIdx.x * 32 + col] = acc[p];
+	}
+	if ( parts == 1 ) return;
+	__threadfence();
+	__syncthreads();
+	if ( tid == 0 ) s_last = atomicAdd( counters + blockIdx.x, 1 ) == parts - 1;
+	__syncthreads();
+	if ( !s_last ) return;
+	__threadfence();
+	for ( int o = tid; o < rows * 32; o += blockDim.x ) {
+		const int row = o >> 5, col = o & 31;
+		const float a0 = __ldcg( partial + static_cast<size_t>( row ) * H + blockIdx.x * 32 + col );
+		const float a1 = __ldcg( partial + ( static_cast<size_t>( rows ) + row ) * H + blockIdx.x * 32 + col );
+		out[static_cast<size_t>( row ) * H + blockIdx.x * 32 + col] = __float2half( a0 + a1 );
+	}
+	if ( tid == 0 ) counters[blockIdx.x] = 0;
+}
+
+bool NVFP4MoE::slices_ok( const NVFP4ExpertTable& t, int rows, int topk ) {
+	return t.inter == DS_GROUPS * 16 && t.hidden == SG_GW * 16 * 8 && rows >= 1 && rows <= 16 && rows * topk <= 160;
+}
+
+void NVFP4MoE::forward_slices( const NVFP4ExpertTable& t, const half* x, const int* route_idx, const half* route_w, int rows, int topk, half* h,
+	float* partial, int* disp, int* counters, uint32_t* heat, float act_limit, half* out, backend::stream_t stream, bool disp_ready ) {
+	ENGINE_ASSERT( slices_ok( t, rows, topk ) && t.num_local <= MOE_MAX_EXPERTS + 1, "NVFP4MoE::forward_slices: shape" );
+	const bool sh = t.sh_gate != nullptr;
+	ENGINE_ASSERT( !sh || t.sh_ranks == 1, "NVFP4MoE::forward_slices: every rank holds a slice of the shared expert" );
+	// the down in two blocks a tile from 2 rows (one row: its few routes in one)
+	const int parts = rows == 1 ? 1 : 2;
+	const size_t R = static_cast<size_t>( rows ) * ( parts == 1 ? topk : ( topk + 1 ) / 2 );
+	const size_t smem = R * DS_GROUPS * 16 * sizeof( half ) + R * 32 * sizeof( float ) + R * 2 * sizeof( void* ) + R * sizeof( half2 );
+	static bool opted[ENGINE_NUM_GPUS] = {};
+	int device = 0;
+	CUDA_CHECK( cudaGetDevice( &device ) );
+	if ( !opted[device] ) {
+		CUDA_CHECK( cudaFuncSetAttribute( nvfp4_moe_down_slices, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304 - 1024 ) );
+		opted[device] = true;
+	}
+	if ( rows == 1 && !disp_ready ) {
+		// one row: nvfp4_moe_gate_up's 16-warp form a route (the slice kernel's sums; few blocks, so more warps a block)
+		( sh ? nvfp4_moe_gate_up<16, false, 1, 16, true> : nvfp4_moe_gate_up<16, false> )<<<dim3( t.inter / 32, topk ), 512, MAX( t.hidden * 2, 16 * 2 * 32 * 4 ), stream>>>(
+			t, x, disp, route_idx, heat, topk, act_limit, h, rows );
+	}
+	else {
+		// the routed experts' dispatch (the shared expert's slots, -1 until its gate / up blocks fill them, fall outside)
+		if ( !disp_ready ) nvfp4_moe_dispatch<<<1, 1024, 0, stream>>>( route_idx, rows * topk, t.min_expert, t.num_local - ( sh ? 1 : 0 ), heat, disp );
+		( sh ? nvfp4_moe_gate_up_slices<true> : nvfp4_moe_gate_up_slices<false> )<<<dim3( t.inter / 32, MIN( t.num_local, rows * topk ) ), 256, 0, stream>>>(
+			t, x, disp, route_idx, topk, act_limit, h, rows );
+	}
+	nvfp4_moe_down_slices<<<dim3( t.hidden / 32, parts ), 512, smem, stream>>>( t, h, route_idx, route_w, rows, topk, partial, counters, out );
+}
+
 void NVFP4MoE::forward_tiled( const NVFP4ExpertTable& t, const half* x, const int* route_idx, const half* route_w, int rows, int topk,
 	half* h, half* partial, int* sorted, int* tiles_i, int* hdr, uint32_t* heat, float act_limit, half* out, backend::stream_t stream ) {
 #if defined(USE_ROCM)
