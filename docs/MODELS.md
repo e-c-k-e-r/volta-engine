@@ -220,7 +220,7 @@ BF16 experts, a BF16 n-gram table and the tokenizer / chat template under `token
 
 * **BF16 original.** The routed experts are stacked tensors (`mlp.experts.gate_up_proj` [E, 2 I, H], gate rows first, and `down_proj` [E, H, I]); they are converted to FP16
   at load and run on the dense FP16 expert kernel (`FP16MoE`, `inc/engine/modules/fp16_moe.h`: the FP8 MoE kernels with a dense expert template). TP=4 holds 16.9 GiB of
-  weights a GPU; decode is 8.3 ms a token (121 tok/s).
+  weights a GPU; decode is 7.6 ms a token (132 tok/s).
 * **Chat format.** The real encoder (`encoding_qwen4.py`) is code; `tokenizer-compat/chat_template.jinja` renders the same text on the 224 cases in `tests/data`
   (`tests/tools/gen_chat_goldens.py` checks it against the encoder). The reasoning efforts are `xhigh`, `high`, `low` and `off`; the server maps the OpenAI names onto them
   (`minimal` / `low` to low, `medium` / `high` to high, `off` / `none` to off, the rest xhigh) and the prompt without a setting says `high`.
