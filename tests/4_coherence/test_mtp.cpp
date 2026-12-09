@@ -1,8 +1,10 @@
 // Tier 4: greedy decoding with the MTP head as speculator reproduces plain greedy decoding token for token, on a short prompt and
 // on a long one (several prefill chunks, so the head's prompt KV and the carried hidden row are exercised), and it accepts drafts.
-// --dflash (Flash-Next): the same with its DFlash2 drafter (ENGINE_TEST_FLASH_DRAFT_DIR), whose taps read the streams mid-forward.
+// --dflash (Flash-Next, Qwen4-35B-A3B): the same with a DFlash2 drafter (ENGINE_TEST_FLASH_DRAFT_DIR, or --draft DIR), whose taps read the streams
+// mid-forward; --dfly2 (DeepSeek-V4.1-Flash): with its DFly2 drafter (ENGINE_TEST_DSV41_DRAFT_DIR, or --draft DIR).
 #include "engine/runtime/test_driver.h"
 #include "engine/loader/tokenizer.h"
+#include "engine/loader/deepseek_encoding.h"
 #include <cmath>
 #include <cstdlib>
 #include <string>
@@ -39,8 +41,9 @@ int main( int argc, char** argv ) {
 	// --model qwen3_5 (the default), qwen4_exp, glm5_next, gemma4 or a checkpoint directory (GLM: the head comes from the NVFP4 checkpoint named by
 	// ENGINE_NVFP4_DENSE_SRC; Gemma 4: the assistant drafter beside the model, or mtp_head_dir)
 	const test::TestModel tm = test::model_arg( argc, argv, "qwen3_5" );
-	ENGINE_ASSERT( tm.is( "qwen3_5" ) || tm.is( "qwen4_exp" ) || tm.is( "glm5_next" ) || tm.is( "gemma4" ), "test_mtp: --model qwen3_5, qwen4_exp, glm5_next or gemma4" );
-	const bool flash = tm.is( "qwen4_exp" ), glm = tm.is( "glm5_next" ), gemma = tm.is( "gemma4" );
+	ENGINE_ASSERT( tm.is( "qwen3_5" ) || tm.is( "qwen4_exp" ) || tm.is( "glm5_next" ) || tm.is( "gemma4" ) || tm.is( "deepseek_v41" ),
+		"test_mtp: --model qwen3_5, qwen4_exp, glm5_next, gemma4 or deepseek_v41" );
+	const bool flash = tm.is( "qwen4_exp" ), glm = tm.is( "glm5_next" ), gemma = tm.is( "gemma4" ), ds = tm.is( "deepseek_v41" );
 	auto has = [&]( const char* f ) { for ( int a = 1; a < argc; ++a ) if ( std::string( argv[a] ) == f ) return true; return false; };
 	// --joint (Flash-Next): two prompts speculate together, their blocks verified in one forward (joint rounds), each held to its own plain greedy run
 	const bool joint = flash && has( "--joint" );
@@ -49,7 +52,14 @@ int main( int argc, char** argv ) {
 	const bool interleave = has( "--interleave" );
 	// --dflash: the DFlash2 drafter instead of the MTP head (Flash-Next)
 	const bool dflash = flash && has( "--dflash" );
-	const char* spec_name = dflash ? "DFlash2" : "MTP";
+	// --dfly2: the DFly2 block drafter (DeepSeek-V4.1-Flash, which has no MTP head here)
+	const bool dfly2 = ds && has( "--dfly2" );
+	ENGINE_ASSERT( !ds || dfly2, "test_mtp: deepseek_v41 runs with --dfly2" );
+	const char* spec_name = dflash ? "DFlash2" : dfly2 ? "DFly2" : "MTP";
+	// --draft DIR: the drafter checkpoint (default: the model family's test drafter)
+	std::string draft_dir;
+	for ( int a = 1; a + 1 < argc; ++a ) if ( std::string( argv[a] ) == "--draft" ) draft_dir = argv[a + 1];
+	if ( draft_dir.empty() && ( dflash || dfly2 ) ) draft_dir = test::model_path( dflash ? "ENGINE_TEST_FLASH_DRAFT_DIR" : "ENGINE_TEST_DSV41_DRAFT_DIR" );
 	// --short: only the short prompt (the CPU and Vulkan builds, where the long one takes long to prefill)
 	const bool short_only = has( "--short" );
 	// --tokens N: generate N tokens per prompt instead of 96 (a steadier acceptance rate)
@@ -62,10 +72,16 @@ int main( int argc, char** argv ) {
 	for ( int a = 1; a + 1 < argc; ++a ) if ( std::string( argv[a] ) == "--max-gap" ) max_gap = static_cast<float>( std::atof( argv[a + 1] ) );
 	const char* dir = tm.dir.c_str();
 	setvbuf( stdout, nullptr, _IOLBF, 0 );
-	setenv( "ENGINE_SPECULATOR", dflash ? "dflash" : "mtp", 1 );
+	setenv( "ENGINE_SPECULATOR", dflash ? "dflash" : dfly2 ? "dfly2" : "mtp", 1 );
 	engine::loader::Tokenizer tok;
 	ENGINE_ASSERT( tok.load( dir ), "tokenizer load failed" );
 	auto prompt_ids = [&]( const std::string& user ) {
+		if ( ds ) {   // the built-in DeepSeek encoding, chat mode
+			std::string prompt, err;
+			const nlohmann::json msgs = nlohmann::json::array( { { { "role", "user" }, { "content", user } } } );
+			ENGINE_ASSERT( engine::loader::deepseek_v41_encode( msgs.dump(), std::string(), engine::loader::DeepseekEncodeOptions(), &prompt, &err ), "test_mtp: encode" );
+			return tok.encode( prompt, false );
+		}
 		if ( gemma ) {   // <bos><|turn>user\n{user}<turn|>\n<|turn>model\n
 			std::vector<int> ids = { 2, 105 };
 			const std::vector<int> body = tok.encode( "user\n" + user, false ), head = tok.encode( "model\n", false );
@@ -100,7 +116,7 @@ int main( int argc, char** argv ) {
 	cfg.model_type = tm.type;
 	cfg.model_dir = dir;
 	cfg.speculate = true;
-	if ( dflash ) cfg.draft_model_dir = test::model_path( "ENGINE_TEST_FLASH_DRAFT_DIR" );
+	cfg.draft_model_dir = draft_dir;
 	ENGINE_ASSERT( mc.init( cfg ), "ModelCluster init failed" );
 	ENGINE_ASSERT( mc.has_speculator(), "no speculator" );
 	mc.warm_graphs( 8 );
@@ -175,8 +191,8 @@ int main( int argc, char** argv ) {
 		while ( d < plain.tokens.size() && d < spec.tokens.size() && plain.tokens[d] == spec.tokens[d] ) ++d;
 		// Qwen3.8-27B reproduces plain greedy decoding token for token. Flash-Next's router flips make near-ties sensitive to the rounding of
 		// the verify block against single rows, so it is held to the first three quarters of the continuation
-		// GLM's single-row and verify-block numerics differ by a few tenths of a logit, so it only has to agree for the first tokens
-		bool same = plain.tokens == spec.tokens || ( flash && plain.tokens.size() == spec.tokens.size() && d * 4 >= plain.tokens.size() * 3 ) || ( glm && d >= 8 );
+		// GLM's and DeepSeek's single-row and verify-block numerics differ by a few tenths of a logit, so they only have to agree for the first tokens
+		bool same = plain.tokens == spec.tokens || ( flash && plain.tokens.size() == spec.tokens.size() && d * 4 >= plain.tokens.size() * 3 ) || ( ( glm || ds ) && d >= 8 );
 		if ( !same && d < spec.tokens.size() ) same = one_ulp_tie( mc, prompts[p], plain.tokens, d, spec.tokens[d], max_gap, 2 );
 		const double rate = spec.proposed ? static_cast<double>( spec.accepted ) / spec.proposed : 0.0;
 		std::printf( "[%s] prompt %zu (%zu tokens): plain %.1f tok/s, %s %.1f tok/s, accepted %d / %d (%.0f%%)\n", same ? "ok" : "FAIL", p, prompts[p].size(),

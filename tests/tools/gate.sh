@@ -124,7 +124,8 @@ tier2_models() {
 	run tokenizer_cases_glm ./test_tokenizer_file $(model_dir ENGINE_TEST_GLM_DIR) --cases $ROOT/tests/data/tokenizer_cases_glm5_next.json
 	run tokenizer_cases_flash ./test_tokenizer_file $(model_dir ENGINE_TEST_FLASH_DIR) --cases $ROOT/tests/data/tokenizer_cases_qwen4_exp.json
 	run tokenizer_cases_deepseek ./test_tokenizer_file $DSV41 --cases $ROOT/tests/data/tokenizer_cases_deepseek_v41.json
-	run config_check ./test_config_check $(model_dir ENGINE_TEST_QWEN_DIR) $(model_dir ENGINE_TEST_GLM_DIR) $(model_dir ENGINE_TEST_FLASH_DIR) $DSV41 $(model_dir ENGINE_TEST_GEMMA_DIR)
+	run config_check ./test_config_check $(model_dir ENGINE_TEST_QWEN_DIR) $(model_dir ENGINE_TEST_GLM_DIR) $(model_dir ENGINE_TEST_FLASH_DIR) $(model_dir ENGINE_TEST_QWEN4_DIR) $DSV41 \
+		$(model_dir ENGINE_TEST_GEMMA_DIR)
 	# out of the gate until a Gemma 4 checkpoint is kept again
 	# run tokenizer_cases_gemma ./test_tokenizer_file $(model_dir ENGINE_TEST_GEMMA_DIR) --cases $ROOT/tests/data/tokenizer_cases_gemma4.json
 	run dsv41_encoding ./test_dsv41_encoding $DSV41
@@ -132,12 +133,13 @@ tier2_models() {
 	local E4B=$(model_dir ENGINE_TEST_GEMMA_E4B_DIR)
 	run gemma4_audio gpu ./test_gemma4_audio $E4B $ROOT/tests/data/speech_en_16k.wav $ROOT/tests/data/gemma4_e4b_audio.json
 	run gemma4_vision_e4b gpu ./test_gemma4_vision $E4B --llama $ROOT/tests/data/gemma4_e4b_image.json $ROOT/tests/data/image_shapes_624x480.png
-	# DeepSeek-V4.1 weights: out of the gate until a quantized checkpoint is kept again (the role names the original, for its tokenizer and encoding/)
-	# the vision tower against the checkpoint reference (FP32): the goldens come from the reference's torch code (needs the exllamav3 venv), made once
+	# DeepSeek-V4.1: a prefix-cache snapshot round trip continues identically (the volta-cal checkpoint, every expert resident; vram_reserve_mib as served)
+	run prefix_restore_dsv41 gpu ./test_dsv41 $DSV41 $ROOT/tests/data/dsv41_prompt_ids.txt 24 snap=1000 max_image_tokens=0 max_seq=32768 vram_reserve_mib=224
+	# out of the gate: the vision tower against the checkpoint reference (FP32), whose goldens come from the reference's torch code on the original
+	# checkpoint (needs the exllamav3 venv), made once
 	# local vg=$ROOT/results/dsv41_vision_golden
 	# [[ -f $vg/emb32.f32 ]] || run dsv41_vision_golden ${DSV41_PYTHON:-$HOME/Programs/exllamav3/.venv/bin/python} $ROOT/tests/tools/dsv41/vision_golden.py $DSV41 $vg
 	# run dsv41_vision gpu ./test_dsv41_vision $DSV41 $vg
-	# run prefix_restore_dsv41 gpu ./test_dsv41 $DSV41 $ROOT/tests/data/dsv41_prompt_ids.txt 24 snap=1000 max_image_tokens=0
 	# one model per process, as the engine runs (a second cluster in one process is not a supported configuration)
 	run coherence gpu ./test_coherence --model qwen3_5
 	run coherence_glm gpu ./test_coherence --model glm5_next
@@ -147,6 +149,10 @@ tier2_models() {
 	run mtp_greedy gpu ./test_mtp
 	run mtp_greedy_flash gpu ./test_mtp --model qwen4_exp
 	run dflash_greedy_flash gpu ./test_mtp --model qwen4_exp --dflash
+	run mtp_greedy_qwen4 gpu ./test_mtp --model $(model_dir ENGINE_TEST_QWEN4_DIR) --max-gap 0.5
+	run dflash_greedy_qwen4 gpu ./test_mtp --model $(model_dir ENGINE_TEST_QWEN4_DIR) --dflash --draft $(model_dir ENGINE_TEST_QWEN4_DRAFT_DIR) --max-gap 0.5
+	# DeepSeek-V4.1 with its DFly2 drafter: every expert resident beside it needs the serving reserve
+	run dfly2_greedy_dsv41 sh -c "ENGINE_VRAM_RESERVE_MIB=224 ENGINE_MAX_SEQ=32768 ENGINE_MAX_IMAGE_TOKENS=0 taskset -c 0-9 ./test_mtp --model deepseek_v41 --dfly2"
 	# the GLM decode options (side_streams, hc_fuse) must not change the output of test_glm_rows in the NVFP4 dense configuration; out of the
 	# gate: that configuration needs the modelopt NVFP4 GLM checkpoint, which is not kept (the Volta-layout EXL3 serves at comparable speed)
 	# run glm_option_identity $ROOT/tests/tools/glm_option_identity.sh
