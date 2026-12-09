@@ -340,6 +340,20 @@ struct GDN {
 	static void rows_replay( float* gdn_state, size_t slot_stride, size_t layer_stride, int layers, int slot, const unsigned char* journal, size_t journal_layer_stride,
 		size_t journal_row_stride, int first_row, int nrows, int num_k_heads, int num_v_heads, backend::stream_t stream );
 
+	// A KDA layer's decode / verify rows (1 to kRowsFusedMax) in one launch: the causal conv of the raw qkv (left unchanged), the q / k l2 norms
+	// (q scaled by 1 / sqrt( head_dim )), the recurrence and the sigmoid-gated RMS norm, as causal_conv1d_silu_rows, l2_norm_heads( scale_q ) and
+	// recurrent_step_kda_rows( _journal ) compute them except that a column's sums over the key dims run as a warp butterfly (another order);
+	// kda_rows_replay applies a journal in this order. conv_snap / state_snap / journal as those take them (journal not null: each row's k, v,
+	// decay and beta instead of the state snapshots, the state left as it was). Where kda_rows_fused_supported() is false (CPU, Vulkan, other
+	// head sizes) the models run the separate kernels
+	static bool kda_rows_fused_supported( int head_dim );
+	static void kda_rows_fused( const pod::TensorView& qkv, float* conv_history, const pod::TensorView& conv_weights, size_t conv_slot_stride, float* conv_snap,
+		size_t conv_snap_stride, float* gdn_state, size_t state_slot_stride, float* state_snap, size_t state_snap_stride, int snap_rows, const int* snap_on,
+		const pod::TensorView& g_decay, const pod::TensorView& beta, const pod::TensorView& z, const pod::TensorView& o_norm, pod::TensorView& attn_out,
+		int num_heads, int head_dim, float eps, int rows, const pod::BatchRows* d_rows, unsigned char* journal, size_t journal_row_stride, backend::stream_t stream );
+	static void kda_rows_replay( float* gdn_state, size_t slot_stride, size_t layer_stride, int layers, int slot, const unsigned char* journal,
+		size_t journal_layer_stride, size_t journal_row_stride, int first_row, int nrows, int num_heads, backend::stream_t stream );
+
 	static void gated_rmsnorm(
 		pod::TensorView& attn_out,
 		const pod::TensorView& z,

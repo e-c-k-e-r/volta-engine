@@ -1,4 +1,6 @@
 #include "engine/modules/gdn.h"
+#include "engine/core/scratch.h"
+#include "engine/backend/runtime.h"
 #include "engine/modules/gemm.h"
 #include "engine/backend/cuda/activation.cuh"
 #include "engine/backend/cuda/reduce.cuh"
@@ -563,7 +565,9 @@ struct GdnConvChan {
 	int cur;
 };
 
-__device__ __forceinline__ GdnConvChan gdn_conv_chan( const GdnRowsArgs& p, int c, int slot0 ) {
+// P: GdnRowsArgs or KdaRowsArgs (conv_w, hist, hist_stride, conv_snap, conv_snap_stride, snap_rows)
+template <class P>
+__device__ __forceinline__ GdnConvChan gdn_conv_chan( const P& p, int c, int slot0 ) {
 	GdnConvChan k;
 	const uint2 wv = *reinterpret_cast<const uint2*>( p.conv_w + static_cast<size_t>( c ) * 4 );
 	const half* wh = reinterpret_cast<const half*>( &wv );
@@ -580,7 +584,8 @@ __device__ __forceinline__ GdnConvChan gdn_conv_chan( const GdnRowsArgs& p, int 
 }
 
 // Row m of a channel's conv: the half-rounded output. hist_owner: the history at a slot change, snap: the row's snapshot
-__device__ __forceinline__ float gdn_conv_row( const GdnRowsArgs& p, GdnConvChan& k, int c, int m, int slot, float in_val, bool hist_owner, bool snap ) {
+template <class P>
+__device__ __forceinline__ float gdn_conv_row( const P& p, GdnConvChan& k, int c, int m, int slot, float in_val, bool hist_owner, bool snap ) {
 	if ( slot != k.cur ) {
 		if ( hist_owner ) {
 			float* h = p.hist + static_cast<size_t>( k.cur ) * p.hist_stride;
@@ -940,6 +945,373 @@ __global__ void __launch_bounds__( 128 ) gdn_rows_replay_kernel( float* __restri
 	}
 	#pragma unroll
 	for ( int r = 0; r < 4; ++r ) st[r * 32] = s[r];
+}
+
+// GDN::kda_rows_fused: GLM's KDA layer at decode / verify rows (1 to kRowsFusedMax) in one launch: the causal conv (causal_conv1d_silu_rows'
+// arithmetic), the q / k l2 norms (l2_norm_heads', q scaled by 1 / sqrt( head_dim )), the recurrence with its per-channel decay and the gated RMS
+// norm. A block takes 16 value columns of one head, a warp two of them with the lanes over the 128 key dims (four a lane), so a column's sums
+// are four products a lane and a warp butterfly (kda_rows_replay_kernel steps the journal's rows the same way, bit for bit). The state is
+// [head][key][value] (value fastest), so a block stages its 16-column tile through shared memory for the coalesced loads and stores. Every
+// block of a head recomputes the head's q / k conv and norms; the last of them to read the q / k history writes it, and the last to finish
+// runs the gated norm of the head's rows from the FP32 outputs in y
+struct KdaRowsArgs {
+	const half* qkv;          // [rows, 3 * heads * 128] before the conv: q, k, v
+	float* hist;              // conv history: [slot] channels x 3
+	const half* conv_w;
+	size_t hist_stride;
+	float* conv_snap;
+	size_t conv_snap_stride;
+	int snap_rows;
+	float* state;             // [slot] heads x 128 (key) x 128 (value)
+	size_t state_stride;
+	float* state_snap;
+	size_t state_snap_stride;
+	const float* g_decay;     // [rows, heads * 128] log decay per key channel
+	const float* beta;        // [rows, heads]
+	const half* z;            // [rows, heads * 128]
+	const half* o_norm;
+	half* out;
+	float* y;                 // [rows, heads * 128] FP32 outputs before the norm
+	int heads, rows, head_dim;
+	float eps;
+	const pod::BatchRows* d_rows;
+	const int* snap_on;
+	int* counters;            // 2 x heads, zero, left zero
+	unsigned char* journal;   // with *snap_on: each row's k, v, decay and beta (kda_journal_row_bytes) instead of the state snapshots
+	size_t journal_row_stride;
+};
+
+constexpr int kKdaStagePitch = kGdnRowsCols + 1;   // the staged state tile's row pitch (no bank conflicts down a column)
+
+template <int TM>
+__global__ void __launch_bounds__( 256 ) kda_rows_fused_kernel( const KdaRowsArgs p ) {
+	__shared__ half s_in[TM][256 + kGdnRowsCols];   // raw q / k channels of the head and the block's v channels; then the conv outputs (q / k normed)
+	__shared__ half s_v[TM][kGdnRowsCols];
+	__shared__ float s_g[TM][128];                  // exp( decay ) of the head's key channels
+	__shared__ float s_b[TM];
+	__shared__ int s_slot[TM];
+	__shared__ float s_st[128 * kKdaStagePitch];    // the block's state tile [key][16 columns]
+	__shared__ int s_last, s_hist_last;
+	const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+	const int head = blockIdx.y, H = p.heads, ch = H * 128, channels = 3 * ch;
+	const int rows = p.rows;
+	const int cb = blockIdx.x * kGdnRowsCols;      // the block's first column of the head
+	const int wc = warp * 2;                        // the warp's columns in the tile
+	const bool snap_on = *p.snap_on != 0;
+	const bool conv_snap = snap_on && p.conv_snap != nullptr;
+	const bool journal = snap_on && p.journal != nullptr;
+	const bool do_snap = snap_on && p.state_snap != nullptr && !journal;
+
+	// 1. Loads: the rows' slots, the conv state of the thread's q or k channel (threads 0-127 q, 128-255 k) and of one of the block's v channels
+	// (threads 0-15), the raw inputs, the decays and betas, and the first slot's state tile
+	const int slot0 = p.d_rows->slot[0];
+	if ( tid < rows ) s_slot[tid] = p.d_rows->slot[tid];
+	const int c_qk = tid < 128 ? head * 128 + tid : ch + head * 128 + ( tid - 128 );
+	const bool has_v = tid < kGdnRowsCols;
+	const int c_v = 2 * ch + head * 128 + cb + tid;
+	GdnConvChan kq = gdn_conv_chan( p, c_qk, slot0 ), kv{};
+	if ( has_v ) kv = gdn_conv_chan( p, c_v, slot0 );
+	#pragma unroll 4
+	for ( int m = 0; m < rows; ++m ) {
+		s_in[m][tid] = p.qkv[static_cast<size_t>( m ) * channels + c_qk];
+		if ( has_v ) s_in[m][256 + tid] = p.qkv[static_cast<size_t>( m ) * channels + c_v];
+	}
+	for ( int i = tid; i < rows * 128; i += 256 ) s_g[i >> 7][i & 127] = __expf( p.g_decay[static_cast<size_t>( i >> 7 ) * ch + head * 128 + ( i & 127 )] );
+	if ( tid < rows ) s_b[tid] = p.beta[tid * H + head];
+	auto tile = [&]( int slot ) { return p.state + static_cast<size_t>( slot ) * p.state_stride + static_cast<size_t>( head ) * 128 * 128 + cb; };
+	{
+		const float* st = tile( slot0 );
+		#pragma unroll
+		for ( int i = 0; i < 8; ++i ) {
+			const int r = ( tid >> 4 ) + 16 * i, c = tid & 15;
+			s_st[r * kKdaStagePitch + c] = st[r * 128 + c];
+		}
+	}
+	__syncthreads();   // s_in, s_slot, s_g, s_b, s_st
+
+	// 2. The conv of every row (q / k channel: its snapshots by one block of the head, its history in step 6; v channel)
+	{
+		const bool qk_snap = conv_snap && blockIdx.x == 0;
+		#pragma unroll 2
+		for ( int m = 0; m < rows; ++m ) {
+			const int slot = s_slot[m];
+			const float yv = gdn_conv_row( p, kq, c_qk, m, slot, __half2float( s_in[m][tid] ), false, qk_snap );
+			if ( has_v ) s_v[m][tid] = __float2half_rn( gdn_conv_row( p, kv, c_v, m, slot, __half2float( s_in[m][256 + tid] ), true, conv_snap ) );
+			s_in[m][tid] = __float2half_rn( yv );   // exact: yv is half-rounded
+		}
+		if ( has_v ) {
+			float* h = p.hist + static_cast<size_t>( kv.cur ) * p.hist_stride + static_cast<size_t>( c_v ) * 3;
+			h[0] = kv.v0;
+			h[1] = kv.v1;
+			h[2] = kv.v2;
+		}
+	}
+	// the state tile into registers: lane r + 32 j of the warp's two columns
+	float s0[4], s1[4];
+	#pragma unroll
+	for ( int j = 0; j < 4; ++j ) {
+		s0[j] = s_st[( lane + 32 * j ) * kKdaStagePitch + wc];
+		s1[j] = s_st[( lane + 32 * j ) * kKdaStagePitch + wc + 1];
+	}
+	__syncthreads();   // also: this block's reads of the q / k history are done
+	if ( tid == 0 ) {
+		const int prev = atomicAdd( p.counters + H + head, 1 );
+		s_hist_last = prev == static_cast<int>( gridDim.x ) - 1;
+		if ( s_hist_last ) p.counters[H + head] = 0;
+	}
+
+	// 3. A warp a row: the l2-normed q / k in place (l2_norm_heads' sums: butterflies over 32 consecutive channels, ( w0 + w2 ) + ( w1 + w3 ))
+	const float q_scale = 1.0f / sqrtf( static_cast<float>( p.head_dim ) );
+	#pragma unroll 1
+	for ( int m = warp; m < rows; m += 8 ) {
+		float yv[8], sq[8];
+		#pragma unroll
+		for ( int g = 0; g < 8; ++g ) {
+			yv[g] = __half2float( s_in[m][g * 32 + lane] );
+			sq[g] = warp_sum( yv[g] * yv[g] );
+		}
+		const float inv_q = rsqrtf( ( sq[0] + sq[2] ) + ( sq[1] + sq[3] ) + 1e-6f ) * q_scale;
+		const float inv_k = rsqrtf( ( sq[4] + sq[6] ) + ( sq[5] + sq[7] ) + 1e-6f );
+		#pragma unroll
+		for ( int g = 0; g < 8; ++g ) s_in[m][g * 32 + lane] = __float2half_rn( yv[g] * ( g < 4 ? inv_q : inv_k ) );
+	}
+	__syncthreads();
+
+	// Journal mode: each row's normed k and raw decay (one block of the head), v (each block its columns) and beta
+	if ( journal ) {
+		#pragma unroll 1
+		for ( int m = 0; m < MIN( rows, p.snap_rows ); ++m ) {
+			unsigned char* jr = p.journal + m * p.journal_row_stride;
+			if ( blockIdx.x == 0 ) {
+				if ( tid >= 128 ) reinterpret_cast<half*>( jr )[head * 128 + tid - 128] = s_in[m][tid];
+				else reinterpret_cast<float*>( jr + static_cast<size_t>( ch ) * 4 )[head * 128 + tid] = p.g_decay[static_cast<size_t>( m ) * ch + head * 128 + tid];
+				if ( tid == 0 ) reinterpret_cast<float*>( jr + static_cast<size_t>( ch ) * 8 )[head] = s_b[m];
+			}
+			if ( has_v ) reinterpret_cast<half*>( jr + static_cast<size_t>( ch ) * 2 )[head * 128 + cb + tid] = s_v[m][tid];
+		}
+	}
+
+	// 4. The recurrence of the warp's two columns: a row decays the state by its keys' exp( decay ), takes k's sum, updates by delta and takes
+	// q's sum. Row m's output sum and row m + 1's k sum (on the state decayed by row m + 1's decay) run their butterflies together
+	int cur = slot0;
+	float k_reg[4], g_reg[4];
+	auto load_kg = [&]( int m ) {
+		#pragma unroll
+		for ( int j = 0; j < 4; ++j ) {
+			k_reg[j] = __half2float( s_in[m][128 + lane + 32 * j] );
+			g_reg[j] = s_g[m][lane + 32 * j];
+		}
+	};
+	// decay by g_reg, then this lane's share of k's sum for both columns
+	auto decay_dot = [&]( float& a0, float& a1 ) {
+		a0 = 0.0f;
+		a1 = 0.0f;
+		#pragma unroll
+		for ( int j = 0; j < 4; ++j ) {
+			s0[j] = s0[j] * g_reg[j];
+			s1[j] = s1[j] * g_reg[j];
+			a0 = fmaf( s0[j], k_reg[j], a0 );
+			a1 = fmaf( s1[j], k_reg[j], a1 );
+		}
+	};
+	auto state_col = [&]( int slot ) { return p.state + static_cast<size_t>( slot ) * p.state_stride + static_cast<size_t>( head ) * 128 * 128 + cb + wc; };
+	load_kg( 0 );
+	float kv0, kv1;
+	decay_dot( kv0, kv1 );
+	kv0 = warp_sum( kv0 );
+	kv1 = warp_sum( kv1 );
+	#pragma unroll 1
+	for ( int m = 0; m < rows; ++m ) {
+		float q_reg[4];
+		#pragma unroll
+		for ( int j = 0; j < 4; ++j ) q_reg[j] = __half2float( s_in[m][lane + 32 * j] );
+		const float b_val = s_b[m];
+		const float d0 = ( __half2float( s_v[m][wc] ) - kv0 ) * b_val;
+		const float d1 = ( __half2float( s_v[m][wc + 1] ) - kv1 ) * b_val;
+		float a0 = 0.0f, a1 = 0.0f;
+		#pragma unroll
+		for ( int j = 0; j < 4; ++j ) {
+			s0[j] = fmaf( k_reg[j], d0, s0[j] );
+			s1[j] = fmaf( k_reg[j], d1, s1[j] );
+			a0 = fmaf( s0[j], q_reg[j], a0 );
+			a1 = fmaf( s1[j], q_reg[j], a1 );
+		}
+		if ( do_snap && m < p.snap_rows ) {
+			float* sp = p.state_snap + m * p.state_snap_stride + static_cast<size_t>( head ) * 128 * 128 + cb + wc;
+			#pragma unroll
+			for ( int j = 0; j < 4; ++j ) {
+				sp[( lane + 32 * j ) * 128] = s0[j];
+				sp[( lane + 32 * j ) * 128 + 1] = s1[j];
+			}
+		}
+		const bool next = m + 1 < rows;
+		const bool same = next && s_slot[m + 1] == cur;
+		float n0 = 0.0f, n1 = 0.0f;
+		if ( same ) {
+			load_kg( m + 1 );
+			decay_dot( n0, n1 );
+		}
+		const float o0 = warp_sum( a0 ), o1 = warp_sum( a1 );
+		n0 = warp_sum( n0 );
+		n1 = warp_sum( n1 );
+		if ( lane == 0 ) {
+			float* yo = p.y + static_cast<size_t>( m ) * ch + head * 128 + cb + wc;
+			yo[0] = o0;
+			yo[1] = o1;
+		}
+		if ( next && !same ) {
+			// another slot's rows: this one's columns back (unless journaling), the next one's in
+			const int slot = s_slot[m + 1];
+			if ( !journal ) {
+				float* st = state_col( cur );
+				#pragma unroll
+				for ( int j = 0; j < 4; ++j ) {
+					st[( lane + 32 * j ) * 128] = s0[j];
+					st[( lane + 32 * j ) * 128 + 1] = s1[j];
+				}
+			}
+			const float* ld = state_col( slot );
+			#pragma unroll
+			for ( int j = 0; j < 4; ++j ) {
+				s0[j] = ld[( lane + 32 * j ) * 128];
+				s1[j] = ld[( lane + 32 * j ) * 128 + 1];
+			}
+			cur = slot;
+			load_kg( m + 1 );
+			decay_dot( n0, n1 );
+			n0 = warp_sum( n0 );
+			n1 = warp_sum( n1 );
+		}
+		kv0 = n0;
+		kv1 = n1;
+	}
+	if ( !journal ) {
+		#pragma unroll
+		for ( int j = 0; j < 4; ++j ) {
+			s_st[( lane + 32 * j ) * kKdaStagePitch + wc] = s0[j];
+			s_st[( lane + 32 * j ) * kKdaStagePitch + wc + 1] = s1[j];
+		}
+		__syncthreads();
+		float* st = tile( cur );
+		#pragma unroll
+		for ( int i = 0; i < 8; ++i ) {
+			const int r = ( tid >> 4 ) + 16 * i, c = tid & 15;
+			st[r * 128 + c] = s_st[r * kKdaStagePitch + c];
+		}
+	}
+
+	// 5. The head's last block to have read the q / k history writes it: each slot run's last three inputs (from the old history for a run of
+	// fewer than three rows)
+	if ( s_hist_last ) {
+		int st = 0;
+		#pragma unroll 1
+		for ( int e = 0; e < rows; ++e ) {
+			if ( e > 0 && s_slot[e] != s_slot[e - 1] ) st = e;
+			if ( e < rows - 1 && s_slot[e + 1] == s_slot[e] ) continue;
+			float* h = p.hist + static_cast<size_t>( s_slot[e] ) * p.hist_stride + static_cast<size_t>( c_qk ) * 3;
+			float n[3];
+			#pragma unroll
+			for ( int j = 0; j < 3; ++j ) {
+				const int src = e - 2 + j;
+				n[j] = src >= st ? __half2float( p.qkv[static_cast<size_t>( src ) * channels + c_qk] ) : h[3 - ( st - src )];
+			}
+			h[0] = n[0];
+			h[1] = n[1];
+			h[2] = n[2];
+		}
+	}
+
+	// 6. The head's last block: the sigmoid-gated RMS norm of every row (kda_recurrent_rows_kernel's: ( ( w0 + w2 ) + ( w1 + w3 ) ) / 128 + eps)
+	__threadfence();
+	__syncthreads();
+	if ( tid == 0 ) {
+		const int prev = atomicAdd( p.counters + head, 1 );
+		s_last = prev == static_cast<int>( gridDim.x ) - 1;
+		if ( s_last ) p.counters[head] = 0;
+	}
+	__syncthreads();
+	if ( !s_last ) return;
+	__threadfence();
+	#pragma unroll 1
+	for ( int m = warp; m < rows; m += 8 ) {
+		const float* yr = p.y + static_cast<size_t>( m ) * ch + head * 128;
+		const half* zr = p.z + static_cast<size_t>( m ) * ch + head * 128;
+		half* o = p.out + static_cast<size_t>( m ) * ch + head * 128;
+		float val[4], sq[4];
+		#pragma unroll
+		for ( int j = 0; j < 4; ++j ) {
+			val[j] = __ldcg( yr + j * 32 + lane );
+			sq[j] = warp_sum( val[j] * val[j] );
+		}
+		const float inv_rms = rsqrtf( ( ( sq[0] + sq[2] ) + ( sq[1] + sq[3] ) ) / 128.0f + p.eps );
+		#pragma unroll
+		for ( int j = 0; j < 4; ++j ) {
+			const int c = j * 32 + lane;
+			const float gamma = ( p.o_norm != nullptr ) ? __half2float( p.o_norm[c] ) : 1.0f;
+			const float gate_val = engine::math::sigmoid( __half2float( zr[c] ) );
+			o[c] = __float2half_rn( val[j] * inv_rms * gamma * gate_val );
+		}
+	}
+}
+
+// GDN::kda_rows_replay: the journal's rows of one slot applied to every linear layer's state (blockIdx.y), stepped as kda_rows_fused_kernel
+// steps them (bit-identical states): a block 16 columns of a head (blockIdx.x: head, blockIdx.z: column tile), a warp two, the tile staged
+// through shared memory
+__global__ void __launch_bounds__( 256 ) kda_rows_replay_kernel( float* __restrict__ state, size_t slot_stride, size_t layer_stride, const unsigned char* __restrict__ journal,
+	size_t journal_layer_stride, size_t journal_row_stride, int slot, int first_row, int nrows, int heads ) {
+	__shared__ float s_st[128 * kKdaStagePitch];
+	const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+	const int head = blockIdx.x, lin = blockIdx.y, cb = blockIdx.z * kGdnRowsCols, wc = warp * 2, ch = heads * 128;
+	float* st = state + static_cast<size_t>( slot ) * slot_stride + static_cast<size_t>( lin ) * layer_stride + static_cast<size_t>( head ) * 128 * 128 + cb;
+	#pragma unroll
+	for ( int i = 0; i < 8; ++i ) {
+		const int r = ( tid >> 4 ) + 16 * i, c = tid & 15;
+		s_st[r * kKdaStagePitch + c] = st[r * 128 + c];
+	}
+	__syncthreads();
+	float s0[4], s1[4];
+	#pragma unroll
+	for ( int j = 0; j < 4; ++j ) {
+		s0[j] = s_st[( lane + 32 * j ) * kKdaStagePitch + wc];
+		s1[j] = s_st[( lane + 32 * j ) * kKdaStagePitch + wc + 1];
+	}
+	const unsigned char* jl = journal + static_cast<size_t>( lin ) * journal_layer_stride;
+	#pragma unroll 1
+	for ( int i = 0; i < nrows; ++i ) {
+		const unsigned char* jr = jl + static_cast<size_t>( first_row + i ) * journal_row_stride;
+		const half* jk = reinterpret_cast<const half*>( jr ) + head * 128;
+		const float* jg = reinterpret_cast<const float*>( jr + static_cast<size_t>( ch ) * 4 ) + head * 128;
+		const half* jv = reinterpret_cast<const half*>( jr + static_cast<size_t>( ch ) * 2 ) + head * 128 + cb + wc;
+		const float b_val = reinterpret_cast<const float*>( jr + static_cast<size_t>( ch ) * 8 )[head];
+		float a0 = 0.0f, a1 = 0.0f, k_reg[4];
+		#pragma unroll
+		for ( int j = 0; j < 4; ++j ) {
+			k_reg[j] = __half2float( jk[lane + 32 * j] );
+			const float g = __expf( jg[lane + 32 * j] );
+			s0[j] = s0[j] * g;
+			s1[j] = s1[j] * g;
+			a0 = fmaf( s0[j], k_reg[j], a0 );
+			a1 = fmaf( s1[j], k_reg[j], a1 );
+		}
+		const float d0 = ( __half2float( jv[0] ) - warp_sum( a0 ) ) * b_val;
+		const float d1 = ( __half2float( jv[1] ) - warp_sum( a1 ) ) * b_val;
+		#pragma unroll
+		for ( int j = 0; j < 4; ++j ) {
+			s0[j] = fmaf( k_reg[j], d0, s0[j] );
+			s1[j] = fmaf( k_reg[j], d1, s1[j] );
+		}
+	}
+	#pragma unroll
+	for ( int j = 0; j < 4; ++j ) {
+		s_st[( lane + 32 * j ) * kKdaStagePitch + wc] = s0[j];
+		s_st[( lane + 32 * j ) * kKdaStagePitch + wc + 1] = s1[j];
+	}
+	__syncthreads();
+	#pragma unroll
+	for ( int i = 0; i < 8; ++i ) {
+		const int r = ( tid >> 4 ) + 16 * i, c = tid & 15;
+		st[r * 128 + c] = s_st[r * kKdaStagePitch + c];
+	}
 }
 
 __global__ void project_kda_stage1_kernel(
@@ -3352,6 +3724,61 @@ void GDN::recurrent_step_kda_rows_journal(
 		o_norm.ptr<const half>(), attn_out.ptr<half>(), num_heads, eps, rows, d_rows, slot_stride,
 		nullptr, 0, 0, journal_on, journal, journal_row_stride, journal_rows
 	);
+}
+
+bool GDN::kda_rows_fused_supported( int head_dim ) { return head_dim == 128; }
+
+void GDN::kda_rows_fused( const pod::TensorView& qkv, float* conv_history, const pod::TensorView& conv_weights, size_t conv_slot_stride, float* conv_snap,
+	size_t conv_snap_stride, float* gdn_state, size_t state_slot_stride, float* state_snap, size_t state_snap_stride, int snap_rows, const int* snap_on,
+	const pod::TensorView& g_decay, const pod::TensorView& beta, const pod::TensorView& z, const pod::TensorView& o_norm, pod::TensorView& attn_out,
+	int num_heads, int head_dim, float eps, int rows, const pod::BatchRows* d_rows, unsigned char* journal, size_t journal_row_stride, backend::stream_t stream ) {
+	ENGINE_ASSERT( kda_rows_fused_supported( head_dim ) && rows >= 1 && rows <= kRowsFusedMax && num_heads >= 1 && num_heads <= 64 && snap_on != nullptr,
+		"GDN::kda_rows_fused: head_dim 128, 1 to kRowsFusedMax rows, at most 64 heads and a snapshot flag" );
+	// the counters (zeroed once per device, in stream order, and left zero by every launch) and the FP32 outputs before the norm
+	static bool zeroed[64] = {};
+	const int device = backend::get_device();
+	int* counters = static_cast<int*>( engine::core::scratch( "gdn.kda_rows_counters", 2 * 64 * sizeof( int ) ) );
+	if ( !zeroed[device] ) {
+		CUDA_CHECK( cudaMemsetAsync( counters, 0, 2 * 64 * sizeof( int ), stream ) );
+		zeroed[device] = true;
+	}
+	KdaRowsArgs p{};
+	p.qkv = qkv.ptr<const half>();
+	p.hist = conv_history;
+	p.conv_w = conv_weights.ptr<const half>();
+	p.hist_stride = conv_slot_stride;
+	p.conv_snap = conv_snap;
+	p.conv_snap_stride = conv_snap_stride;
+	p.snap_rows = snap_rows;
+	p.state = gdn_state;
+	p.state_stride = state_slot_stride;
+	p.state_snap = state_snap;
+	p.state_snap_stride = state_snap_stride;
+	p.g_decay = g_decay.ptr<const float>();
+	p.beta = beta.ptr<const float>();
+	p.z = z.ptr<const half>();
+	p.o_norm = o_norm.data != nullptr ? o_norm.ptr<const half>() : nullptr;
+	p.out = attn_out.ptr<half>();
+	p.y = static_cast<float*>( engine::core::scratch( "gdn.kda_rows_y", static_cast<size_t>( kRowsFusedMax ) * num_heads * 128 * sizeof( float ), static_cast<uintptr_t>( num_heads ) ) );
+	p.heads = num_heads;
+	p.rows = rows;
+	p.head_dim = head_dim;
+	p.eps = eps;
+	p.d_rows = d_rows;
+	p.snap_on = snap_on;
+	p.counters = counters;
+	p.journal = journal;
+	p.journal_row_stride = journal_row_stride;
+	const dim3 grid( 128 / kGdnRowsCols, num_heads );
+	if ( rows <= 8 ) kda_rows_fused_kernel<8><<<grid, 256, 0, stream>>>( p );
+	else kda_rows_fused_kernel<16><<<grid, 256, 0, stream>>>( p );
+}
+
+void GDN::kda_rows_replay( float* gdn_state, size_t slot_stride, size_t layer_stride, int layers, int slot, const unsigned char* journal,
+	size_t journal_layer_stride, size_t journal_row_stride, int first_row, int nrows, int num_heads, backend::stream_t stream ) {
+	if ( nrows <= 0 ) return;
+	kda_rows_replay_kernel<<<dim3( num_heads, layers, 128 / kGdnRowsCols ), 256, 0, stream>>>( gdn_state, slot_stride, layer_stride, journal, journal_layer_stride,
+		journal_row_stride, slot, first_row, nrows, num_heads );
 }
 
 void GDN::kda_replay( float* gdn_state, size_t slot_stride, size_t layer_stride, int layers, int slot, const unsigned char* journal,

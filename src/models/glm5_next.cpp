@@ -196,6 +196,7 @@ bool Glm5NextPipeline::init(
 	// recorded (16 KB a layer and row); the commit replays the accepted rows. It replaces a 36 MiB state snapshot per row and holds the blocks of two slots
 	// (a joint round). The MTP speculator and the backends without the kernels keep the per-row snapshots
 	use_journal_ = !mtp_on_ && engine::modules::GDN::kda_journal_supported();
+	kda_fused_ = runtime::options().gdn_rows_fused && engine::modules::GDN::kda_rows_fused_supported( 128 );
 	state_.snap_rows_cap = use_journal_ ? 2 * kDraftM : kDraftM;
 	if ( use_journal_ ) {
 		state_.journal_row_stride = engine::modules::GDN::kda_journal_row_bytes( config_.kda_heads );
@@ -1875,8 +1876,9 @@ void Glm5NextPipeline::commit_spec_rows( int slot_id, int first_row, int last_ro
 	}
 	backend::set_device( rank_ );
 	// The slot's state still holds its value before the block: apply the accepted rows from the journal, and take the conv history after the last one
-	engine::modules::GDN::kda_replay( state_.kda_states, state_.slot_kda_floats, state_.layer_kda_floats, config_.num_layers - config_.num_mla_layers, slot_id,
-		state_.kda_journal, state_.journal_layer_stride, state_.journal_row_stride, first_row, last_row - first_row + 1, config_.kda_heads, stream );
+	( kda_fused_ ? engine::modules::GDN::kda_rows_replay : engine::modules::GDN::kda_replay )( state_.kda_states, state_.slot_kda_floats, state_.layer_kda_floats,
+		config_.num_layers - config_.num_mla_layers, slot_id, state_.kda_journal, state_.journal_layer_stride, state_.journal_row_stride, first_row,
+		last_row - first_row + 1, config_.kda_heads, stream );
 	backend::memcpy_async( state_.conv_history + static_cast<size_t>( slot_id ) * state_.slot_conv_floats, state_.conv_snap + static_cast<size_t>( last_row ) * state_.slot_conv_floats, state_.slot_conv_floats * sizeof( float ), backend::Copy::D2D, stream );
 }
 
@@ -2164,10 +2166,18 @@ void Glm5NextPipeline::layer_body( int layer, Glm5NextLayerWeights& lw, int m, b
 			);
 
 			// Prefill chunks (one slot, no snapshots) run the conv in parallel row tiles into conv_out_, which the rest of the layer then reads, and
-			// the chunked form of the recurrence
+			// the chunked form of the recurrence. Decode / verify rows (kda_fused_): the conv, norms, recurrence and gated norm in one launch
 			const bool prefill = m > pod::MAX_BATCH;
+			const bool fused = kda_fused_ && !prefill && m <= engine::modules::GDN::kRowsFusedMax;
 			pod::TensorView kqkv = prefill ? conv_out_ : qkv_buf_;
-			if ( prefill ) {
+			if ( fused ) {
+				if ( kda_overlap ) backend::stream_join( stream, side_stream_ );
+				ENGINE_ASSERT( !use_journal_ || lh_ == config_.kda_heads, "Glm5NextPipeline: the KDA journal is sized for the configured head count" );
+				engine::modules::GDN::kda_rows_fused( qkv_buf_, layer_conv, lw.conv1d_weights, slot_conv_floats, conv_snap, slot_conv_floats, layer_kda, slot_kda_floats,
+					use_journal_ ? nullptr : kda_snap, slot_kda_floats, snap_rows, state_.d_snap_on, g_decay_buf_, beta_buf_, z_buf_, lw.o_norm, attn_head_out_, lh_, 128,
+					1e-5f, m, d_rows_, use_journal_ ? state_.kda_journal + lin * state_.journal_layer_stride : nullptr, state_.journal_row_stride, stream );
+			}
+			else if ( prefill ) {
 				engine::modules::GDN::causal_conv1d_silu_tiled(
 					qkv_buf_, kqkv, layer_conv, lw.conv1d_weights, config_.kda_channels, m, d_rows_, slot_conv_floats, stream );
 			}
@@ -2178,31 +2188,31 @@ void Glm5NextPipeline::layer_body( int layer, Glm5NextLayerWeights& lw, int m, b
 				);
 			}
 
-			engine::modules::GDN::l2_norm_heads(
-				kqkv, lh_, 128, stream, true, m, config_.kda_channels
-			);
-
-			if ( kda_overlap ) backend::stream_join( stream, side_stream_ );
-
-			if ( prefill && runtime::options().gdn_chunked ) {
-				engine::modules::GDN::recurrent_step_kda_chunked(
-					layer_kda, kqkv, g_decay_buf_, beta_buf_, z_buf_, lw.o_norm, attn_head_out_,
-					lh_, 128, 1e-5f, m, d_rows_, slot_kda_floats, kda_chunk_scratch_, stream
+			if ( !fused ) {
+				engine::modules::GDN::l2_norm_heads(
+					kqkv, lh_, 128, stream, true, m, config_.kda_channels
 				);
-			}
-			else if ( use_journal_ ) {
-				ENGINE_ASSERT( lh_ == config_.kda_heads, "Glm5NextPipeline: the KDA journal is sized for the configured head count" );
-				engine::modules::GDN::recurrent_step_kda_rows_journal(
-					layer_kda, kqkv, g_decay_buf_, beta_buf_, z_buf_, lw.o_norm, attn_head_out_,
-					lh_, 128, 1e-5f, m, d_rows_, slot_kda_floats, state_.kda_journal + lin * state_.journal_layer_stride, state_.journal_row_stride, snap_rows,
-					state_.d_snap_on, stream
-				);
-			}
-			else {
-				engine::modules::GDN::recurrent_step_kda_rows(
-					layer_kda, kqkv, g_decay_buf_, beta_buf_, z_buf_, lw.o_norm, attn_head_out_,
-					lh_, 128, 1e-5f, m, d_rows_, slot_kda_floats, kda_snap, slot_kda_floats, snap_rows, state_.d_snap_on, stream
-				);
+				if ( kda_overlap ) backend::stream_join( stream, side_stream_ );
+				if ( prefill && runtime::options().gdn_chunked ) {
+					engine::modules::GDN::recurrent_step_kda_chunked(
+						layer_kda, kqkv, g_decay_buf_, beta_buf_, z_buf_, lw.o_norm, attn_head_out_,
+						lh_, 128, 1e-5f, m, d_rows_, slot_kda_floats, kda_chunk_scratch_, stream
+					);
+				}
+				else if ( use_journal_ ) {
+					ENGINE_ASSERT( lh_ == config_.kda_heads, "Glm5NextPipeline: the KDA journal is sized for the configured head count" );
+					engine::modules::GDN::recurrent_step_kda_rows_journal(
+						layer_kda, kqkv, g_decay_buf_, beta_buf_, z_buf_, lw.o_norm, attn_head_out_,
+						lh_, 128, 1e-5f, m, d_rows_, slot_kda_floats, state_.kda_journal + lin * state_.journal_layer_stride, state_.journal_row_stride, snap_rows,
+						state_.d_snap_on, stream
+					);
+				}
+				else {
+					engine::modules::GDN::recurrent_step_kda_rows(
+						layer_kda, kqkv, g_decay_buf_, beta_buf_, z_buf_, lw.o_norm, attn_head_out_,
+						lh_, 128, 1e-5f, m, d_rows_, slot_kda_floats, kda_snap, slot_kda_floats, snap_rows, state_.d_snap_on, stream
+					);
+				}
 			}
 
 			hessian( layer, 2, attn_head_out_.data, 8192 / config_.tp_size, m, stream );

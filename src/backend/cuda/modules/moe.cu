@@ -353,41 +353,14 @@ void router_softmax_select_kernel(
 	else if ( lane < stride ) topk_indices[lane] = -1;
 }
 
-// Decode rows (1 to 8) of the softmax router in one launch, on the tensor cores. A warp's m8n8k4 steps take the rows (A, padded to 8) times 64
-// dims of 32 experts (B row-major: the router's [hidden][experts] layout as stored), FP32 sums; a block's 8 warps cover 512 dims, summed in warp
-// order through shared memory, to [part][row][expert] partials. The last block to finish sums each row's PARTS parts in order (a warp a row,
-// EPL experts a lane) and selects on 64-bit keys: the logit's order bits over the complement of the expert index, so the max is the best and
-// ties go to the lowest expert, as router_rank_select ranks them. The lanes' best keys are sorted (bitonic), then a lane whose next key beats
-// the k-th joins in; the softmax over the chosen is router_softmax_select_kernel's. The sums run in another order than the two-kernel path's
-// FMA chains (a route can differ at an FP32 near-tie); a row's logits do not depend on the other rows. With disp the last block also builds
-// the NVFP4 dispatch of this rank's experts (nvfp4_moe_dispatch's), so the expert pass skips that launch. done: the finished blocks, left
-// zero for the next call. WIDE: the indices / weights top_k + 1 a row, the last the shared expert's slot, which the expert kernels fill
-// (MoE::forward's shared_gate_w); the dispatch lists the routes' indices in that layout
-template <int PARTS, int EPL, bool WIDE = false>
-__global__ __launch_bounds__( 256 )
-void router_mma_softmax_kernel(
-	const half* __restrict__ x,
-	const half* __restrict__ router_weights,
-	float* __restrict__ partials,
-	unsigned* __restrict__ done,
-	int* __restrict__ topk_indices,
-	half* __restrict__ topk_weights,
-	int hidden_size,
-	int num_experts,
-	int top_k,
-	int rows,
-	int round_fp16,
-	int* __restrict__ disp,
-	int min_expert,
-	int num_local,
-	uint32_t* __restrict__ heat
-) {
-	const int W = top_k + ( WIDE ? 1 : 0 );
+// Decode rows (1 to 8) of a router's logits on the tensor cores, the first phase of router_mma_softmax_kernel / router_mma_sigmoid_kernel (grid:
+// experts / 32 chunks x hidden / 512 parts, 256 threads). A warp's m8n8k4 steps take the rows (A, padded to 8) times 64 dims of 32 experts (B
+// row-major: the router's [hidden][experts] layout as stored), FP32 sums; a block's 8 warps cover 512 dims, summed in warp order through shared
+// memory, to [part][row][expert] partials. True in the last block to finish (every partial written, done left zero for the next call)
+__device__ __forceinline__ bool router_mma_logits( const half* __restrict__ x, const half* __restrict__ router_weights, float* __restrict__ partials,
+	unsigned* __restrict__ done, int hidden_size, int num_experts, int rows ) {
 	__shared__ __align__( 16 ) float s_red[8][8][32];
 	__shared__ int s_flag;
-	__shared__ int s_sel[8 * 16];   // the chosen experts, for the dispatch
-	__shared__ int s_cnt[ROUTER_MAX_EXPERTS];
-	__shared__ int s_nact;
 	const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
 	const int chunk = blockIdx.x, part = blockIdx.y, E = num_experts;
 	const int k0 = part * 512 + warp * 64;
@@ -426,9 +399,92 @@ void router_mma_softmax_kernel(
 	__syncthreads();
 	if ( threadIdx.x == 0 ) s_flag = atomicAdd( done, 1u ) == gridDim.x * gridDim.y - 1;
 	__syncthreads();
-	if ( !s_flag ) return;
+	if ( !s_flag ) return false;
 	__threadfence();
 	if ( threadIdx.x == 0 ) *done = 0u;
+	return true;
+}
+
+// A row's selection score of expert ex as a 64-bit key: the score's order bits over the complement of the expert index, so the max is the best
+// and ties go to the lowest expert, as router_rank_select ranks them (NaN last, -0 equal to +0)
+__device__ __forceinline__ unsigned long long router_key( float v, int ex ) {
+	v = v == v ? v : -INFINITY;
+	v = v == 0.0f ? 0.0f : v;   // -0 ties +0 in router_rank_select
+	const unsigned u = __float_as_uint( v );
+	const unsigned ord = ( u & 0x80000000u ) ? ~u : ( u | 0x80000000u );
+	return ( static_cast<unsigned long long>( ord ) << 32 ) | static_cast<unsigned>( ~ex );
+}
+
+// The top_k best of a warp's keys (EPL a lane, best = the lane's largest): the lanes' best keys sorted (bitonic, descending: lane i the i-th),
+// then any lane whose next key beats the k-th joins in (largest first). Lane k returns the k-th best key
+template <int EPL>
+__device__ __forceinline__ unsigned long long router_warp_topk( const unsigned long long ( &key )[EPL], unsigned long long best, int top_k, int lane ) {
+	unsigned long long top = best;
+	#pragma unroll
+	for ( int size = 2; size <= 32; size <<= 1 ) {
+		#pragma unroll
+		for ( int stride = size >> 1; stride > 0; stride >>= 1 ) {
+			const unsigned long long o = __shfl_xor_sync( 0xffffffffu, top, stride );
+			const bool desc = size == 32 || ( lane & size ) == 0;   // the final merge descending
+			const bool keep_max = ( ( lane & stride ) == 0 ) == desc;
+			top = keep_max ? ( o > top ? o : top ) : ( o < top ? o : top );
+		}
+	}
+	unsigned long long thresh = __shfl_sync( 0xffffffffu, top, top_k - 1 );
+	unsigned long long rem = 0ull;   // this lane's best key below the last it gave
+	#pragma unroll
+	for ( int i = 0; i < EPL; ++i ) rem = key[i] < best && key[i] > rem ? key[i] : rem;
+	while ( __any_sync( 0xffffffffu, rem > thresh ) ) {
+		unsigned long long win = rem > thresh ? rem : 0ull;
+		#pragma unroll
+		for ( int off = 16; off > 0; off >>= 1 ) {
+			const unsigned long long o = __shfl_xor_sync( 0xffffffffu, win, off );
+			win = o > win ? o : win;
+		}
+		const unsigned long long prev = __shfl_up_sync( 0xffffffffu, top, 1 );
+		if ( lane < top_k && win > top ) top = ( lane == 0 || win <= prev ) ? win : prev;
+		thresh = __shfl_sync( 0xffffffffu, top, top_k - 1 );
+		if ( rem == win ) {
+			unsigned long long nx = 0ull;
+			#pragma unroll
+			for ( int i = 0; i < EPL; ++i ) nx = key[i] < win && key[i] > nx ? key[i] : nx;
+			rem = nx;
+		}
+	}
+	return top;
+}
+
+// Decode rows (1 to 8) of the softmax router in one launch: router_mma_logits, then the last block to finish sums each row's PARTS parts in order
+// (a warp a row, EPL experts a lane) and selects on router_key / router_warp_topk; the softmax over the chosen is router_softmax_select_kernel's.
+// The sums run in another order than the two-kernel path's FMA chains (a route can differ at an FP32 near-tie); a row's logits do not depend
+// on the other rows. With disp the last block also builds the NVFP4 dispatch of this rank's experts (nvfp4_moe_dispatch's), so the expert pass
+// skips that launch. done: the finished blocks, left zero for the next call. WIDE: the indices / weights top_k + 1 a row, the last the shared
+// expert's slot, which the expert kernels fill (MoE::forward's shared_gate_w); the dispatch lists the routes' indices in that layout
+template <int PARTS, int EPL, bool WIDE = false>
+__global__ __launch_bounds__( 256 )
+void router_mma_softmax_kernel(
+	const half* __restrict__ x,
+	const half* __restrict__ router_weights,
+	float* __restrict__ partials,
+	unsigned* __restrict__ done,
+	int* __restrict__ topk_indices,
+	half* __restrict__ topk_weights,
+	int hidden_size,
+	int num_experts,
+	int top_k,
+	int rows,
+	int round_fp16,
+	int* __restrict__ disp,
+	int min_expert,
+	int num_local,
+	uint32_t* __restrict__ heat
+) {
+	const int W = top_k + ( WIDE ? 1 : 0 );
+	__shared__ int s_sel[8 * 16];   // the chosen experts, for the dispatch
+	__shared__ int s_cnt[ROUTER_MAX_EXPERTS];
+	__shared__ int s_nact;
+	if ( !router_mma_logits( x, router_weights, partials, done, hidden_size, num_experts, rows ) ) return;
+	const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, E = num_experts;
 	if ( warp < rows ) {
 		const int row = warp;
 		float p[EPL][PARTS];
@@ -441,52 +497,14 @@ void router_mma_softmax_kernel(
 		unsigned long long best = 0ull;
 		#pragma unroll
 		for ( int i = 0; i < EPL; ++i ) {
-			const int ex = lane + 32 * i;
 			float v = 0.0f;
 			#pragma unroll
 			for ( int pt = 0; pt < PARTS; ++pt ) v += p[i][pt];
 			v = round_fp16 ? __half2float( __float2half_rn( v ) ) : v;
-			v = v == v ? v : -INFINITY;
-			v = v == 0.0f ? 0.0f : v;   // -0 ties +0 in router_rank_select
-			const unsigned u = __float_as_uint( v );
-			const unsigned ord = ( u & 0x80000000u ) ? ~u : ( u | 0x80000000u );
-			key[i] = ( static_cast<unsigned long long>( ord ) << 32 ) | static_cast<unsigned>( ~ex );
+			key[i] = router_key( v, lane + 32 * i );
 			best = key[i] > best ? key[i] : best;
 		}
-		// the lanes' best keys sorted (bitonic, descending: lane i the i-th), then any lane whose next key beats the k-th joins in (largest first)
-		unsigned long long top = best;
-		#pragma unroll
-		for ( int size = 2; size <= 32; size <<= 1 ) {
-			#pragma unroll
-			for ( int stride = size >> 1; stride > 0; stride >>= 1 ) {
-				const unsigned long long o = __shfl_xor_sync( 0xffffffffu, top, stride );
-				const bool desc = size == 32 || ( lane & size ) == 0;   // the final merge descending
-				const bool keep_max = ( ( lane & stride ) == 0 ) == desc;
-				top = keep_max ? ( o > top ? o : top ) : ( o < top ? o : top );
-			}
-		}
-		unsigned long long thresh = __shfl_sync( 0xffffffffu, top, top_k - 1 );
-		unsigned long long rem = 0ull;   // this lane's best key below the last it gave
-		#pragma unroll
-		for ( int i = 0; i < EPL; ++i ) rem = key[i] < best && key[i] > rem ? key[i] : rem;
-		while ( __any_sync( 0xffffffffu, rem > thresh ) ) {
-			unsigned long long win = rem > thresh ? rem : 0ull;
-			#pragma unroll
-			for ( int off = 16; off > 0; off >>= 1 ) {
-				const unsigned long long o = __shfl_xor_sync( 0xffffffffu, win, off );
-				win = o > win ? o : win;
-			}
-			const unsigned long long prev = __shfl_up_sync( 0xffffffffu, top, 1 );
-			if ( lane < top_k && win > top ) top = ( lane == 0 || win <= prev ) ? win : prev;
-			thresh = __shfl_sync( 0xffffffffu, top, top_k - 1 );
-			if ( rem == win ) {
-				unsigned long long nx = 0ull;
-				#pragma unroll
-				for ( int i = 0; i < EPL; ++i ) nx = key[i] < win && key[i] > nx ? key[i] : nx;
-				rem = nx;
-			}
-		}
-		const unsigned long long mine = top;   // lane k: the k-th best
+		const unsigned long long mine = router_warp_topk<EPL>( key, best, top_k, lane );   // lane k: the k-th best
 		const unsigned ord = static_cast<unsigned>( mine >> 32 );
 		const float v = __uint_as_float( ( ord & 0x80000000u ) ? ( ord & 0x7fffffffu ) : ~ord );
 		const float v0 = __shfl_sync( 0xffffffffu, v, 0 );
@@ -521,6 +539,72 @@ void router_mma_softmax_kernel(
 	}
 	__syncthreads();
 	if ( threadIdx.x == 0 ) disp[0] = s_nact;
+}
+
+// Decode rows (1 to 8) of the sigmoid router (GLM) in one launch: router_mma_logits, then the last block's warp a row sums each expert's PARTS
+// parts in order, scores it as router_select_kernel does (the sigmoid, plus e_score_bias, the slot's steering bias and expert_bias for the
+// selection), selects on router_key / router_warp_topk and weights the chosen by their raw scores over the sum in rank order, times scale. The
+// logit sums run in another order than the two-kernel path's (a route can differ at an FP32 near-tie)
+template <int PARTS, int EPL>
+__global__ __launch_bounds__( 256 )
+void router_mma_sigmoid_kernel(
+	const half* __restrict__ x,
+	const half* __restrict__ router_weights,
+	float* __restrict__ partials,
+	unsigned* __restrict__ done,
+	const float* __restrict__ e_score_bias,
+	const float* __restrict__ slot_bias,
+	const pod::BatchRows* __restrict__ rows_desc,
+	int bias_stride,
+	const float* __restrict__ expert_bias,
+	int* __restrict__ topk_indices,
+	half* __restrict__ topk_weights,
+	int hidden_size,
+	int num_experts,
+	int top_k,
+	int rows,
+	float routed_scaling_factor
+) {
+	__shared__ float s_raw[8][32 * EPL];
+	if ( !router_mma_logits( x, router_weights, partials, done, hidden_size, num_experts, rows ) ) return;
+	const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, E = num_experts;
+	if ( warp >= rows ) return;
+	const int row = warp;
+	float p[EPL][PARTS];
+	#pragma unroll
+	for ( int i = 0; i < EPL; ++i ) {
+		#pragma unroll
+		for ( int pt = 0; pt < PARTS; ++pt ) p[i][pt] = __ldcg( partials + ( static_cast<size_t>( pt ) * 8 + row ) * E + lane + 32 * i );
+	}
+	const float* sb = slot_bias != nullptr ? slot_bias + static_cast<size_t>( rows_desc->slot[row] ) * bias_stride : nullptr;
+	unsigned long long key[EPL];
+	unsigned long long best = 0ull;
+	#pragma unroll
+	for ( int i = 0; i < EPL; ++i ) {
+		const int ex = lane + 32 * i;
+		float v = 0.0f;
+		#pragma unroll
+		for ( int pt = 0; pt < PARTS; ++pt ) v += p[i][pt];
+		const float raw = engine::math::sigmoid( v );
+		float sel = raw;
+		if ( e_score_bias != nullptr ) sel += e_score_bias[ex];
+		if ( sb != nullptr ) sel += sb[ex];
+		if ( expert_bias != nullptr ) sel += expert_bias[ex];
+		s_raw[row][ex] = raw;
+		key[i] = router_key( sel, ex );
+		best = key[i] > best ? key[i] : best;
+	}
+	__syncwarp();
+	const unsigned long long mine = router_warp_topk<EPL>( key, best, top_k, lane );   // lane k: the k-th best
+	const int chosen = static_cast<int>( ~static_cast<unsigned>( mine ) );
+	const float sk = lane < top_k ? s_raw[row][chosen] : 0.0f;
+	float sum = 0.0f;
+	for ( int i = 0; i < top_k; ++i ) sum += __shfl_sync( 0xffffffff, sk, i );
+	const float inv_sum = routed_scaling_factor / ( sum + 1e-9f );
+	if ( lane < top_k ) {
+		topk_indices[row * top_k + lane] = chosen;
+		topk_weights[row * top_k + lane] = __float2half_rn( sk * inv_sum );
+	}
 }
 
 __global__ void router_zero_u32_kernel( unsigned* p ) { p[threadIdx.x] = 0u; }
@@ -729,6 +813,26 @@ HeavyBufs heavy_bufs( const pod::MoEScratch& scratch, int experts, int hidden, i
 
 } // namespace
 
+namespace {
+// router_mma_*_kernel's completion count: zeroed once per device (in stream order), left zero by every call
+unsigned* router_done( cudaStream_t stream ) {
+	static bool zeroed[64] = {};
+	const int device = backend::get_device();
+	unsigned* done = static_cast<unsigned*>( engine::core::scratch( "moe.router_done", 256 ) );
+	if ( !zeroed[device] ) {
+		router_zero_u32_kernel<<<1, 64, 0, stream>>>( done );
+		zeroed[device] = true;
+	}
+	return done;
+}
+
+// router_mma_sigmoid_kernel's shape (GLM's router at decode rows: hidden 4096, 288 experts)
+bool fused_sigmoid_ok( int rows, int hidden_size, int num_experts, int top_k ) {
+	static const bool fused = engine::runtime::options().router_fused;
+	return fused && rows <= 8 && hidden_size == 4096 && num_experts == 288 && top_k <= 16;
+}
+}
+
 void MoERouter::route_topk(
 	const pod::TensorView& x,
 	const pod::TensorView& router_weights,
@@ -750,6 +854,16 @@ void MoERouter::route_topk(
 	ENGINE_ASSERT( slot_bias == nullptr || d_rows != nullptr, "MoERouter::route_topk: a slot bias needs the rows' slots" );
 	ENGINE_ASSERT( top_k <= 16 && num_experts <= ROUTER_MAX_EXPERTS && hidden_size % 128 == 0, "MoERouter::route_topk: top_k / num_experts / hidden_size out of range" );
 	ENGINE_ASSERT( hidden_size / 128 <= ROUTER_MAX_KSLICES, "MoERouter::route_topk: hidden_size exceeds the router k slices" );
+	if ( fused_sigmoid_ok( rows, hidden_size, num_experts, top_k ) ) {
+		// one launch (router_mma_sigmoid_kernel), its completion count shared with the softmax router's
+		unsigned* done = router_done( stream );
+		const int parts = hidden_size / 512;
+		float* partials = static_cast<float*>( engine::core::scratch( "moe.router_mma_parts", static_cast<size_t>( parts ) * 8 * num_experts * sizeof( float ) ) );
+		router_mma_sigmoid_kernel<8, 9><<<dim3( num_experts / 32, parts ), 256, 0, stream>>>( x.ptr<const half>(), router_weights.ptr<const half>(), partials, done,
+			e_score_bias.ptr<const float>(), slot_bias, d_rows, bias_stride, expert_bias, d_topk_indices, d_topk_weights, hidden_size, num_experts, top_k, rows,
+			routed_scaling_factor );
+		return;
+	}
 	int k_slices = 0;
 	const float* partials = launch_router_logits( x.ptr<const half>(), router_weights.ptr<const half>(), hidden_size, num_experts, rows, &k_slices, stream );
 	router_select_kernel<<<dim3( rows ), dim3( ( num_experts + 31 ) / 32 * 32 ), 0, stream>>>(
@@ -803,14 +917,8 @@ void MoERouter::route_softmax_topk(
 	static const int round_fp16 = engine::runtime::options().router_fp16 ? 1 : 0;
 	if ( fused_router_ok( rows, hidden_size, num_experts, top_k ) ) {
 		const int parts = hidden_size / 512, epl = num_experts / 32;
-		// one launch (router_mma_softmax_kernel); its completion count is zeroed once per device and left zero by every call
-		static bool zeroed[64] = {};
-		const int device = backend::get_device();
-		unsigned* done = static_cast<unsigned*>( engine::core::scratch( "moe.router_done", 256 ) );
-		if ( !zeroed[device] ) {
-			router_zero_u32_kernel<<<1, 64, 0, stream>>>( done );
-			zeroed[device] = true;
-		}
+		// one launch (router_mma_softmax_kernel)
+		unsigned* done = router_done( stream );
 		float* partials = static_cast<float*>( engine::core::scratch( "moe.router_mma_parts", static_cast<size_t>( parts ) * 8 * num_experts * sizeof( float ) ) );
 		const dim3 grid( num_experts / 32, parts );
 		// the NVFP4 dispatch too when asked (a local expert count that fits the kernel's shared counts)

@@ -344,6 +344,7 @@ private:
 	float* latent_ws_ = nullptr;      // split-KV partials
 	int ws_seq_ = 0;                  // context the workspace is sized for
 	bool use_journal_ = false;        // speculative verify journals the KDA rows and replays the accepted ones instead of keeping a state snapshot per row
+	bool kda_fused_ = false;          // decode / verify rows run the KDA conv, norms, recurrence and gated norm in one launch (gdn_rows_fused)
 	pod::TensorView q_lat_;           // [rows, 16 * 512]
 	// DSA (dsa, default on with the latent cache): indexer planes and selection scratch
 	bool dsa_ = true;

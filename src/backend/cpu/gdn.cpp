@@ -144,6 +144,15 @@ bool GDN::in_proj_nvfp4( const pod::TensorView&, const pod::LinearWeight&, pod::
 void GDN::rows_replay( float*, size_t, size_t, int, int, const unsigned char*, size_t, size_t, int, int, int, int, backend::stream_t ) {
 	ENGINE_UNSUPPORTED( "GDN::rows_replay" );
 }
+bool GDN::kda_rows_fused_supported( int ) { return false; }
+void GDN::kda_rows_fused( const pod::TensorView&, float*, const pod::TensorView&, size_t, float*, size_t, float*, size_t, float*, size_t, int, const int*,
+	const pod::TensorView&, const pod::TensorView&, const pod::TensorView&, const pod::TensorView&, pod::TensorView&, int, int, float, int, const pod::BatchRows*,
+	unsigned char*, size_t, backend::stream_t ) {
+	ENGINE_UNSUPPORTED( "GDN::kda_rows_fused" );
+}
+void GDN::kda_rows_replay( float*, size_t, size_t, int, int, const unsigned char*, size_t, size_t, int, int, int, backend::stream_t ) {
+	ENGINE_UNSUPPORTED( "GDN::kda_rows_replay" );
+}
 
 void GDN::gated_rmsnorm(
 	pod::TensorView& attn_out,

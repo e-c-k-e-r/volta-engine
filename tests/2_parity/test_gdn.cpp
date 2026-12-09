@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <vector>
 #include <cmath>
+#include <algorithm>
 
 int main() {
 	std::printf( "========================================================\n" );
@@ -427,6 +428,189 @@ int main() {
 			++nc;
 		}
 		std::printf( "    -> GDN rows_fused %d/%d row patterns bit-identical.\n", nc, nc );
+	}
+
+	// GDN::kda_rows_fused (GLM's KDA layer at TP=4: 16 heads) against the separate kernels (conv, l2 norms, recurrence): the conv history and
+	// snapshots bit for bit, the outputs and states within FP32 rounding (the key sums run in another order); then bit for bit against itself:
+	// row by row launches, journal mode and its replay against the snapshots
+	if ( engine::modules::GDN::kda_rows_fused_supported( d ) ) {
+		using engine::modules::GDN;
+		const int H = 16, ch = H * d, C3 = 3 * ch, S = 3, R = GDN::kRowsFusedMax;
+		const size_t st_floats = static_cast<size_t>( H ) * d * d, hist_floats = static_cast<size_t>( C3 ) * 3;
+		uint32_t seed = 777u;
+		auto rnd = [&]() {
+			seed = seed * 1664525u + 1013904223u;
+			return static_cast<float>( seed >> 8 ) / 8388608.0f - 1.0f;
+		};
+		auto dev = [&]( size_t bytes ) {
+			void* q = engine::core::arena_alloc( arena, bytes );
+			CUDA_CHECK( cudaMemset( q, 0, bytes ) );
+			return q;
+		};
+		auto up = [&]( void* dst, const void* src, size_t bytes ) { CUDA_CHECK( cudaMemcpy( dst, src, bytes, cudaMemcpyHostToDevice ) ); };
+		auto cp = [&]( void* dst, const void* src, size_t bytes ) { CUDA_CHECK( cudaMemcpy( dst, src, bytes, cudaMemcpyDeviceToDevice ) ); };
+		auto down = [&]( const void* src, size_t bytes ) {
+			std::vector<unsigned char> v( bytes );
+			CUDA_CHECK( cudaMemcpy( v.data(), src, bytes, cudaMemcpyDeviceToHost ) );
+			return v;
+		};
+		auto halves = [&]( size_t n, float amp ) {
+			std::vector<half> v( n );
+			for ( auto& e : v ) e = float_to_half( amp * rnd() );
+			return v;
+		};
+		half* qkv_raw = static_cast<half*>( dev( static_cast<size_t>( R ) * C3 * 2 ) );
+		half* qkv_work = static_cast<half*>( dev( static_cast<size_t>( R ) * C3 * 2 ) );
+		half* conv_w = static_cast<half*>( dev( static_cast<size_t>( C3 ) * 4 * 2 ) );
+		float* gd = static_cast<float*>( dev( static_cast<size_t>( R ) * ch * 4 ) );
+		float* bt = static_cast<float*>( dev( static_cast<size_t>( R ) * H * 4 ) );
+		half* zb = static_cast<half*>( dev( static_cast<size_t>( R ) * ch * 2 ) );
+		half* onw = static_cast<half*>( dev( d * 2 ) );
+		half* out[4];
+		float *state[4], *hist[4], *snap[4], *csnap[4];
+		for ( int k = 0; k < 4; ++k ) {
+			out[k] = static_cast<half*>( dev( static_cast<size_t>( R ) * ch * 2 ) );
+			state[k] = static_cast<float*>( dev( S * st_floats * 4 ) );
+			hist[k] = static_cast<float*>( dev( S * hist_floats * 4 ) );
+			snap[k] = static_cast<float*>( dev( R * st_floats * 4 ) );
+			csnap[k] = static_cast<float*>( dev( R * hist_floats * 4 ) );
+		}
+		float* replayed = static_cast<float*>( dev( S * st_floats * 4 ) );
+		const size_t jrow = GDN::kda_journal_row_bytes( H );
+		unsigned char* journal = static_cast<unsigned char*>( dev( R * jrow ) );
+		int* snap_on = static_cast<int*>( dev( 4 ) );
+		pod::BatchRows* d_rows = static_cast<pod::BatchRows*>( dev( sizeof( pod::BatchRows ) ) );
+		pod::BatchRows* d_row1 = static_cast<pod::BatchRows*>( dev( sizeof( pod::BatchRows ) ) );
+		const int one = 1;
+		up( snap_on, &one, 4 );
+		{
+			auto v = halves( static_cast<size_t>( C3 ) * 4, 0.6f );
+			up( conv_w, v.data(), v.size() * 2 );
+			v = halves( d, 0.1f );
+			for ( auto& e : v ) e = float_to_half( 1.0f + half_to_float( e ) );
+			up( onw, v.data(), v.size() * 2 );
+			std::vector<float> f( S * st_floats );
+			for ( auto& e : f ) e = 0.1f * rnd();
+			up( state[1], f.data(), f.size() * 4 );
+			f.assign( S * hist_floats, 0.0f );
+			for ( auto& e : f ) e = half_to_float( float_to_half( rnd() ) );
+			up( hist[1], f.data(), f.size() * 4 );
+		}
+		struct Case { int rows; int slots[16]; };
+		const Case cases[] = {
+			{ 1, { 1 } },
+			{ 8, { 0, 0, 0, 0, 0, 0, 0, 0 } },
+			{ 5, { 2, 2, 2, 2, 2 } },
+			{ 3, { 0, 1, 2 } },
+			{ 16, { 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 0, 0, 0, 0, 0 } },
+			{ 2, { 0, 0 } },
+		};
+		auto same = [&]( const char* what, int rows, const void* a, const void* b, size_t bytes ) {
+			const auto ha = down( a, bytes ), hb = down( b, bytes );
+			size_t diff = 0;
+			for ( size_t i = 0; i < bytes; ++i ) diff += ha[i] != hb[i];
+			std::printf( "    [kda_rows_fused %2d rows] %-22s %s (%zu of %zu bytes differ)\n", rows, what, diff == 0 ? "identical" : "DIFFERS", diff, bytes );
+			ENGINE_ASSERT( diff == 0, "GDN::kda_rows_fused: bits differ" );
+		};
+		auto close = [&]( const char* what, int rows, const void* a, const void* b, size_t n, bool f32 ) {
+			const auto ha = down( a, n * ( f32 ? 4 : 2 ) ), hb = down( b, n * ( f32 ? 4 : 2 ) );
+			double dot = 0, na = 0, nb = 0, maxd = 0;
+			for ( size_t i = 0; i < n; ++i ) {
+				const double x = f32 ? reinterpret_cast<const float*>( ha.data() )[i] : half_to_float( reinterpret_cast<const half*>( ha.data() )[i] );
+				const double y = f32 ? reinterpret_cast<const float*>( hb.data() )[i] : half_to_float( reinterpret_cast<const half*>( hb.data() )[i] );
+				dot += x * y; na += x * x; nb += y * y; maxd = std::max( maxd, std::fabs( x - y ) );
+			}
+			const double cs = dot / std::sqrt( na * nb + 1e-30 );
+			std::printf( "    [kda_rows_fused %2d rows] %-22s cos %.9f, max |diff| %.3g\n", rows, what, cs, maxd );
+			ENGINE_ASSERT( cs > 0.999999 && maxd < ( f32 ? 1e-4 : 4e-3 ), "GDN::kda_rows_fused: too far from the separate kernels" );
+		};
+		int nc = 0;
+		for ( const Case& cs : cases ) {
+			const int rows = cs.rows, snap_rows = MIN( rows, R );
+			pod::BatchRows br;
+			br.count = rows;
+			for ( int m = 0; m < rows; ++m ) br.slot[m] = cs.slots[m];
+			up( d_rows, &br, sizeof( br ) );
+			auto v = halves( static_cast<size_t>( rows ) * C3, 1.5f );
+			up( qkv_raw, v.data(), v.size() * 2 );
+			up( qkv_work, v.data(), v.size() * 2 );
+			v = halves( static_cast<size_t>( rows ) * ch, 2.0f );
+			up( zb, v.data(), v.size() * 2 );
+			{
+				std::vector<float> g( static_cast<size_t>( rows ) * ch ), b( static_cast<size_t>( rows ) * H );
+				for ( auto& e : g ) e = -5.0f / ( 1.0f + std::exp( -2.0f * rnd() ) );
+				for ( auto& e : b ) e = 0.5f + 0.45f * rnd();
+				up( gd, g.data(), g.size() * 4 );
+				up( bt, b.data(), b.size() * 4 );
+			}
+			for ( int k : { 0, 2, 3 } ) {
+				cp( state[k], state[1], S * st_floats * 4 );
+				cp( hist[k], hist[1], S * hist_floats * 4 );
+			}
+			const auto state_before = down( state[1], S * st_floats * 4 );
+			cp( replayed, state[1], S * st_floats * 4 );
+			pod::TensorView tqr = pod::make_tensor_2d( qkv_raw, pod::DType::FP16, rows, C3 );
+			pod::TensorView tqw = pod::make_tensor_2d( qkv_work, pod::DType::FP16, rows, C3 );
+			pod::TensorView tcw = pod::make_tensor_2d( conv_w, pod::DType::FP16, C3, 4 );
+			pod::TensorView tg = pod::make_tensor_2d( gd, pod::DType::FP32, rows, ch );
+			pod::TensorView tb = pod::make_tensor_2d( bt, pod::DType::FP32, rows, H );
+			pod::TensorView tz = pod::make_tensor_2d( zb, pod::DType::FP16, rows, ch );
+			pod::TensorView ton = pod::make_tensor_1d( onw, pod::DType::FP16, d );
+			pod::TensorView to[4];
+			for ( int k = 0; k < 4; ++k ) to[k] = pod::make_tensor_2d( out[k], pod::DType::FP16, rows, ch );
+
+			// the separate kernels; the fused launch (snapshots); the fused launch (journal)
+			GDN::causal_conv1d_silu_rows( tqw, hist[0], tcw, C3, rows, d_rows, hist_floats, csnap[0], hist_floats, snap_rows, snap_on, stream );
+			GDN::l2_norm_heads( tqw, H, d, stream, true, rows, C3 );
+			GDN::recurrent_step_kda_rows( state[0], tqw, tg, tb, tz, ton, to[0], H, d, 1e-5f, rows, d_rows, st_floats, snap[0], st_floats, snap_rows, snap_on, stream );
+			GDN::kda_rows_fused( tqr, hist[1], tcw, hist_floats, csnap[1], hist_floats, state[1], st_floats, snap[1], st_floats, snap_rows, snap_on, tg, tb, tz, ton, to[1],
+				H, d, 1e-5f, rows, d_rows, nullptr, 0, stream );
+			GDN::kda_rows_fused( tqr, hist[2], tcw, hist_floats, csnap[2], hist_floats, state[2], st_floats, nullptr, st_floats, snap_rows, snap_on, tg, tb, tz, ton, to[2],
+				H, d, 1e-5f, rows, d_rows, journal, jrow, stream );
+			// row by row (each row a launch of its own, as plain decode steps)
+			for ( int m = 0; m < rows; ++m ) {
+				pod::BatchRows b1;
+				b1.count = 1;
+				b1.slot[0] = cs.slots[m];
+				up( d_row1, &b1, sizeof( b1 ) );
+				pod::TensorView q1 = pod::make_tensor_2d( qkv_raw + static_cast<size_t>( m ) * C3, pod::DType::FP16, 1, C3 );
+				pod::TensorView g1 = pod::make_tensor_2d( gd + static_cast<size_t>( m ) * ch, pod::DType::FP32, 1, ch );
+				pod::TensorView b1v = pod::make_tensor_2d( bt + static_cast<size_t>( m ) * H, pod::DType::FP32, 1, H );
+				pod::TensorView z1 = pod::make_tensor_2d( zb + static_cast<size_t>( m ) * ch, pod::DType::FP16, 1, ch );
+				pod::TensorView o1 = pod::make_tensor_2d( out[3] + static_cast<size_t>( m ) * ch, pod::DType::FP16, 1, ch );
+				GDN::kda_rows_fused( q1, hist[3], tcw, hist_floats, nullptr, hist_floats, state[3], st_floats, nullptr, st_floats, 0, snap_on, g1, b1v, z1, ton, o1,
+					H, d, 1e-5f, 1, d_row1, nullptr, 0, stream );
+				CUDA_CHECK( cudaStreamSynchronize( stream ) );
+			}
+			CUDA_CHECK( cudaStreamSynchronize( stream ) );
+
+			same( "conv history", rows, hist[0], hist[1], S * hist_floats * 4 );
+			same( "conv snapshots", rows, csnap[0], csnap[1], snap_rows * hist_floats * 4 );
+			close( "output", rows, out[0], out[1], static_cast<size_t>( rows ) * ch, false );
+			close( "state", rows, state[0], state[1], S * st_floats, true );
+			close( "state snapshots", rows, snap[0], snap[1], snap_rows * st_floats, true );
+			same( "row by row: output", rows, out[3], out[1], static_cast<size_t>( rows ) * ch * 2 );
+			same( "row by row: state", rows, state[3], state[1], S * st_floats * 4 );
+			same( "row by row: conv hist", rows, hist[3], hist[1], S * hist_floats * 4 );
+			same( "journal: output", rows, out[2], out[1], static_cast<size_t>( rows ) * ch * 2 );
+			same( "journal: conv history", rows, hist[2], hist[1], S * hist_floats * 4 );
+			same( "journal: conv snaps", rows, csnap[2], csnap[1], snap_rows * hist_floats * 4 );
+			ENGINE_ASSERT( down( state[2], S * st_floats * 4 ) == state_before, "GDN::kda_rows_fused journal mode wrote the state" );
+			size_t diff = 0;
+			int st = 0;
+			for ( int e = 0; e < rows; ++e ) {
+				if ( e > 0 && cs.slots[e] != cs.slots[e - 1] ) st = e;
+				CUDA_CHECK( cudaMemcpy( replayed, state[2], S * st_floats * 4, cudaMemcpyDeviceToDevice ) );
+				GDN::kda_rows_replay( replayed, st_floats, 0, 1, cs.slots[e], journal, 0, jrow, st, e - st + 1, H, stream );
+				CUDA_CHECK( cudaStreamSynchronize( stream ) );
+				const auto ha = down( snap[1] + e * st_floats, st_floats * 4 ), hb = down( replayed + cs.slots[e] * st_floats, st_floats * 4 );
+				for ( size_t i = 0; i < ha.size(); ++i ) diff += ha[i] != hb[i];
+			}
+			std::printf( "    [kda_rows_fused %2d rows] %-22s %s (%zu bytes differ over %d replays)\n", rows, "journal replay", diff == 0 ? "identical" : "DIFFERS", diff, rows );
+			ENGINE_ASSERT( diff == 0, "GDN::kda_rows_replay differs from the snapshots" );
+			++nc;
+		}
+		std::printf( "    -> KDA rows_fused %d/%d row patterns pass.\n", nc, nc );
 	}
 
 	CUDA_CHECK( cudaStreamDestroy( stream ) );
