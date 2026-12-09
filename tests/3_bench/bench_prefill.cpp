@@ -3,6 +3,7 @@
 // checkpoint (an architecture or a directory); BENCH_TP sets the rank count.
 // BENCH_TEXT=file: the prompt is the file's first tokens instead of random ids (a MoE model's routes then follow real text).
 // BENCH_HEAT_OUT=file: rank 0's routes per MoE layer and local expert over the last run, a line per layer (bench_moe_prefill's BENCH_COUNTS).
+// BENCH_CANDS=1: the last row's top candidates after each timed run.
 //   bench_prefill [tokens] [chunk ...]
 #include "engine/runtime/test_driver.h"
 #include "engine/loader/tokenizer.h"
@@ -55,8 +56,15 @@ int main( int argc, char** argv ) {
 			if ( heat_out && last ) mc.expert_heat( heat, heat_layers, heat_experts );   // reads and resets the counters
 			if ( prof && last ) CUDA_CHECK( cudaProfilerStart() );
 			const auto t0 = std::chrono::steady_clock::now();
-			mc.prefill( ids.data(), n, 0, chunks[ci] );
+			Candidates cand;
+			const bool want = std::getenv( "BENCH_CANDS" ) != nullptr;
+			mc.prefill( ids.data(), n, 0, chunks[ci], want ? &cand : nullptr );
 			const double ms = test::ms_since( t0 );
+			if ( want && rep == 1 ) {   // the last row's top candidates (A/Bs of prefill paths that round differently)
+				std::printf( "  last row's top %d:", MIN( cand.n, 8 ) );
+				for ( int i = 0; i < MIN( cand.n, 8 ); ++i ) std::printf( " %d:%.4f", cand.ids[i], cand.logits[i] );
+				std::printf( "\n" );
+			}
 			if ( prof && last ) CUDA_CHECK( cudaProfilerStop() );
 			if ( heat_out && last && mc.expert_heat( heat, heat_layers, heat_experts ) ) {
 				std::ofstream o( heat_out );
