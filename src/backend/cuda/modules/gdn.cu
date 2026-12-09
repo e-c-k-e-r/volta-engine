@@ -1254,64 +1254,50 @@ __global__ void __launch_bounds__( 256 ) kda_rows_fused_kernel( const KdaRowsArg
 	}
 }
 
+// The fused kernel's sum of a column's key products in one thread: node( L, O ) is the value lane L holds after the warp butterfly's step at
+// offset O (32: lane L's own four products of key dims L, L + 32, L + 64, L + 96), node( L, O ) = node( L, 2 O ) + node( L + O, 2 O ); with
+// commutative adds every lane of the butterfly ends with node( 0, 1 ). Evaluated depth first, a handful of partials live at once
+template <int L, int O>
+__device__ __forceinline__ float kda_key_sum( const float ( &s )[128], const float* __restrict__ k ) {
+	if constexpr ( O == 32 ) {
+		float a = 0.0f;
+		#pragma unroll
+		for ( int j = 0; j < 4; ++j ) a = fmaf( s[L + 32 * j], k[L + 32 * j], a );
+		return a;
+	}
+	else return kda_key_sum<L, 2 * O>( s, k ) + kda_key_sum<L + O, 2 * O>( s, k );
+}
+
 // GDN::kda_rows_replay: the journal's rows of one slot applied to every linear layer's state (blockIdx.y), stepped as kda_rows_fused_kernel
-// steps them (bit-identical states): a block 16 columns of a head (blockIdx.x: head, blockIdx.z: column tile), a warp two, the tile staged
-// through shared memory
-__global__ void __launch_bounds__( 256 ) kda_rows_replay_kernel( float* __restrict__ state, size_t slot_stride, size_t layer_stride, const unsigned char* __restrict__ journal,
+// steps them (bit-identical states). Thread c holds value column c of one head (blockIdx.x) in registers, as kda_replay_kernel does, and sums
+// the column's key products in the fused kernel's order (kda_key_sum)
+__global__ void __launch_bounds__( 128 ) kda_rows_replay_kernel( float* __restrict__ state, size_t slot_stride, size_t layer_stride, const unsigned char* __restrict__ journal,
 	size_t journal_layer_stride, size_t journal_row_stride, int slot, int first_row, int nrows, int heads ) {
-	__shared__ float s_st[128 * kKdaStagePitch];
-	const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-	const int head = blockIdx.x, lin = blockIdx.y, cb = blockIdx.z * kGdnRowsCols, wc = warp * 2, ch = heads * 128;
-	float* st = state + static_cast<size_t>( slot ) * slot_stride + static_cast<size_t>( lin ) * layer_stride + static_cast<size_t>( head ) * 128 * 128 + cb;
+	__shared__ float s_g[128];
+	__shared__ float s_k[128];
+	const int head = blockIdx.x, lin = blockIdx.y, c = threadIdx.x, ch = heads * 128;
+	float* st = state + static_cast<size_t>( slot ) * slot_stride + static_cast<size_t>( lin ) * layer_stride + static_cast<size_t>( head ) * 128 * 128;
+	float s[128];
 	#pragma unroll
-	for ( int i = 0; i < 8; ++i ) {
-		const int r = ( tid >> 4 ) + 16 * i, c = tid & 15;
-		s_st[r * kKdaStagePitch + c] = st[r * 128 + c];
-	}
-	__syncthreads();
-	float s0[4], s1[4];
-	#pragma unroll
-	for ( int j = 0; j < 4; ++j ) {
-		s0[j] = s_st[( lane + 32 * j ) * kKdaStagePitch + wc];
-		s1[j] = s_st[( lane + 32 * j ) * kKdaStagePitch + wc + 1];
-	}
+	for ( int r = 0; r < 128; ++r ) s[r] = st[r * 128 + c];
 	const unsigned char* jl = journal + static_cast<size_t>( lin ) * journal_layer_stride;
 	#pragma unroll 1
 	for ( int i = 0; i < nrows; ++i ) {
 		const unsigned char* jr = jl + static_cast<size_t>( first_row + i ) * journal_row_stride;
-		const half* jk = reinterpret_cast<const half*>( jr ) + head * 128;
-		const float* jg = reinterpret_cast<const float*>( jr + static_cast<size_t>( ch ) * 4 ) + head * 128;
-		const half* jv = reinterpret_cast<const half*>( jr + static_cast<size_t>( ch ) * 2 ) + head * 128 + cb + wc;
+		s_g[c] = __expf( reinterpret_cast<const float*>( jr + static_cast<size_t>( ch ) * 4 )[head * 128 + c] );
+		s_k[c] = __half2float( reinterpret_cast<const half*>( jr )[head * 128 + c] );
+		const float v = __half2float( reinterpret_cast<const half*>( jr + static_cast<size_t>( ch ) * 2 )[head * 128 + c] );
 		const float b_val = reinterpret_cast<const float*>( jr + static_cast<size_t>( ch ) * 8 )[head];
-		float a0 = 0.0f, a1 = 0.0f, k_reg[4];
+		__syncthreads();
 		#pragma unroll
-		for ( int j = 0; j < 4; ++j ) {
-			k_reg[j] = __half2float( jk[lane + 32 * j] );
-			const float g = __expf( jg[lane + 32 * j] );
-			s0[j] = s0[j] * g;
-			s1[j] = s1[j] * g;
-			a0 = fmaf( s0[j], k_reg[j], a0 );
-			a1 = fmaf( s1[j], k_reg[j], a1 );
-		}
-		const float d0 = ( __half2float( jv[0] ) - warp_sum( a0 ) ) * b_val;
-		const float d1 = ( __half2float( jv[1] ) - warp_sum( a1 ) ) * b_val;
+		for ( int r = 0; r < 128; ++r ) s[r] = s[r] * s_g[r];
+		const float d = ( v - kda_key_sum<0, 1>( s, s_k ) ) * b_val;
 		#pragma unroll
-		for ( int j = 0; j < 4; ++j ) {
-			s0[j] = fmaf( k_reg[j], d0, s0[j] );
-			s1[j] = fmaf( k_reg[j], d1, s1[j] );
-		}
+		for ( int r = 0; r < 128; ++r ) s[r] = fmaf( s_k[r], d, s[r] );
+		__syncthreads();
 	}
 	#pragma unroll
-	for ( int j = 0; j < 4; ++j ) {
-		s_st[( lane + 32 * j ) * kKdaStagePitch + wc] = s0[j];
-		s_st[( lane + 32 * j ) * kKdaStagePitch + wc + 1] = s1[j];
-	}
-	__syncthreads();
-	#pragma unroll
-	for ( int i = 0; i < 8; ++i ) {
-		const int r = ( tid >> 4 ) + 16 * i, c = tid & 15;
-		st[r * 128 + c] = s_st[r * kKdaStagePitch + c];
-	}
+	for ( int r = 0; r < 128; ++r ) st[r * 128 + c] = s[r];
 }
 
 __global__ void project_kda_stage1_kernel(
@@ -3777,8 +3763,8 @@ void GDN::kda_rows_fused( const pod::TensorView& qkv, float* conv_history, const
 void GDN::kda_rows_replay( float* gdn_state, size_t slot_stride, size_t layer_stride, int layers, int slot, const unsigned char* journal,
 	size_t journal_layer_stride, size_t journal_row_stride, int first_row, int nrows, int num_heads, backend::stream_t stream ) {
 	if ( nrows <= 0 ) return;
-	kda_rows_replay_kernel<<<dim3( num_heads, layers, 128 / kGdnRowsCols ), 256, 0, stream>>>( gdn_state, slot_stride, layer_stride, journal, journal_layer_stride,
-		journal_row_stride, slot, first_row, nrows, num_heads );
+	kda_rows_replay_kernel<<<dim3( num_heads, layers ), 128, 0, stream>>>( gdn_state, slot_stride, layer_stride, journal, journal_layer_stride, journal_row_stride, slot,
+		first_row, nrows, num_heads );
 }
 
 void GDN::kda_replay( float* gdn_state, size_t slot_stride, size_t layer_stride, int layers, int slot, const unsigned char* journal,

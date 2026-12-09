@@ -202,6 +202,10 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
   latency-bound chain of four small projections beside the router and the experts. bench_decode 1 / 8 / 16 rows 5.89 / 8.67 / 11.55 ->
   6.00 / 8.86 / 11.71 ms. Without the shared expert at all (timing only) the forward is 0.21-0.24 ms shorter, the bound for fusing it into
   the expert kernels.
+* **DeepSeek-V4.1's decode router in one tensor-core launch** (GLM's fused sigmoid router with DSV4::route's sqrt-softplus scores, vision
+  bias and permutation; hidden 5120, 384 experts): bench_router DS=1 14.2 -> 13.2 us a layer at 1 row and 19.2 -> 15.4 at 8, but bench_decode
+  1-row decode 16.53 -> 16.86 ms and 2 to 6 rows +1.5% (8 rows level): the 120-block launch with its serial tail runs beside the shared
+  expert's side stream, which the two small kernels left room for.
 * **Decode router (softmax top-k) in one launch** (the last block of a row's k slices sums them in slice order, the last tile selects with
   one warp; routes bit-identical), also with the weight tile staged by the whole block, and a multi-row logits kernel (a block per tile and
   k slice for all rows): 14.5 -> 14.5-15.8 us a layer at 8 rows (bench_router Q4=1). The serial tail of sums and selection inside one call
