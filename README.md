@@ -57,13 +57,15 @@ Decode speed of one request through the streaming API on 4x V100-SXM2-32GB at 25
 
 | Model | Weights | Agent turns, tok/s | Math / code, tok/s |
 |---|---|---|---|
-| Qwen3.8-27B | NVFP4 | 178 (DFlash2) | 337 / 312 (DFlash2) |
-| Qwen3.8-Flash-Next | NVFP4 | 220 (MTP) | 300 / 275 (DFlash2) |
-| GLM-5.3-Flash | EXL3 3.05 bpw, Volta order | 92 (DFlash2) | 137 / 135 (DFlash2) |
-| Gemma 4 31B | EXL3 4.0 bpw | 70 (DFlash) | 157 / 104 (DFlash) |
-| Gemma 4 E4B (one GPU) | GGUF Q4_0 | 149 (MTP) | 237 / 216 (MTP) |
+| Qwen3.8-27B | NVFP4 | 183 (DFlash2) | 368 / 346 (DFlash2) |
+| Qwen3.8-Flash-Next | NVFP4 | 278 (MTP) | 444 / 415 (DFlash2) |
+| Qwen4-35B-A3B | NVFP4 | 279 (DFlash2) | 680 / 603 (DFlash2) |
+| GLM-5.3-Flash | EXL3 3.05 bpw, Volta order | 116 (DFlash2) | 174 / 173 (DFlash2) |
+| DeepSeek-V4.1-Flash | EXL3 1.68 bpw, Volta order | 112 (DFly2) | 142 / 135 (DFly2) |
+| Gemma 4 31B | EXL3 4.0 bpw | 72 (DFlash) | 163 / 147 (DFlash) |
+| Gemma 4 E4B (one GPU) | GGUF Q4_0 | 164 (MTP) | 268 / 239 (MTP) |
 
-Which speculator wins depends on the text: the checkpoint's MTP head on agent turns, which copy much of their input, and the DFlash2 drafter on math and code. Step latency, prefill, the method, and an earlier session's configurations (EXL3 and GGUF builds of the Qwen models, both GLM tile orders, DeepSeek-V4.1-Flash, MTP depths) are in [docs/PERFORMANCE.md](/docs/PERFORMANCE.md); perplexity per configuration and the EXL3 bit widths are in [docs/QUANTIZATION.md](/docs/QUANTIZATION.md).
+Which speculator wins depends on the text: on Flash-Next the checkpoint's MTP head on agent turns, which copy much of their input, and the DFlash2 drafter on math and code; on Qwen4-35B-A3B the DFlash2 drafter on all of them. Step latency, prefill, the method, and an earlier session's configurations (EXL3 and GGUF builds of the Qwen models, both GLM tile orders, DeepSeek-V4.1-Flash's earlier checkpoints, MTP depths) are in [docs/PERFORMANCE.md](/docs/PERFORMANCE.md); perplexity per configuration and the EXL3 bit widths are in [docs/QUANTIZATION.md](/docs/QUANTIZATION.md).
 
 A model's weight format largely decides its speed (NVFP4 decodes faster than EXL3 trellis at a similar size, and a smaller EXL3 quant faster than a bigger one), at the cost of perplexity.
 
