@@ -67,6 +67,8 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
 * **Queuing a Qwen4-35B-A3B DFlash2 round's next block before the round returns** (the drafter at work while the host hands the tokens on,
   taken by the next round when its slot, anchor and position match): four code prompts at C=1, 568.0 / 513.9 / 529.4 / 578.2 -> 566.9 /
   513.7 / 529.2 / 578.3 tok/s, the same text.
+* **Replaying a Qwen4-35B-A3B round's GDN journal on its own stream, beside the next round's draft** (the replay, 57 us a round, joined
+  by whatever reads the recurrent state next): four code prompts at C=1, two servers an arm, +0.07 to +0.09%.
 
 ## MoE kernels
 

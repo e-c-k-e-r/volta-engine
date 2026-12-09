@@ -120,6 +120,44 @@ int main() {
 		CUDA_CHECK( cudaMemcpy( h_gpu_argmax.data(), d_argmax_out, count * sizeof( int ), cudaMemcpyDeviceToHost ) );
 		for ( int b = 0; b < count; ++b ) ENGINE_ASSERT( h_gpu_argmax[b] == expected_argmax[b], "Batched argmax tie is not the lowest index" );
 	}
+	// Random rows of few distinct values (many ties at the maximum) against the host: a vocabulary shard's real width that is not a multiple of
+	// 8, a row stride of 16-byte rows and one that is not (the split kernel's two load paths), the range form's offset and value
+	{
+		uint32_t rng = 12345u;
+		auto next = [&]() { rng = rng * 1664525u + 1013904223u; return rng >> 8; };
+		float* d_val = static_cast<float*>( engine::core::arena_alloc( arena, 8 * sizeof( float ) ) );
+		for ( int stride : { 62080, 62077 } ) {
+			const int columns = 62077, count = 8, offset = 3 * 62077;
+			std::vector<half> h_logits( static_cast<size_t>( count ) * stride, float_to_half( 100.0f ) );   // the pad past `columns` would win
+			std::vector<int> want( count );
+			std::vector<float> want_v( count );
+			for ( int b = 0; b < count; ++b ) {
+				float best = -1e30f;
+				int bi = -1;
+				for ( int v = 0; v < columns; ++v ) {
+					const float x = ( b == 5 ) ? -65000.0f + static_cast<float>( next() % 3 ) : static_cast<float>( next() % 61 ) * 0.25f - 7.0f;
+					h_logits[static_cast<size_t>( b ) * stride + v] = float_to_half( x );
+					const float xr = half_to_float( h_logits[static_cast<size_t>( b ) * stride + v] );
+					if ( xr > best ) { best = xr; bi = v; }
+				}
+				want[b] = bi + offset;
+				want_v[b] = best;
+			}
+			int shape[2] = { count, stride };
+			pod::TensorView t = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, shape, 2 );
+			CUDA_CHECK( cudaMemcpyAsync( t.data, h_logits.data(), h_logits.size() * sizeof( half ), cudaMemcpyHostToDevice, stream ) );
+			engine::modules::Elementwise::batched_argmax_range( t, d_argmax_out, d_val, columns, count, offset, stream );
+			CUDA_CHECK( cudaStreamSynchronize( stream ) );
+			std::vector<int> got( count );
+			std::vector<float> got_v( count );
+			CUDA_CHECK( cudaMemcpy( got.data(), d_argmax_out, count * sizeof( int ), cudaMemcpyDeviceToHost ) );
+			CUDA_CHECK( cudaMemcpy( got_v.data(), d_val, count * sizeof( float ), cudaMemcpyDeviceToHost ) );
+			for ( int b = 0; b < count; ++b ) {
+				if ( got[b] != want[b] || got_v[b] != want_v[b] ) std::printf( "    stride %d, row %d: %d %g vs host %d %g\n", stride, b, got[b], got_v[b], want[b], want_v[b] );
+				ENGINE_ASSERT( got[b] == want[b] && got_v[b] == want_v[b], "batched_argmax_range: random rows differ from the host" );
+			}
+		}
+	}
 	std::printf( "    -> Elementwise::argmax and batched_argmax PASS.\n" );
 
 	CUDA_CHECK( cudaStreamDestroy( stream ) );

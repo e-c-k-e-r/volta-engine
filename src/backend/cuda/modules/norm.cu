@@ -1,7 +1,9 @@
 #include "engine/modules/norm.h"
 #include "engine/backend/cuda/reduce.cuh"
+#include "engine/core/scratch.h"
 #include <cuda_fp16.h>
 #include <cmath>
+#include <cstdint>
 
 namespace engine::modules {
 
@@ -206,6 +208,95 @@ __global__ void batched_argmax_kernel(
 	}
 }
 
+// Split argmax: a row's columns in spans of kArgmaxSpan, a block a span (16-byte loads, all of a thread's issued before its compares), each
+// block's winner to part_v / part_i; batched_argmax_merge_kernel then takes a row's winners in span order. The comparisons are the one-block
+// kernel's (a value above -1e30 wins over the running max, ties go to the smaller index), so the index is the same as its.
+constexpr int kArgmaxThreads = 256, kArgmaxVec = 8, kArgmaxLoads = 2, kArgmaxSpan = kArgmaxThreads * kArgmaxVec * kArgmaxLoads;
+
+__global__ __launch_bounds__( kArgmaxThreads ) void batched_argmax_split_kernel( const half* __restrict__ logits, int numel, int row_stride, bool vec,
+	float* __restrict__ part_v, int* __restrict__ part_i ) {
+	const int split = blockIdx.x, row = blockIdx.y, splits = gridDim.x, tid = threadIdx.x;
+	const half* x = logits + static_cast<size_t>( row ) * row_stride;
+	const int c0 = split * kArgmaxSpan;
+	float max_val = -1e30f;
+	int max_idx = -1;
+	if ( vec ) {
+		uint4 raw[kArgmaxLoads];
+		#pragma unroll
+		for ( int l = 0; l < kArgmaxLoads; ++l ) {
+			const int c = c0 + ( l * kArgmaxThreads + tid ) * kArgmaxVec;
+			raw[l] = c + kArgmaxVec <= numel ? __ldg( reinterpret_cast<const uint4*>( x + c ) ) : make_uint4( 0, 0, 0, 0 );
+		}
+		#pragma unroll
+		for ( int l = 0; l < kArgmaxLoads; ++l ) {
+			const int c = c0 + ( l * kArgmaxThreads + tid ) * kArgmaxVec;
+			if ( c + kArgmaxVec <= numel ) {
+				const half* h = reinterpret_cast<const half*>( &raw[l] );
+				#pragma unroll
+				for ( int i = 0; i < kArgmaxVec; ++i ) {
+					const float v = __half2float( h[i] );
+					if ( v > max_val ) { max_val = v; max_idx = c + i; }
+				}
+			}
+			else {
+				for ( int i = 0; c + i < numel && i < kArgmaxVec; ++i ) {   // the row's last, partial vector
+					const float v = __half2float( x[c + i] );
+					if ( v > max_val ) { max_val = v; max_idx = c + i; }
+				}
+			}
+		}
+	}
+	else {
+		const int c1 = min( c0 + kArgmaxSpan, numel );
+		for ( int c = c0 + tid; c < c1; c += kArgmaxThreads ) {
+			const float v = __half2float( x[c] );
+			if ( v > max_val ) { max_val = v; max_idx = c; }
+		}
+	}
+	if ( block_argmax( max_val, max_idx ) ) {
+		part_v[row * splits + split] = max_val;
+		part_i[row * splits + split] = max_idx;
+	}
+}
+
+__global__ __launch_bounds__( 32 ) void batched_argmax_merge_kernel( const float* __restrict__ part_v, const int* __restrict__ part_i, int splits,
+	int* __restrict__ out_idx, float* __restrict__ out_val, int index_offset ) {
+	const int row = blockIdx.x, lane = threadIdx.x;
+	float max_val = -1e30f;
+	int max_idx = -1;
+	for ( int s = lane; s < splits; s += 32 ) {
+		const float v = part_v[row * splits + s];
+		const int i = part_i[row * splits + s];
+		if ( argmax_better( v, i, max_val, max_idx ) ) { max_val = v; max_idx = i; }
+	}
+	#pragma unroll
+	for ( int mask = 16; mask > 0; mask >>= 1 ) {
+		const float ov = __shfl_xor_sync( 0xffffffff, max_val, mask );
+		const int oi = __shfl_xor_sync( 0xffffffff, max_idx, mask );
+		if ( argmax_better( ov, oi, max_val, max_idx ) ) { max_val = ov; max_idx = oi; }
+	}
+	if ( lane == 0 ) {
+		out_idx[row] = max_idx < 0 ? -1 : max_idx + index_offset;
+		if ( out_val ) out_val[row] = max_val;
+	}
+}
+
+// The argmax of each row's first `numel` columns: one block a row while that is enough blocks, else the split kernels
+void launch_batched_argmax( const half* logits, int* out_idx, float* out_val, int numel, int batch_size, int index_offset, int row_stride,
+	cudaStream_t stream ) {
+	const int splits = ( numel + kArgmaxSpan - 1 ) / kArgmaxSpan;
+	if ( splits <= 1 ) {
+		batched_argmax_kernel<<<dim3( batch_size ), dim3( 512 ), 0, stream>>>( logits, out_idx, out_val, numel, batch_size, index_offset, row_stride );
+		return;
+	}
+	const size_t n = static_cast<size_t>( batch_size ) * splits;
+	float* const part_v = static_cast<float*>( engine::core::scratch( "argmax.part_v", n * sizeof( float ) ) );
+	int* const part_i = static_cast<int*>( engine::core::scratch( "argmax.part_i", n * sizeof( int ) ) );
+	const bool vec = reinterpret_cast<uintptr_t>( logits ) % 16 == 0 && row_stride % kArgmaxVec == 0;
+	batched_argmax_split_kernel<<<dim3( splits, batch_size ), kArgmaxThreads, 0, stream>>>( logits, numel, row_stride, vec, part_v, part_i );
+	batched_argmax_merge_kernel<<<dim3( batch_size ), 32, 0, stream>>>( part_v, part_i, splits, out_idx, out_val, index_offset );
+}
+
 #if defined(USE_ROCM)
 #include "../../../kernels/rocm/rms_norm_vec.cuh"
 #endif
@@ -398,15 +489,7 @@ void Elementwise::batched_argmax(
 	int batch_size,
 	cudaStream_t stream
 ) {
-	batched_argmax_kernel<<<dim3( batch_size ), dim3( 512 ), 0, stream>>>(
-		logits.ptr<const half>(),
-		d_out_idx,
-		nullptr,
-		numel,
-		batch_size,
-		0,
-		logits.shape[1]
-	);
+	launch_batched_argmax( logits.ptr<const half>(), d_out_idx, nullptr, numel, batch_size, 0, logits.shape[1], stream );
 }
 
 void Elementwise::batched_argmax_range(
@@ -422,15 +505,7 @@ void Elementwise::batched_argmax_range(
 	// real negative logits, so the scan stops at the real width and the index is offset to the shard's
 	// slice of the global vocabulary.
 	ENGINE_ASSERT( columns > 0 && columns <= logits.shape[1], "batched_argmax_range: columns outside the row" );
-	batched_argmax_kernel<<<dim3( batch_size ), dim3( 512 ), 0, stream>>>(
-		logits.ptr<const half>(),
-		d_out_idx,
-		d_out_val,
-		columns,
-		batch_size,
-		index_offset,
-		logits.shape[1]
-	);
+	launch_batched_argmax( logits.ptr<const half>(), d_out_idx, d_out_val, columns, batch_size, index_offset, logits.shape[1], stream );
 }
 
 } // namespace engine::modules
