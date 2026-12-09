@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include "engine/backend/types.h"
 #include "engine/core/batch.h"
 
@@ -27,6 +29,25 @@ struct PLE {
 
 	// ring[slot][pos % RING] = normed[row], for every row (of rows taking one entry, the last)
 	static void ring_update( const backend::half_t* normed, backend::half_t* ring, const pod::BatchRows* d_rows, int rows, int channels, backend::stream_t stream );
+
+	// The n-gram rows gathered on the device (CUDA) from an FP8 table in pinned host memory: the hash parameters and shard addresses in device memory
+	struct GatherTable {
+		const uint8_t* const* shards;   // shard s's first row (pinned host memory the devices read at the same address)
+		const long long* mult;          // [ngram]
+		const long long* sizes;         // [heads]
+		const long long* offsets;       // [heads]
+		const float* lut;               // [256] E4M3 byte values
+		long long rows_per_shard;
+		int ngram, heads_per_ngram, heads, row_dim, eos;
+		float scale;
+	};
+	// The slots' token histories: hist[slot * stride + pos] = the row's token, every row of d_rows (history) or rows pos0 .. of one slot (history_span)
+	static void history( const int* tokens, const pod::BatchRows* d_rows, int rows, int* hist, size_t stride, backend::stream_t stream );
+	static void history_span( const int* tokens, int slot, int pos0, int rows, int* hist, size_t stride, backend::stream_t stream );
+	// out [rows, heads * row_dim] fp16: every row's n-gram embedding rows as loader::NgramTable decodes them (a token past an eos is the eos id).
+	// tokens (the rows' ids, each slot's rows consecutive positions in row order): the block's own tokens come from them and the rows' tokens are
+	// written to the histories; nullptr: every token from the histories (written before)
+	static void gather( const GatherTable& t, const pod::BatchRows* d_rows, int rows, const int* tokens, int* hist, size_t stride, backend::half_t* out, backend::stream_t stream );
 };
 
 } // namespace engine::modules

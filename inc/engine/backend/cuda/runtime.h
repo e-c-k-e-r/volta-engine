@@ -75,6 +75,15 @@ inline void* host_alloc_pinned( size_t bytes, Pin mode ) {
 	return cudaHostAlloc( &p, bytes, flags ) == cudaSuccess ? p : nullptr;
 }
 inline void host_free_pinned( void* p ) { (void) cudaFreeHost( p ); }
+// Pins an existing host range (a read-only file mapping too) for every device, which then reads it at the same address; false when the driver refuses
+inline bool host_register_readonly( const void* p, size_t bytes ) {
+#if defined(USE_ROCM)
+	(void) p; (void) bytes;
+	return false;
+#else
+	return cudaHostRegister( const_cast<void*>( p ), bytes, cudaHostRegisterPortable | cudaHostRegisterMapped | cudaHostRegisterReadOnly ) == cudaSuccess;
+#endif
+}
 
 // Last launch error (kernel launches are asynchronous; this reports configuration failures)
 inline bool last_error_ok() { return cudaGetLastError() == cudaSuccess; }

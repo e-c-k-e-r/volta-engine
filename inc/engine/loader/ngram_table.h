@@ -1,7 +1,10 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace engine::loader {
@@ -39,8 +42,23 @@ public:
 	// Asks the kernel to read the pages of a row (asynchronous readahead): a lookup that requests all its rows first and decodes them after
 	// waits for the reads together instead of one fault after another
 	void prefetch_row( uint64_t uid ) const;
+	// Reads every row's pages into memory and maps them, on a thread of its own (the call returns at once): a forward's lookups then never
+	// wait on the disk. The pages stay in the page cache, which the host reclaims when it needs the memory. `pin`, when given, is then called
+	// on every range of rows (whole pages; false: it could not pin it), and pinned() turns true once every range is
+	void make_resident( std::function<bool( const void*, size_t )> pin = {} ) const;
+	bool pinned() const { return pinned_.load( std::memory_order_acquire ); }
+	// The FP8 rows (a device gather reads them): shard s's first row, the rows of a shard, the hash parameters, the table's one scale
+	bool fp8() const { return fp8_; }
+	const std::vector<const uint8_t*>& fp8_shards() const { return shards8_; }
+	int64_t rows_per_shard() const { return rows_per_shard_; }
+	const std::vector<int64_t>& multipliers() const { return multipliers_; }
+	const std::vector<int64_t>& head_sizes() const { return head_sizes_; }
+	const std::vector<int64_t>& head_offsets() const { return head_offsets_; }
+	float fp8_scale() const { return fp8_scale_; }
 
 private:
+	mutable std::atomic<bool> pinned_{ false };
+	std::vector<std::pair<const char*, size_t>> row_spans() const;   // the byte ranges of the rows (a range a shard)
 	void* base_ = nullptr;
 	size_t map_bytes_ = 0;
 	int fd_ = -1;

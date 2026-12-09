@@ -105,7 +105,66 @@ __global__ void ple_ring_kernel( const half* __restrict__ normed, half* __restri
 	ring[( static_cast<size_t>( rows->slot[r] ) * PLE::RING + ( rows->pos[r] % PLE::RING ) ) * channels + c] = normed[static_cast<size_t>( r ) * channels + c];
 }
 
+__global__ void ple_history_kernel( const int* __restrict__ tok, const pod::BatchRows* __restrict__ rows, int n, int* __restrict__ hist, size_t stride ) {
+	const int r = blockIdx.x * blockDim.x + threadIdx.x;
+	if ( r < n ) hist[static_cast<size_t>( rows->slot[r] ) * stride + rows->pos[r]] = tok[r];
+}
+
+__global__ void ple_history_span_kernel( const int* __restrict__ tok, int slot, int pos0, int n, int* __restrict__ hist, size_t stride ) {
+	const int r = blockIdx.x * blockDim.x + threadIdx.x;
+	if ( r < n ) hist[static_cast<size_t>( slot ) * stride + pos0 + r] = tok[r];
+}
+
+// A warp a (row, head): the head's n-gram hashed to its row id (loader::NgramTable::row_ids), then the row's FP8 bytes read from the pinned table, a
+// word a lane (one 128-byte line a warp), decoded as NgramTable::decode_row (the byte's value times the table's scale, rounded to fp16). With the
+// rows' tokens (tok), a token of the same block comes from tok (the slot's rows are consecutive positions in row order) and the row's own token is
+// written to the history; without, every token comes from the history
+__global__ void ple_gather_kernel( PLE::GatherTable t, const pod::BatchRows* __restrict__ rows, const int* __restrict__ tok, int* hist, size_t stride, half* __restrict__ out ) {
+	const int r = blockIdx.x, h = threadIdx.x >> 5, lane = threadIdx.x & 31;
+	const int slot = rows->slot[r], pos = rows->pos[r];
+	int* H = hist + static_cast<size_t>( slot ) * stride;
+	auto token = [&]( int s ) {   // the token at pos - s (s <= pos)
+		const int j = r - s;
+		if ( tok != nullptr && j >= 0 && rows->slot[j] == slot && rows->pos[j] == pos - s ) return tok[j];
+		return H[pos - s];
+	};
+	if ( tok != nullptr && threadIdx.x == 0 ) H[pos] = tok[r];   // for later forwards: this one's rows read their block's tokens from tok
+	if ( h >= t.heads ) return;
+	// the n-gram of this head: the token at pos and the n - 1 before it, each the eos id from the first eos back (or before position 0) on
+	const int n = 2 + h / t.heads_per_ngram;
+	long long mixed = static_cast<long long>( token( 0 ) ) * t.mult[0];
+	bool cut = false;
+	for ( int s = 1; s < n; ++s ) {
+		const int tk = !cut && pos - s >= 0 ? token( s ) : t.eos;
+		cut = cut || tk == t.eos;
+		mixed ^= static_cast<long long>( tk ) * t.mult[s];
+	}
+	long long rr = mixed % t.sizes[h];
+	if ( rr < 0 ) rr += t.sizes[h];
+	const long long uid = rr + t.offsets[h];
+	const long long shard = uid / t.rows_per_shard, local = uid - shard * t.rows_per_shard;
+	const uint32_t* row = reinterpret_cast<const uint32_t*>( t.shards[shard] + local * t.row_dim );
+	half2* o = reinterpret_cast<half2*>( out + ( static_cast<size_t>( r ) * t.heads + h ) * t.row_dim );
+	for ( int w = lane; w < t.row_dim / 4; w += 32 ) {
+		const uint32_t v = row[w];
+		o[2 * w] = __halves2half2( __float2half_rn( t.lut[v & 255u] * t.scale ), __float2half_rn( t.lut[( v >> 8 ) & 255u] * t.scale ) );
+		o[2 * w + 1] = __halves2half2( __float2half_rn( t.lut[( v >> 16 ) & 255u] * t.scale ), __float2half_rn( t.lut[v >> 24] * t.scale ) );
+	}
+}
+
 } // namespace
+
+void PLE::history( const int* tokens, const pod::BatchRows* d_rows, int rows, int* hist, size_t stride, backend::stream_t stream ) {
+	ple_history_kernel<<<( rows + 255 ) / 256, 256, 0, stream>>>( tokens, d_rows, rows, hist, stride );
+}
+
+void PLE::history_span( const int* tokens, int slot, int pos0, int rows, int* hist, size_t stride, backend::stream_t stream ) {
+	ple_history_span_kernel<<<( rows + 255 ) / 256, 256, 0, stream>>>( tokens, slot, pos0, rows, hist, stride );
+}
+
+void PLE::gather( const GatherTable& t, const pod::BatchRows* d_rows, int rows, const int* tokens, int* hist, size_t stride, backend::half_t* out, backend::stream_t stream ) {
+	ple_gather_kernel<<<rows, t.heads * 32, 0, stream>>>( t, d_rows, tokens, hist, stride, reinterpret_cast<half*>( out ) );
+}
 
 void PLE::gate_and_norm( const backend::half_t* key, const backend::half_t* value, const float* streams,
 	const backend::half_t* nk, const backend::half_t* nq, const backend::half_t* nc, float* gated, backend::half_t* normed,

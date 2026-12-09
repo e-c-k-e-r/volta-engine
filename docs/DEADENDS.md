@@ -64,6 +64,9 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
 * **Qwen4-35B-A3B's DFlash2 drafter in NVFP4, rounded to nearest at load** (`draft_nvfp4`): code prompt C=1 / 2 / 4 / 8 418.8 / 628.1 /
   692.7 / 847.4 -> 427.7 / 618.6 / 732.1 / 853.2 tok/s, 8K-token prompt C=1 227.0 -> 229.5, a prose prompt C=1 201.2 -> 190.9. The
   projections run ~half as long, but acceptance drops where the drafter is least sure (prose); off by default.
+* **Queuing a Qwen4-35B-A3B DFlash2 round's next block before the round returns** (the drafter at work while the host hands the tokens on,
+  taken by the next round when its slot, anchor and position match): four code prompts at C=1, 568.0 / 513.9 / 529.4 / 578.2 -> 566.9 /
+  513.7 / 529.2 / 578.3 tok/s, the same text.
 
 ## MoE kernels
 

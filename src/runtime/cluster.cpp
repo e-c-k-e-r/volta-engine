@@ -1158,7 +1158,9 @@ int ModelCluster::verify_rows() const {
 }
 
 void ModelCluster::commit_spec_rows( int slot, int first_row, int last_row ) {
-	for ( int d = 0; d < tp_; ++d ) models_[d]->commit_spec_rows( slot, first_row, last_row, streams_[d] );
+	pool_.run( [&]( int d ) {
+		models_[d]->commit_spec_rows( slot, first_row, last_row, streams_[d] );
+	} );
 }
 
 void ModelCluster::commit_spec_row( int slot, int row ) {

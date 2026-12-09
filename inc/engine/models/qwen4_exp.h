@@ -15,6 +15,7 @@
 #include "engine/loader/ngram_table.h"
 #include "engine/loader/loop_adapter.h"
 #include "engine/modules/loop.h"
+#include "engine/modules/ple.h"
 #include "engine/models/qwen3_vision.h"
 #include "engine/runtime/kv_cache.h"
 #include "engine/backend/types.h"
@@ -120,6 +121,9 @@ public:
 	bool load_weights( const char* model_dir, backend::stream_t stream = nullptr ) override;
 
 	void embed_tokens( const int* token_ids, int count, backend::stream_t stream = nullptr ) override;
+	// Device ids (a speculation round's draft block): once the n-gram rows are gathered on the device (the table pinned)
+	bool embeds_device_tokens() const override;
+	void embed_tokens_device( const int* d_tokens, int src_dev, int count, backend::stream_t stream = nullptr ) override;
 	void forward( const pod::BatchRows& rows, backend::stream_t stream = nullptr ) override;
 	// Prefill window (prefill_window): consecutive chunks of one slot layer by layer, the routed experts of a layer once over all their rows
 	int window_chunks() const override { return window_; }
@@ -371,7 +375,15 @@ private:
 	backend::half_t* ple_normed_ = nullptr;   // [R, hc * hidden]
 	backend::half_t* ple_ring_ = nullptr;     // [slots, RING, hc * hidden]
 	std::vector<int> host_tokens_;            // the ids of the last embed_tokens
-	std::vector<std::vector<int>> hist_tok_, hist_seg_;   // per slot: token at each position, start of its eos segment
+	std::vector<std::vector<int>> hist_tok_;   // per slot: token at each position (the host lookup's n-grams)
+	// The device lookup (CUDA, FP8 table pinned for the devices): from the forward after the one the pinned table was first seen in, on every rank,
+	// every forward's rows are gathered on the device and its tokens kept in d_hist_ [slot, max_seq] (seeded from hist_tok_ at the switch)
+	int* d_hist_ = nullptr;
+	engine::modules::PLE::GatherTable ple_gt_{};
+	bool ple_gt_ok_ = false;
+	bool ple_seeded_ = false;   // d_hist_ holds the histories (the device lookup has started)
+	long long fwd_seq_ = 0;     // forwards so far (every rank runs the same sequence)
+	bool ple_device();          // this forward gathers the rows on the device (once per forward, at its start)
 	// MoE buffers
 	int* topk_idx_ = nullptr;                 // [R, top_k]
 	backend::half_t* topk_w_ = nullptr;

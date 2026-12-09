@@ -56,7 +56,8 @@ per-head matrices stored transposed, a patch embedding stored as a conv kernel, 
 * Norms, embeddings and other small tensors (F32, F16, BF16) are dequantized once at load. Routed experts (Flash-Next, GLM, DeepSeek) keep their blocks: route by
   route in decode and verify blocks, prefill chunks of more than 64 rows on tensor-core tiles that decode each expert's weights once per pass, and on CUDA they take
   part in the expert tier; on CPU and Vulkan they run expert by expert, all resident.
-* Flash-Next's n-gram table stays memory-mapped and is decoded row by row on the host; so are DeepSeek-V4.1's Engram rows (IQ4_NL blocks).
+* Flash-Next's n-gram table stays memory-mapped and is decoded row by row on the host (Qwen4-35B-A3B's FP8 table is pinned and gathered on the GPUs);
+  so are DeepSeek-V4.1's Engram rows (IQ4_NL blocks).
 * The 27B's MTP head is read from its GGUF file; the MTP blocks of Flash-Next and GLM are not read (Flash-Next with `speculator=mtp` takes its head from an NVFP4
   checkpoint, `mtp_head_dir`).
 * The backends round the activations differently (llama.cpp's CUDA kernels to q8_1, its CPU kernels to q8_K, the Vulkan shaders not at all but for Q4_0 and Q8_0 weights at up to 8 rows, to q8_1), so cross-backend

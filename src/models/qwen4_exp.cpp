@@ -18,6 +18,10 @@
 #include "engine/modules/embedding.h"
 #include "engine/modules/swiglu.h"
 #include "engine/modules/ple.h"
+#include "engine/quant/fp4_fp8.h"
+#include <atomic>
+#include <functional>
+#include <limits>
 #include "engine/modules/qsa.h"
 #include "engine/modules/dsa.h"
 #include "engine/modules/attention.h"
@@ -196,6 +200,11 @@ engine::loader::NgramTable& ngram_table() {
 	static engine::loader::NgramTable table;
 	return table;
 }
+
+constexpr int kPleEos = 248044;   // text_config eos_token_id: n-grams never span it
+
+// The first forward index whose n-gram rows every rank gathers on the device (set by the first rank to see the table pinned, one forward ahead)
+std::atomic<long long> g_ple_device_from{ std::numeric_limits<long long>::max() };
 
 } // namespace
 
@@ -454,7 +463,10 @@ bool Qwen4ExpPipeline::init( int device_id, pod::MemoryArena& arena, engine::com
 		ple_ring_ = static_cast<backend::half_t*>( engine::core::arena_alloc( arena, ring_bytes ) );
 		backend::memset_sync( ple_ring_, 0, ring_bytes );
 		hist_tok_.assign( S, std::vector<int>( config_.max_seq, 0 ) );
-		hist_seg_.assign( S, std::vector<int>( config_.max_seq, 0 ) );
+#if ENGINE_BACKEND_CUDA
+		d_hist_ = static_cast<int*>( engine::core::arena_alloc( arena, static_cast<size_t>( S ) * config_.max_seq * sizeof( int ) ) );
+		backend::memset_sync( d_hist_, 0, static_cast<size_t>( S ) * config_.max_seq * sizeof( int ) );
+#endif
 	}
 	// MoE: router outputs, the dispatch / expert scratch for this rank's experts, and the shared expert's buffers. expert_shard=1: the NVFP4 routed
 	// experts and the shared expert cut over the ranks, a 128-wide slice of every expert's intermediate width a rank (resident experts, no CPU
@@ -741,8 +753,52 @@ bool Qwen4ExpPipeline::load_weights( const char* model_dir, backend::stream_t st
 				table_ok = table_repo.open( model_dir ) &&
 					( table_repo.find( ( ple + ".ngram_table" ).c_str() ) ? ngram_table().open_gguf( table_repo, ple + ".ngram_table" ) : ngram_table().open_fp8( table_repo, ple + ".ple_embedding" ) );
 			}
+			if ( table_ok && runtime::options().ngram_resident ) {
+				std::function<bool( const void*, size_t )> pin;
+#if ENGINE_BACKEND_CUDA
+				// An FP8 table of at most a quarter of the host's memory (Qwen4-35B-A3B's 20.5 GB) is pinned, and the devices gather its rows
+				const auto& t = ngram_table();
+				size_t bytes = 0;
+				for ( size_t s = 0; s < t.fp8_shards().size(); ++s ) bytes += static_cast<size_t>( t.rows_per_shard() ) * t.row_dim();
+				const size_t host = static_cast<size_t>( sysconf( _SC_PHYS_PAGES ) ) * static_cast<size_t>( sysconf( _SC_PAGESIZE ) );
+				if ( t.fp8() && bytes > 0 && bytes <= host / 4 ) pin = []( const void* p, size_t n ) {
+					backend::set_device( 0 );
+					return backend::host_register_readonly( p, n );
+				};
+#endif
+				ngram_table().make_resident( std::move( pin ) );
+			}
 		} );
 		if ( !table_ok ) { LOG_ERROR( "[RANK %d] the n-gram table failed to open\n", rank_ ); ++missing; }
+#if ENGINE_BACKEND_CUDA
+		// This rank's copy of the device gather's parameters (an FP8 table whose rows are word-aligned, ngram up to 8)
+		const auto& t = ngram_table();
+		bool aligned = true;
+		for ( const uint8_t* s : t.fp8_shards() ) aligned = aligned && ( reinterpret_cast<uintptr_t>( s ) & 3 ) == 0;
+		if ( table_ok && runtime::options().ngram_resident && t.fp8() && aligned && t.row_dim() % 4 == 0 && t.ngram_size() <= 8 && d_hist_ != nullptr ) {
+			const int heads = t.num_heads(), ng = t.ngram_size(), nshards = static_cast<int>( t.fp8_shards().size() );
+			auto upload = [&]( const void* src, size_t n ) {
+				void* d = engine::core::arena_alloc( *arena_, n );
+				backend::memcpy_sync( d, src, n, backend::Copy::H2D );
+				return d;
+			};
+			std::vector<float> lut( 256 );
+			for ( int b = 0; b < 256; ++b ) lut[b] = quant::e4m3_to_float( static_cast<unsigned>( b ) );
+			ple_gt_.shards = static_cast<const uint8_t* const*>( upload( t.fp8_shards().data(), nshards * sizeof( const uint8_t* ) ) );
+			ple_gt_.mult = static_cast<const long long*>( upload( t.multipliers().data(), ng * sizeof( long long ) ) );
+			ple_gt_.sizes = static_cast<const long long*>( upload( t.head_sizes().data(), heads * sizeof( long long ) ) );
+			ple_gt_.offsets = static_cast<const long long*>( upload( t.head_offsets().data(), heads * sizeof( long long ) ) );
+			ple_gt_.lut = static_cast<const float*>( upload( lut.data(), lut.size() * sizeof( float ) ) );
+			ple_gt_.rows_per_shard = t.rows_per_shard();
+			ple_gt_.ngram = ng;
+			ple_gt_.heads_per_ngram = t.heads_per_ngram();
+			ple_gt_.heads = heads;
+			ple_gt_.row_dim = t.row_dim();
+			ple_gt_.eos = kPleEos;
+			ple_gt_.scale = t.fp8_scale();
+			ple_gt_ok_ = heads * t.row_dim() == config_.ple_embed_dim && heads <= 32;
+		}
+#endif
 	}
 	// One decoder block (a trunk layer or the MTP head's): gated residual sites, attention or GDN, MoE
 	auto load_block = [&]( Qwen4ExpLayerWeights& lw, const char* pre ) {
@@ -1049,6 +1105,38 @@ void Qwen4ExpPipeline::embed_tokens( const int* token_ids, int count, backend::s
 	engine::modules::Embedding::forward( embed_table_, d_token_ids_, count, embed_rows_, stream );
 }
 
+bool Qwen4ExpPipeline::embeds_device_tokens() const {
+	return ple_gt_ok_ && fwd_seq_ >= g_ple_device_from.load( std::memory_order_acquire );
+}
+
+void Qwen4ExpPipeline::embed_tokens_device( const int* d_tokens, int src_dev, int count, backend::stream_t stream ) {
+	ENGINE_ASSERT( count >= 1 && count <= pod::MAX_ROWS && embeds_device_tokens(), "Qwen4ExpPipeline::embed_tokens_device: count out of range, or the n-gram rows are looked up on the host" );
+	backend::set_device( rank_ );
+	backend::peer_copy_async( d_token_ids_, rank_, d_tokens, src_dev, count * sizeof( int ), stream );
+	set_rows( count );
+	engine::modules::Embedding::forward( embed_table_, d_token_ids_, count, embed_rows_, stream );
+}
+
+bool Qwen4ExpPipeline::ple_device() {
+	const long long k = fwd_seq_++;
+	if ( !ple_gt_ok_ ) return false;
+	// The first rank to see the table pinned moves every rank to the device from the next forward: the ranks run a forward together, so all of
+	// them have seen the switch before any starts it (the host lookup's barriers need every rank on one path)
+	if ( ngram_table().pinned() ) {
+		long long cur = g_ple_device_from.load( std::memory_order_acquire );
+		while ( k + 1 < cur && !g_ple_device_from.compare_exchange_weak( cur, k + 1, std::memory_order_acq_rel ) ) {}
+	}
+	if ( k < g_ple_device_from.load( std::memory_order_acquire ) ) return false;
+	if ( !ple_seeded_ ) {   // the host histories so far, then every forward's tokens on the device
+		backend::set_device( rank_ );
+		for ( int s = 0; s < config_.max_slots; ++s )
+			backend::memcpy_sync( d_hist_ + static_cast<size_t>( s ) * config_.max_seq, hist_tok_[s].data(), static_cast<size_t>( config_.max_seq ) * sizeof( int ), backend::Copy::H2D );
+		ple_seeded_ = true;
+		if ( rank_ == 0 ) LOG_INFO( "[qwen4_exp] the n-gram rows are gathered on the devices from forward %lld\n", k );
+	}
+	return true;
+}
+
 namespace {
 
 // ple_log: rank 0's time in ple_prepare per row-count class (decode 1 row, verify blocks 2..MAX_BATCH, prefill chunks), against the time between forwards
@@ -1116,10 +1204,24 @@ void Qwen4ExpPipeline::forward( const pod::BatchRows& rows, backend::stream_t st
 	qsa_wide_ = false;
 	if ( qsa_wide_scratch_ != nullptr && m <= pod::MAX_BATCH )
 		for ( int r = 0; r < m; ++r ) qsa_wide_ = qsa_wide_ || rows.pos[r] + 1 > runtime::options().qsa_wide;
-	// Prefill rows decode the n-gram embeddings on the host while the GPU runs the layers before the PLE layer (forward_body); decode rows
-	// (replayed graph) have them ready up front
-	ple_rows_ = seq_rows( m ) ? &rows : nullptr;
-	if ( !ple_rows_ ) ple_prepare( rows, m, stream );
+	// The n-gram rows: gathered on the device (the table pinned), or decoded on the host, prefill rows while the GPU runs the layers before the PLE
+	// layer (forward_body); decode rows (replayed graph) have them ready up front
+	const bool ple_dev = ple_device();
+	ple_rows_ = !ple_dev && seq_rows( m ) ? &rows : nullptr;
+	if ( ple_dev ) {
+#if ENGINE_BACKEND_CUDA
+		// a slot's rows at consecutive positions in row order read the block's own tokens straight from the ids (one launch)
+		bool runs = true;
+		for ( int r = 1; r < m && runs; ++r ) {
+			const bool same = rows.slot[r] == rows.slot[r - 1];
+			runs = same ? rows.pos[r] == rows.pos[r - 1] + 1 : true;
+			for ( int q = 0; q + 1 < r && runs && !same; ++q ) runs = rows.slot[q] != rows.slot[r];
+		}
+		if ( !runs ) engine::modules::PLE::history( d_token_ids_, d_rows_, m, d_hist_, config_.max_seq, stream );
+		engine::modules::PLE::gather( ple_gt_, d_rows_, m, runs ? d_token_ids_ : nullptr, d_hist_, config_.max_seq, ple_emb_.ptr<backend::half_t>(), stream );
+#endif
+	}
+	else if ( !ple_rows_ ) ple_prepare( rows, m, stream );
 	// Decode-sized forwards replay a per-row-count graph (the body reads slots, positions and the n-gram rows from device memory)
 	if ( steer_.capturing() ) forward_body( m, stream );   // a probe: the capture list is host state a graph would freeze
 	else graphs_.run( m, stream, [&]( backend::stream_t s ) { forward_body( m, s ); }, ( attn_tc_ ? 1 : 0 ) | ( qsa_wide_ ? 2 : 0 ), per_row_ );   // the attention path differs for rows of one slot, the QSA selection past qsa_wide; verify blocks past MAX_BATCH replay too
@@ -1728,15 +1830,9 @@ PleHostShare& ple_share() {
 void Qwen4ExpPipeline::ple_decode( const pod::BatchRows& rows, int m, backend::half_t* dst ) {
 	auto& table = ngram_table();
 	ENGINE_ASSERT( table.is_open() && static_cast<int>( host_tokens_.size() ) >= m, "Qwen4ExpPipeline: n-gram table or token ids missing" );
-	const int eos = 248044;   // text_config eos_token_id: n-grams never span it
+	const int eos = kPleEos;
 	const int D = config_.ple_embed_dim;
-	for ( int r = 0; r < m; ++r ) {
-		const int slot = rows.slot[r], pos = rows.pos[r];
-		auto& H = hist_tok_[slot];
-		auto& S = hist_seg_[slot];
-		H[pos] = host_tokens_[r];
-		S[pos] = ( pos > 0 ) ? ( H[pos - 1] == eos ? pos : S[pos - 1] ) : 0;
-	}
+	for ( int r = 0; r < m; ++r ) hist_tok_[rows.slot[r]][rows.pos[r]] = host_tokens_[r];
 	const int RD = table.row_dim();
 	std::vector<float> row( RD );
 	const int NH = table.num_heads();
@@ -1744,10 +1840,13 @@ void Qwen4ExpPipeline::ple_decode( const pod::BatchRows& rows, int m, backend::h
 	// this rank's rows: every row id first, their pages requested together (a cold row is a random NVMe read), then the decode
 	for ( int r = ( tp_ > 1 ? rank_ : 0 ); r < m; r += ( tp_ > 1 ? tp_ : 1 ) ) {
 		const int slot = rows.slot[r], pos = rows.pos[r];
+		// the token s positions back, the eos id from the first eos back (or before position 0) on: n-grams never span an eos
 		int64_t tokens[8];
-		for ( int s = 0; s < table.ngram_size(); ++s ) {
-			const bool valid = ( s == 0 ) || ( pos - s >= 0 && pos - hist_seg_[slot][pos] >= s );
-			tokens[s] = valid ? hist_tok_[slot][pos - s] : eos;
+		bool cut = false;
+		tokens[0] = hist_tok_[slot][pos];
+		for ( int s = 1; s < table.ngram_size(); ++s ) {
+			tokens[s] = !cut && pos - s >= 0 ? hist_tok_[slot][pos - s] : eos;
+			cut = cut || tokens[s] == eos;
 		}
 		table.row_ids( tokens, all_uids.data() + static_cast<size_t>( r ) * NH );
 		for ( int h = 0; h < NH; ++h ) table.prefetch_row( all_uids[static_cast<size_t>( r ) * NH + h] );
@@ -2400,6 +2499,7 @@ void Qwen4ExpPipeline::forward_window( const int* tokens, const pod::BatchRows* 
 	win_n_ = n;
 	per_row_ = false;
 	const int total = off[n];
+	const bool ple_dev = ple_device();
 	void* const mixed0 = mixed_.data;
 	void* const y0 = y_.data;
 	float* const post0 = post_;
@@ -2426,6 +2526,12 @@ void Qwen4ExpPipeline::forward_window( const int* tokens, const pod::BatchRows* 
 	apply_pending_ = false;
 	for ( int c = 0; c < n; ++c ) {
 		embed_tokens( tokens + off[c], chunks[c].count, stream );
+#if ENGINE_BACKEND_CUDA
+		if ( ple_dev ) {   // the chunk's tokens into the slot's history (a prefill chunk: one slot, consecutive positions), gathered at the PLE layer
+			for ( int r = 1; r < chunks[c].count; ++r ) ENGINE_ASSERT( chunks[c].slot[r] == chunks[c].slot[0] && chunks[c].pos[r] == chunks[c].pos[0] + r, "Qwen4ExpPipeline::forward_window: a chunk's rows are not one slot's consecutive positions" );
+			engine::modules::PLE::history_span( d_token_ids_, chunks[c].slot[0], chunks[c].pos[0], chunks[c].count, d_hist_, config_.max_seq, stream );
+		}
+#endif
 		engine::modules::GatedResidual::init_streams( embed_rows_.ptr<const backend::half_t>(), win_streams_ + static_cast<size_t>( off[c] ) * hc * H, chunks[c].count, H, hc, stream );
 	}
 	wide();
@@ -2437,13 +2543,16 @@ void Qwen4ExpPipeline::forward_window( const int* tokens, const pod::BatchRows* 
 			flush_apply( total, stream );
 			if ( row_own_ ) ring_->all_gather_rows( win_streams_, static_cast<size_t>( hc ) * H * sizeof( float ), total, own_per_, stream );
 			row_own_ = false;
-			ple_prepare_window( tokens, chunks, n, off, stream );
+			if ( !ple_dev ) ple_prepare_window( tokens, chunks, n, off, stream );
 			void* const emb0 = ple_emb_.data;
 			for ( int c = 0; c < n; ++c ) {
 				const int m = window_chunk( chunks[c], stream );
 				streams_.data = win_streams_ + static_cast<size_t>( off[c] ) * hc * H;
 				set_rows( m );
 				ple_emb_.data = static_cast<backend::half_t*>( emb0 ) + static_cast<size_t>( off[c] ) * config_.ple_embed_dim;
+#if ENGINE_BACKEND_CUDA
+				if ( ple_dev ) engine::modules::PLE::gather( ple_gt_, d_rows_, m, nullptr, d_hist_, config_.max_seq, ple_emb_.ptr<backend::half_t>(), stream );
+#endif
 				ple_forward( m, stream );
 			}
 			ple_emb_.data = emb0;
@@ -2999,7 +3108,6 @@ void Qwen4ExpPipeline::reset_state( int slot_id ) {
 	const size_t ring = static_cast<size_t>( engine::modules::PLE::RING ) * config_.hc_mult * config_.hidden_size;
 	backend::memset_sync( ple_ring_ + static_cast<size_t>( slot_id ) * ring, 0, ring * sizeof( backend::half_t ) );
 	std::fill( hist_tok_[slot_id].begin(), hist_tok_[slot_id].end(), 0 );
-	std::fill( hist_seg_[slot_id].begin(), hist_seg_[slot_id].end(), 0 );
 }
 
 namespace {
@@ -3087,10 +3195,16 @@ bool Qwen4ExpPipeline::save_seq_state( int slot_id, int from, int tokens, bool w
 	backend::memcpy_async( dst + gdn + conv, ple_ring_ + static_cast<size_t>( slot_id ) * ( ring / sizeof( backend::half_t ) ), ring, backend::Copy::D2H, stream );
 	dst += gdn + conv + ring;
 	// Token context of the last position: what the n-gram hash of the next position reads
+	// (ctx[2], once the start of the eos segment, is unused: the segment follows from the tokens)
 	int ctx[4] = { 0, 0, 0, 0 };
-	if ( tokens >= 1 ) { ctx[0] = hist_tok_[slot_id][tokens - 1]; ctx[2] = hist_seg_[slot_id][tokens - 1]; }
+	if ( tokens >= 1 ) ctx[0] = hist_tok_[slot_id][tokens - 1];
 	if ( tokens >= 2 ) ctx[1] = hist_tok_[slot_id][tokens - 2];
 	std::memcpy( dst, ctx, kCtxBytes );
+	if ( ple_seeded_ ) {   // the device history holds every forward's tokens since the switch (a speculation round's are on the device only)
+		const int* h = d_hist_ + static_cast<size_t>( slot_id ) * config_.max_seq;
+		if ( tokens >= 1 ) backend::memcpy_async( dst, h + tokens - 1, sizeof( int ), backend::Copy::D2H, stream );
+		if ( tokens >= 2 ) backend::memcpy_async( dst + sizeof( int ), h + tokens - 2, sizeof( int ), backend::Copy::D2H, stream );
+	}
 	dst += kCtxBytes;
 	if ( const size_t tap_bytes = with_taps ? tap_snapshot_bytes( tokens ) : 0 ) {
 		backend::memcpy_async( dst, draft_.taps.ptr<backend::half_t>() + static_cast<size_t>( slot_id ) * draft_hooks_.taps_slot_stride, tap_bytes, backend::Copy::D2H, stream );
@@ -3114,8 +3228,13 @@ bool Qwen4ExpPipeline::load_seq_state( int slot_id, int from, int tokens, bool w
 		backend::memcpy_async( ple_ring_ + static_cast<size_t>( slot_id ) * ( ring / sizeof( backend::half_t ) ), src + gdn + conv, ring, backend::Copy::H2D, stream );
 		int ctx[4];
 		std::memcpy( ctx, src + gdn + conv + ring, kCtxBytes );
-		if ( tokens >= 1 ) { hist_tok_[slot_id][tokens - 1] = ctx[0]; hist_seg_[slot_id][tokens - 1] = ctx[2]; }
+		if ( tokens >= 1 ) hist_tok_[slot_id][tokens - 1] = ctx[0];
 		if ( tokens >= 2 ) hist_tok_[slot_id][tokens - 2] = ctx[1];
+		if ( d_hist_ != nullptr ) {
+			int* h = d_hist_ + static_cast<size_t>( slot_id ) * config_.max_seq;
+			if ( tokens >= 1 ) backend::memcpy_async( h + tokens - 1, src + gdn + conv + ring, sizeof( int ), backend::Copy::H2D, stream );
+			if ( tokens >= 2 ) backend::memcpy_async( h + tokens - 2, src + gdn + conv + ring + sizeof( int ), sizeof( int ), backend::Copy::H2D, stream );
+		}
 		if ( tap_bytes ) backend::memcpy_async( draft_.taps.ptr<backend::half_t>() + static_cast<size_t>( slot_id ) * draft_hooks_.taps_slot_stride, src + gdn + conv + ring + kCtxBytes, tap_bytes, backend::Copy::H2D, stream );
 	}
 	char* kv_src = const_cast<char*>( src ) + gdn + conv + ring + kCtxBytes + tap_bytes;

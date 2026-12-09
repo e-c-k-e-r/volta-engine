@@ -1,4 +1,7 @@
 #include <atomic>
+#include <algorithm>
+#include <chrono>
+#include <thread>
 #include "engine/loader/ngram_table.h"
 #include "engine/quant/fp4_fp8.h"
 #include "engine/loader/safetensors.h"
@@ -244,6 +247,61 @@ void NgramTable::prefetch_row( uint64_t uid ) const {
 		if ( !( requested[bit >> 6].fetch_or( mask, std::memory_order_relaxed ) & mask ) ) all = false;
 	}
 	if ( !all ) madvise( reinterpret_cast<void*>( a ), b - a, MADV_WILLNEED );
+}
+
+std::vector<std::pair<const char*, size_t>> NgramTable::row_spans() const {
+	std::vector<std::pair<const char*, size_t>> out;
+	const size_t rows = static_cast<size_t>( rows_per_shard_ );
+	if ( gguf_rows_ ) out.emplace_back( reinterpret_cast<const char*>( gguf_rows_ ), rows * gguf_row_bytes_ );
+	else if ( bf16_ ) for ( const uint16_t* s : shards16_ ) out.emplace_back( reinterpret_cast<const char*>( s ), rows * row_dim_ * 2 );
+	else if ( fp8_ ) for ( const uint8_t* s : shards8_ ) out.emplace_back( reinterpret_cast<const char*>( s ), rows * row_dim_ );
+	else for ( const uint16_t* s : shards_ ) out.emplace_back( reinterpret_cast<const char*>( s ), rows * words_ * sizeof( uint16_t ) );
+	return out;
+}
+
+void NgramTable::make_resident( std::function<bool( const void*, size_t )> pin ) const {
+	const std::vector<std::pair<const char*, size_t>> spans = row_spans();
+	if ( spans.empty() ) return;
+	// Whole pages, the spans that share or touch a page merged (shards lie back to back in their files; a page is pinned once)
+	static const uintptr_t pg = static_cast<uintptr_t>( sysconf( _SC_PAGESIZE ) );
+	std::vector<std::pair<uintptr_t, uintptr_t>> ranges;
+	for ( const auto& [p, n] : spans ) ranges.emplace_back( reinterpret_cast<uintptr_t>( p ) & ~( pg - 1 ), ( reinterpret_cast<uintptr_t>( p ) + n + pg - 1 ) & ~( pg - 1 ) );
+	std::sort( ranges.begin(), ranges.end() );
+	std::vector<std::pair<uintptr_t, uintptr_t>> merged;
+	for ( const auto& r : ranges ) {
+		if ( !merged.empty() && r.first <= merged.back().second ) merged.back().second = std::max( merged.back().second, r.second );
+		else merged.push_back( r );
+	}
+	// Steps of 64 MiB: a step's read is requested (readahead in large requests, whatever the mapping's access hint) one step before its pages
+	// are mapped, so the disk always has the next step in flight. The table's mapping lives as long as the process; at exit a step on an
+	// unmapped range fails without touching memory
+	std::thread( [this, merged = std::move( merged ), pin = std::move( pin )]() {
+		constexpr int kPopulateRead = 22;   // MADV_POPULATE_READ (Linux 5.14)
+		constexpr size_t kStep = size_t( 64 ) << 20;
+		std::vector<std::pair<void*, size_t>> steps;
+		size_t total = 0;
+		for ( const auto& [a, b] : merged ) {
+			for ( uintptr_t q = a; q < b; q += kStep ) steps.emplace_back( reinterpret_cast<void*>( q ), std::min<size_t>( kStep, b - q ) );
+			total += b - a;
+		}
+		const auto t0 = std::chrono::steady_clock::now();
+		bool mapped = true;
+		madvise( steps[0].first, steps[0].second, MADV_WILLNEED );
+		for ( size_t i = 0; i < steps.size(); ++i ) {
+			if ( i + 1 < steps.size() ) madvise( steps[i + 1].first, steps[i + 1].second, MADV_WILLNEED );
+			if ( mapped && madvise( steps[i].first, steps[i].second, kPopulateRead ) != 0 ) mapped = false;   // an older kernel: the pages are still read in
+		}
+		const double s = std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count();
+		LOG_INFO( "NgramTable: %.1f GiB of rows read in%s in %.1f s\n", total / double( 1u << 30 ), mapped ? " and mapped" : "", s );
+		if ( !pin ) return;
+		const auto t1 = std::chrono::steady_clock::now();
+		bool ok = true;
+		for ( const auto& [a, b] : merged ) ok = ok && pin( reinterpret_cast<const void*>( a ), b - a );
+		if ( ok ) pinned_.store( true, std::memory_order_release );
+		const double s1 = std::chrono::duration<double>( std::chrono::steady_clock::now() - t1 ).count();
+		if ( ok ) LOG_INFO( "NgramTable: the rows pinned for the devices in %.1f s\n", s1 );
+		else LOG_WARN( "NgramTable: the rows could not be pinned; the host looks them up\n" );
+	} ).detach();
 }
 
 void NgramTable::decode_row( uint64_t uid, int head, float* out ) const {

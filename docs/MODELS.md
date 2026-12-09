@@ -161,8 +161,11 @@ afterwards, and a DFlash2 drafter's taps are published for each chunk's rows fro
   weights on the GPUs (15.3 GiB per GPU at `tp` 4); `expert_cache` below 1 keeps the cold experts in pinned host memory (`cpu_experts` hands part of them
   to the CPU, `configs/flash_next_cpu_experts.json`).
 * PLE: the n-gram table stays in host memory, memory-mapped (the conversion's `ngram_embedding.safetensors`, 39 GB of trellis rows; the NVFP4
-  checkpoint's FP8 shards, 51 GB; a GGUF conversion's block-quantized rows). The rows of a forward are decoded on the host, every rank a share of the
-  rows (for prefill chunks while the GPUs run the layers before the PLE layer). The first requests after a cold start fault rows in from disk.
+  checkpoint's FP8 shards, 51 GB; a GGUF conversion's block-quantized rows). `ngram_resident` reads it into memory at load (a thread; lookups that
+  went to the disk stalled the GPUs before a forward). An FP8 table of at most a quarter of the host's memory (Qwen4-35B-A3B's 20.5 GB) is then pinned,
+  and the GPUs gather a forward's rows themselves from the token history of every slot they keep, so a speculation round's verify reads its draft block
+  without a trip through the host. Otherwise the rows of a forward are decoded on the host, every rank a share of the rows (for prefill chunks while
+  the GPUs run the layers before the PLE layer).
 * Weights:
   * EXL3: `Swift-Qwen3.8-Flash-Next-exl3-4.00bpw` (stock tile order) or a Volta-order conversion of the base model; experts 2, 3 or 4 bits, the
     attention and GDN projections 7 / 8 bits ([QUANTIZATION.md](QUANTIZATION.md#bit-widths-of-the-exl3-checkpoints)).
