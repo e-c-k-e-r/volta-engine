@@ -33,7 +33,10 @@ struct GatedResidual {
 		// A deferred apply() folded into the norm pass: x[r, s, :] += prev_post[r, s] * prev_y[r, :] is applied (and stored) first when prev_y is set.
 		// x must then be writable (the caller's own stream buffer).
 		const float* prev_post = nullptr,
-		const backend::half_t* prev_y = nullptr
+		const backend::half_t* prev_y = nullptr,
+		// decode-sized calls (CUDA): one gate kernel for every row count (the split-K one where the shape takes it), so a row's result does not
+		// depend on how many rows the call has; false picks the faster kernel per row count (split-K from 3 or 5 rows)
+		bool row_invariant = false
 	);
 
 	// mix() with the norm pass already done: `scratch` holds normed [rows, hc * hidden] (written by CollectiveRing::all_reduce_gated_norm) and the room for t;
@@ -41,7 +44,7 @@ struct GatedResidual {
 	// (a group of rows of a larger normed block)
 	static void mix_prenormed(
 		const backend::half_t* down, const backend::half_t* up, const backend::half_t* inject, backend::half_t* mixed, float* post, float* scratch,
-		int rows, int hidden, int hc, int rank, backend::stream_t stream, float* t_scratch = nullptr
+		int rows, int hidden, int hc, int rank, backend::stream_t stream, float* t_scratch = nullptr, bool row_invariant = false
 	);
 
 	// mix() through the row-tile kernels whatever the row count (the CUDA decode path streams the weights with other kernels; the test compares the two)

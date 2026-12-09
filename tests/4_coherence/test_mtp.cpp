@@ -189,11 +189,14 @@ int main( int argc, char** argv ) {
 		const test::GenStats spec = test::generate( mc, prompts[p], new_tokens, true );
 		size_t d = 0;
 		while ( d < plain.tokens.size() && d < spec.tokens.size() && plain.tokens[d] == spec.tokens[d] ) ++d;
-		// Qwen3.8-27B reproduces plain greedy decoding token for token. Flash-Next's router flips make near-ties sensitive to the rounding of
-		// the verify block against single rows, so it is held to the first three quarters of the continuation
-		// GLM's and DeepSeek's single-row and verify-block numerics differ by a few tenths of a logit, so they only have to agree for the first tokens
-		bool same = plain.tokens == spec.tokens || ( flash && plain.tokens.size() == spec.tokens.size() && d * 4 >= plain.tokens.size() * 3 ) || ( ( glm || ds ) && d >= 8 );
-		if ( !same && d < spec.tokens.size() ) same = one_ulp_tie( mc, prompts[p], plain.tokens, d, spec.tokens[d], max_gap, 2 );
+		// Qwen3.8-27B, Flash-Next and Qwen4-35B-A3B reproduce plain greedy decoding token for token (a verify block's rows compute as single rows do,
+		// up to 8 rows); --max-gap G admits a near-tie flip on the others (an EXL3 checkpoint's int8 one-row GEMV, tp other than 4), which are held to
+		// the first three quarters of the continuation. GLM's and DeepSeek's single-row and verify-block numerics differ by a few tenths of a logit,
+		// so they only have to agree for the first tokens
+		const bool exact = flash && max_gap == 0.0f;
+		bool same = plain.tokens == spec.tokens || ( flash && !exact && plain.tokens.size() == spec.tokens.size() && d * 4 >= plain.tokens.size() * 3 ) ||
+			( ( glm || ds ) && d >= 8 );
+		if ( !same && !exact && d < spec.tokens.size() ) same = one_ulp_tie( mc, prompts[p], plain.tokens, d, spec.tokens[d], max_gap, 2 );
 		const double rate = spec.proposed ? static_cast<double>( spec.accepted ) / spec.proposed : 0.0;
 		std::printf( "[%s] prompt %zu (%zu tokens): plain %.1f tok/s, %s %.1f tok/s, accepted %d / %d (%.0f%%)\n", same ? "ok" : "FAIL", p, prompts[p].size(),
 			plain.decode_tok_s(), spec_name, spec.decode_tok_s(), spec.accepted, spec.proposed, 100.0 * rate );

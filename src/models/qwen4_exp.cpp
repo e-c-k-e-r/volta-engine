@@ -1595,14 +1595,14 @@ void Qwen4ExpPipeline::gr_mix( const Qwen4ExpGatedResidual& g, bool with_post, i
 	if ( normed_ready_ ) {
 		// The fused all-reduce wrote the normed rows of all m
 		engine::modules::GatedResidual::mix_prenormed( g.down.ptr<const backend::half_t>(), g.up.ptr<const backend::half_t>(), with_post ? g.inject.ptr<const backend::half_t>() : nullptr,
-			mixed_.ptr<backend::half_t>(), post_, gr_scratch_, m, config_.hidden_size, config_.hc_mult, config_.hc_rank, stream );
+			mixed_.ptr<backend::half_t>(), post_, gr_scratch_, m, config_.hidden_size, config_.hc_mult, config_.hc_rank, stream, nullptr, gr_row_invariant() );
 		normed_ready_ = false;
 		return;
 	}
 #endif
 	engine::modules::GatedResidual::mix( streams_.ptr<const float>(), g.norm.ptr<const backend::half_t>(), g.down.ptr<const backend::half_t>(), g.up.ptr<const backend::half_t>(),
 		with_post ? g.inject.ptr<const backend::half_t>() : nullptr, mixed_.ptr<backend::half_t>(), post_, gr_scratch_, m, config_.hidden_size, config_.hc_mult, config_.hc_rank,
-		config_.rms_norm_eps, stream, apply_pending_ ? post_ : nullptr, apply_pending_ ? y_.ptr<const backend::half_t>() : nullptr );
+		config_.rms_norm_eps, stream, apply_pending_ ? post_ : nullptr, apply_pending_ ? y_.ptr<const backend::half_t>() : nullptr, gr_row_invariant() );
 	apply_pending_ = false;
 }
 
@@ -2474,7 +2474,8 @@ void Qwen4ExpPipeline::head_forward( int m, backend::stream_t stream, int out_ro
 	const int n = ( lm_mode_ == pod::BatchRows::LOGITS_LAST ) ? 1 : m;
 	engine::modules::GatedResidual::mix(
 		streams_.ptr<const float>() + static_cast<size_t>( first ) * hc * H, final_mixer_.norm.ptr<const backend::half_t>(), final_mixer_.down.ptr<const backend::half_t>(),
-		final_mixer_.up.ptr<const backend::half_t>(), nullptr, mixed_.ptr<backend::half_t>(), post_, gr_scratch_, n, H, hc, config_.hc_rank, config_.rms_norm_eps, stream );
+		final_mixer_.up.ptr<const backend::half_t>(), nullptr, mixed_.ptr<backend::half_t>(), post_, gr_scratch_, n, H, hc, config_.hc_rank, config_.rms_norm_eps, stream,
+		nullptr, nullptr, gr_row_invariant() );
 	pod::TensorView hin = pod::make_tensor_2d( mixed_.ptr<backend::half_t>(), pod::DType::FP16, n, H );
 	pod::TensorView lout = pod::make_tensor_2d( logits_.ptr<backend::half_t>() + static_cast<size_t>( out_row0 ) * lm_shard_cols_, pod::DType::FP16, n, lm_shard_cols_ );
 	hessian( 0, 4, hin.data, H, n, stream );

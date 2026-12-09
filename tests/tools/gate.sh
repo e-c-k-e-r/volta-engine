@@ -149,8 +149,8 @@ tier2_models() {
 	run mtp_greedy gpu ./test_mtp
 	run mtp_greedy_flash gpu ./test_mtp --model qwen4_exp
 	run dflash_greedy_flash gpu ./test_mtp --model qwen4_exp --dflash
-	run mtp_greedy_qwen4 gpu ./test_mtp --model $(model_dir ENGINE_TEST_QWEN4_DIR) --max-gap 0.5
-	run dflash_greedy_qwen4 gpu ./test_mtp --model $(model_dir ENGINE_TEST_QWEN4_DIR) --dflash --draft $(model_dir ENGINE_TEST_QWEN4_DRAFT_DIR) --max-gap 0.5
+	run mtp_greedy_qwen4 gpu ./test_mtp --model $(model_dir ENGINE_TEST_QWEN4_DIR)
+	run dflash_greedy_qwen4 gpu ./test_mtp --model $(model_dir ENGINE_TEST_QWEN4_DIR) --dflash --draft $(model_dir ENGINE_TEST_QWEN4_DRAFT_DIR)
 	# DeepSeek-V4.1 with its DFly2 drafter: every expert resident beside it needs the serving reserve
 	run dfly2_greedy_dsv41 sh -c "ENGINE_VRAM_RESERVE_MIB=224 ENGINE_MAX_SEQ=32768 ENGINE_MAX_IMAGE_TOKENS=0 taskset -c 0-9 ./test_mtp --model deepseek_v41 --dfly2"
 	# the GLM decode options (side_streams, hc_fuse) must not change the output of test_glm_rows in the NVFP4 dense configuration; out of the

@@ -59,8 +59,9 @@ void GatedResidual::norm( float* x, const backend::half_t* norm_w, float* normed
 void GatedResidual::mix(
 	const float* x, const backend::half_t* norm_w, const backend::half_t* down, const backend::half_t* up, const backend::half_t* inject,
 	backend::half_t* mixed, float* post, float* scratch, int rows, int hidden, int hc, int rank, float eps, backend::stream_t stream,
-	const float* prev_post, const backend::half_t* prev_y
+	const float* prev_post, const backend::half_t* prev_y, bool row_invariant
 ) {
+	(void) row_invariant;   // the CUDA kernels' choice
 	const int flat = hc * hidden;
 	float* normed = scratch;
 	float* t = scratch + static_cast<size_t>( rows ) * flat;

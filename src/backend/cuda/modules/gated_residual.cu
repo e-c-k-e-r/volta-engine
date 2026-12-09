@@ -678,7 +678,7 @@ void GatedResidual::init_streams( const backend::half_t* in, float* x, int rows,
 namespace {
 
 void mix_fast( const float* normed, const half* down, const half* up, const half* inject, half* mixed, float* post, float* t, int rows, int hidden, int hc, int rank,
-	cudaStream_t stream ) {
+	cudaStream_t stream, bool row_invariant ) {
 	const int flat = hc * hidden;
 	const int outputs = rank + ( inject != nullptr ? hc : 0 );
 	// 3..16 rows: split-K gate (one block a 128-wide K slice, up to GRS_SK of them: Flash-Next's flat 10240 is 80, Qwen4-35B-A3B's 8192 is 64) + the
@@ -686,16 +686,14 @@ void mix_fast( const float* normed, const half* down, const half* up, const half
 	// From 3 rows at Flash-Next's 80 slices; from 5 at Qwen4-35B-A3B's 64, where the 4-row streaming kernel still wins at 3 and 4 rows
 	// (test_gr_decode 2048 256: 30.3 / 33.3 against 33.8 / 34.8 us a mix; 5 rows 36.2 against 43.8, 16 rows 50.9 against 87.9)
 	const int slices = flat / GRS_SLICE;
-	const bool several = rows >= ( slices == GRS_SK ? 3 : 5 ) && hc == 4 && flat % GRS_SLICE == 0 && slices <= GRS_SK && outputs <= GRS_MAX_OUT && hidden % ( 8 * GRD_M ) == 0 && rank % 64 == 0 &&
+	const bool several = rows >= ( row_invariant ? 1 : slices == GRS_SK ? 3 : 5 ) && hc == 4 && flat % GRS_SLICE == 0 && slices <= GRS_SK && outputs <= GRS_MAX_OUT && hidden % ( 8 * GRD_M ) == 0 && rank % 64 == 0 &&
 		rank <= 384;
 	#define GR_UPMIX( NR ) \
 		gr_up_mix_decode_kernel<NR><<<hidden / GRD_CH, 256, static_cast<size_t>( NR ) * rank * sizeof( float ), stream>>>( normed, up, t, mixed, hidden, hc, rank, rows )
 	#define GR_FAST( NR ) \
 		gr_gate_decode_kernel<NR, 1><<<outputs, GRD_THREADS, 0, stream>>>( normed, down, inject, t, post, flat, rank, hc, rows ); \
 		GR_UPMIX( NR )
-	if ( rows == 1 ) { GR_FAST( 1 ); }
-	else if ( rows == 2 ) { GR_FAST( 2 ); }
-	else if ( several ) {
+	if ( several ) {
 		if ( rows <= 8 ) gr_gate_splitk_kernel<8><<<slices, GRS_WARPS * 32, 0, stream>>>( normed, down, inject, flat, rank, outputs, rows );
 		else gr_gate_splitk_kernel<16><<<slices, GRS_WARPS * 32, 0, stream>>>( normed, down, inject, flat, rank, outputs, rows );
 		gr_gate_reduce_kernel<<<( rows * outputs + 127 ) / 128, 128, 0, stream>>>( t, post, rank, hc, outputs, rows, slices );
@@ -710,6 +708,8 @@ void mix_fast( const float* normed, const half* down, const half* up, const half
 		else { GR_UPMIX_ROWS( 16 ); }
 		#undef GR_UPMIX_ROWS
 	}
+	else if ( rows == 1 ) { GR_FAST( 1 ); }
+	else if ( rows == 2 ) { GR_FAST( 2 ); }
 	else if ( rows <= 4 ) { GR_FAST( 4 ); }
 	else if ( rows <= 8 ) { GR_FAST( 8 ); }
 	else { GR_FAST( 16 ); }
@@ -718,13 +718,13 @@ void mix_fast( const float* normed, const half* down, const half* up, const half
 }
 
 void mix_rows( const float* x, const half* norm_w, const half* down, const half* up, const half* inject, half* mixed, float* post, float* scratch, int rows, int hidden,
-	int hc, int rank, float eps, cudaStream_t stream, const float* prev_post, const half* prev_y, bool fast ) {
+	int hc, int rank, float eps, cudaStream_t stream, const float* prev_post, const half* prev_y, bool fast, bool row_invariant ) {
 	const int flat = hc * hidden;
 	float* normed = scratch;
 	float* t = scratch + static_cast<size_t>( rows ) * flat;
 	gr_norm_kernel<<<dim3( rows, hc ), 256, 0, stream>>>( const_cast<float*>( x ), norm_w, normed, hidden, hc, eps, prev_post, prev_y, nullptr, nullptr );
 	if ( fast ) {
-		mix_fast( normed, down, up, inject, mixed, post, t, rows, hidden, hc, rank, stream );
+		mix_fast( normed, down, up, inject, mixed, post, t, rows, hidden, hc, rank, stream, row_invariant );
 		return;
 	}
 	const int has_inject = inject != nullptr ? 1 : 0;
@@ -739,24 +739,24 @@ void mix_rows( const float* x, const half* norm_w, const half* down, const half*
 void GatedResidual::mix(
 	const float* x, const backend::half_t* norm_w, const backend::half_t* down, const backend::half_t* up, const backend::half_t* inject,
 	backend::half_t* mixed, float* post, float* scratch, int rows, int hidden, int hc, int rank, float eps, backend::stream_t stream,
-	const float* prev_post, const backend::half_t* prev_y
+	const float* prev_post, const backend::half_t* prev_y, bool row_invariant
 ) {
 	ENGINE_ASSERT( hc == 4 && ( hc * hidden ) % 1024 == 0 && hidden % GR_DT == 0 && rank % 64 == 0, "GatedResidual::mix: shape" );
 	// Decode-sized calls take the streaming kernels (hc 4, flat <= 10240, hidden % 8, rank <= 384); anything else the row-tile ones
 	const bool fast = rows <= 16 && hc * hidden <= 8 * GRD_CHUNKS * GRD_THREADS && hidden % GRD_CH == 0 && rank <= 384;
 	mix_rows( x, reinterpret_cast<const half*>( norm_w ), reinterpret_cast<const half*>( down ), reinterpret_cast<const half*>( up ), reinterpret_cast<const half*>( inject ),
-		reinterpret_cast<half*>( mixed ), post, scratch, rows, hidden, hc, rank, eps, stream, prev_post, reinterpret_cast<const half*>( prev_y ), fast );
+		reinterpret_cast<half*>( mixed ), post, scratch, rows, hidden, hc, rank, eps, stream, prev_post, reinterpret_cast<const half*>( prev_y ), fast, row_invariant );
 }
 
 void GatedResidual::mix_prenormed(
 	const backend::half_t* down, const backend::half_t* up, const backend::half_t* inject, backend::half_t* mixed, float* post, float* scratch,
-	int rows, int hidden, int hc, int rank, backend::stream_t stream, float* t_scratch
+	int rows, int hidden, int hc, int rank, backend::stream_t stream, float* t_scratch, bool row_invariant
 ) {
 	ENGINE_ASSERT( hc == 4 && ( hc * hidden ) % 1024 == 0 && hidden % GR_DT == 0 && rank % 64 == 0, "GatedResidual::mix_prenormed: shape" );
 	ENGINE_ASSERT( rows <= 16 && hc * hidden <= 8 * GRD_CHUNKS * GRD_THREADS && hidden % GRD_CH == 0 && rank <= 384, "GatedResidual::mix_prenormed: decode-sized calls only" );
 	float* t = t_scratch != nullptr ? t_scratch : scratch + static_cast<size_t>( rows ) * hc * hidden;
 	mix_fast( scratch, reinterpret_cast<const half*>( down ), reinterpret_cast<const half*>( up ), reinterpret_cast<const half*>( inject ), reinterpret_cast<half*>( mixed ),
-		post, t, rows, hidden, hc, rank, stream );
+		post, t, rows, hidden, hc, rank, stream, row_invariant );
 }
 
 void GatedResidual::mix_reference(
@@ -766,7 +766,7 @@ void GatedResidual::mix_reference(
 ) {
 	ENGINE_ASSERT( hc == 4 && ( hc * hidden ) % 1024 == 0 && hidden % GR_DT == 0 && rank % 64 == 0, "GatedResidual::mix_reference: shape" );
 	mix_rows( x, reinterpret_cast<const half*>( norm_w ), reinterpret_cast<const half*>( down ), reinterpret_cast<const half*>( up ), reinterpret_cast<const half*>( inject ),
-		reinterpret_cast<half*>( mixed ), post, scratch, rows, hidden, hc, rank, eps, stream, prev_post, reinterpret_cast<const half*>( prev_y ), false );
+		reinterpret_cast<half*>( mixed ), post, scratch, rows, hidden, hc, rank, eps, stream, prev_post, reinterpret_cast<const half*>( prev_y ), false, false );
 }
 
 void GatedResidual::apply( float* x, const float* post, const backend::half_t* y, int rows, int hidden, int hc, backend::stream_t stream ) {

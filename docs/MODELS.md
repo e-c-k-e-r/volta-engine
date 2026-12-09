@@ -228,15 +228,18 @@ BF16 experts, a BF16 n-gram table and the tokenizer / chat template under `token
   see [QUANTIZATION.md](QUANTIZATION.md#qwen4-35b-a3b). A ModelOpt NVFP4 checkpoint (`RadixArk/Qwen4-35B-A3B-NVFP4`) loads as the model directory: its NVFP4
   routed experts, its BF16 tensors as FP16, its FP8 n-gram table (one FP32 scale) and its MTP block's stacked BF16 experts as dense FP16.
 * **Images and video** run on the Flash-Next tower code: the same vision config apart from the merger's output width (2048, read from `vision_config`).
-* **Speculation.** `speculator=mtp` with the checkpoint's own MTP block. Rounds can flip near-ties against plain greedy decoding (`test_mtp --max-gap 0.5`):
-  verify blocks of 5 rows and more sum the gated residual's gate in split-K order (Flash-Next does from 3), and an EXL3 checkpoint's one-row projections run
-  the int8 GEMV, which rounds the activations to int8, its verify blocks the FP16 tiles. A DFlash2 drafter (`draft_model_dir`, e.g.
+* **Speculation.** `speculator=mtp` with the checkpoint's own MTP block. At `tp` 4 a verify block's rows (up to 8, one slot's block or two slots'
+  together) compute exactly as single rows do, so with NVFP4 or FP16 projections speculative output equals plain greedy decoding through such rounds
+  (`diag_rows` measures it): the fused sites sum in an order that does not depend on the row count, and the mixes outside them take the split-K gate at
+  every row count. Blocks of 9 rows and more (joint rounds of three or four slots) run the two-kernel router and the FP16 tensor-core GEMM, and an EXL3
+  checkpoint's one- and two-row projections run the int8 GEMV, which rounds the activations to int8, against its blocks' FP16 tiles: those can flip near-ties
+  (`test_mtp --max-gap`). A DFlash2 drafter (`draft_model_dir`, e.g.
   `RadixArk/Qwen4-35B-A3B-Dflash2`: 2 KV heads, each held by two of the four GPUs) is tapped at the layers its `target_layer_ids` name, at the
   boundary after each, in the form it was trained on: an SGLang / SpecForge export (`specforge_artifact.format` `sglang`, as RadixArk's) reads the
   next layer's attention-site input (the mix of the streams that sublayer reads), other drafters (Flash-Next's) the mean of the streams.
-* **Shared expert.** With NVFP4 experts and an NVFP4 shared expert at `tp` > 1 every rank holds the shared expert, and at decode rows (1-8) it runs as one more
-  route of each row in the routed-expert kernels of the rank whose experts were chosen least that call (`moe_shared_routed`), so no rank waits for
-  another's shared expert at the next site; otherwise (prefill, EXL3) it runs on rank 0 beside the routed experts.
+* **Shared expert.** It runs on rank 0 beside the routed experts. With NVFP4 experts and an NVFP4 shared expert at `tp` > 1, `moe_shared_routed` instead runs it at
+  decode rows (1-8) as one more route of each row in the routed-expert kernels of the rank whose experts were chosen least that call, so no rank waits for
+  another's shared expert at the next site (about 3% faster plain decode); the rank then depends on every row of the call, and with it a row's logits.
 * **Context.** The 1M positions of the config fit at BF16 with one slot (11.1 GiB of buffers a GPU at TP=4, about 11 KB a token); the needle test passes at
   32K, 128K, 256K and 1M. QSA keeps the attention at about 2K tokens a row, but its indexer reads every pooled key: prefill and the selection grow with
   the context (see [PERFORMANCE.md](PERFORMANCE.md)).
