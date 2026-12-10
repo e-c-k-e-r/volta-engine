@@ -43,7 +43,7 @@ void gr_init(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uniform GrIni
 	for (int s = 0; s < p.hc; ++s) p.x[(int64_t(r) * p.hc + s) * p.hidden + d] = v;
 }
 
-struct GrNormParams { float* x; half* w; float* normed; float* prev_post; half* prev_y; half* hi; half* lo; int hidden; int hc; float eps; int has_prev; int has_hi; };
+struct GrNormParams { float* x; half* w; float* normed; float* prev_post; half* prev_y; half* hi; half* lo; int hidden; int hc; float eps; int has_prev; int has_hi; int has_lo; };
 
 // One group per (row, stream): optional folded deferred apply, then x * rsqrt(mean(x^2) + eps) * (1 + w)
 [shader("compute")]
@@ -70,7 +70,7 @@ void gr_norm(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uniform GrNor
 		if (p.has_hi != 0) {
 			let hv = half(nv);
 			p.hi[base + d] = hv;
-			p.lo[base + d] = half(nv - float(hv));
+			if (p.has_lo != 0) p.lo[base + d] = half(nv - float(hv));   // the rounding error as a second half only when the caller asks for it (gr_hilo)
 		}
 	}
 }
@@ -311,7 +311,7 @@ void gr_split_sum(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uniform 
 	p.out_[i] = acc;
 }
 
-struct GrGateActParams { float* z; half* t_hi; half* t_lo; float* post; int ld; int rank; int hc; int has_inject; };
+struct GrGateActParams { float* z; half* t_hi; half* t_lo; float* post; int ld; int rank; int hc; int has_inject; int has_lo; };
 
 [shader("compute")]
 [numthreads(128, 1, 1)]
@@ -323,7 +323,7 @@ void gr_gate_act(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uniform G
 			let tv = v / (1.0f + exp(-v));
 			let hv = half(tv);
 			p.t_hi[int64_t(r) * p.rank + j] = hv;
-			p.t_lo[int64_t(r) * p.rank + j] = half(tv - float(hv));
+			if (p.has_lo != 0) p.t_lo[int64_t(r) * p.rank + j] = half(tv - float(hv));
 		}
 		else p.post[int64_t(r) * p.hc + (j - p.rank)] = 2.0f * sigm(v);
 	}

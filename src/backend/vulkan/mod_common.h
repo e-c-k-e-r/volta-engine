@@ -177,7 +177,7 @@ struct KdaChunkParams { uint64_t qkv, g_decay, beta, z, o_norm, state, slots, ou
 // Qwen4Exp kernels (src/kernels/slang/flash.slang)
 namespace engine::backend::impl {
 struct GrInitParams { uint64_t in_, x; int hidden, hc; };
-struct GrNormParams { uint64_t x, w, normed, prev_post, prev_y, hi, lo; int hidden, hc; float eps; int has_prev, has_hi; };
+struct GrNormParams { uint64_t x, w, normed, prev_post, prev_y, hi, lo; int hidden, hc; float eps; int has_prev, has_hi, has_lo; };
 struct GrGateParams { uint64_t normed, down, inject, t_out, post; int flat, rank, hc, has_inject; };
 struct GrGateSkParams { uint64_t normed, down, inject, partials; int flat, rank, outputs, rows; };
 struct GrGateReduceParams { uint64_t partials, t_out, post; int rank, hc, outputs, rows, slices; };
@@ -188,7 +188,7 @@ struct GrStreamNormParams { uint64_t x, w, out_; int hidden, hc; float eps; };
 struct GrBroadcastParams { uint64_t h, e, streams; int hidden, hc; };
 struct GrGemmParams { uint64_t a, w, out_; int m, n, k, accumulate; };
 struct GrSplitSumParams { uint64_t out_, parts; int64_t n; int splits, accumulate; };
-struct GrGateActParams { uint64_t z, t_hi, t_lo, post; int ld, rank, hc, has_inject; };
+struct GrGateActParams { uint64_t z, t_hi, t_lo, post; int ld, rank, hc, has_inject, has_lo; };
 struct GrUpEpilogueParams { uint64_t u, normed, mixed; int hidden, hc; };
 struct PleGateParams { uint64_t key, value, streams, wk, wq, wc, gated, normed; int hidden, hc; float eps, gate_scale; };
 struct PleConvParams { uint64_t normed, conv_w, ring, slots, pos, gated, streams; int channels, dilation; };

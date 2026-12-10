@@ -47,7 +47,7 @@ void GatedResidual::init_streams( const backend::half_t* in, float* x, int rows,
 void GatedResidual::norm( float* x, const backend::half_t* norm_w, float* normed, backend::half_t* normed_hi, backend::half_t* normed_lo, int rows, int hidden, int hc, float eps,
 	const float* prev_post, const backend::half_t* prev_y, backend::stream_t stream ) {
 	vki::GrNormParams p{ vki::dp( x ), vki::dp( norm_w ), vki::dp( normed ), vki::dp( prev_post ), vki::dp( prev_y ), vki::dp( normed_hi ), vki::dp( normed_lo ),
-		hidden, hc, eps, prev_y != nullptr ? 1 : 0, normed_hi != nullptr ? 1 : 0 };
+		hidden, hc, eps, prev_y != nullptr ? 1 : 0, normed_hi != nullptr ? 1 : 0, normed_lo != nullptr ? 1 : 0 };
 	vki::launch( "gr_norm", p, stream, rows, hc );
 }
 
@@ -114,7 +114,7 @@ void GatedResidual::gemm_f32( const backend::half_t* a, const backend::half_t* w
 }
 
 void GatedResidual::gate_act( const float* z, int ld, backend::half_t* t_hi, backend::half_t* t_lo, float* post, int rows, int rank, int hc, bool has_inject, backend::stream_t stream ) {
-	vki::GrGateActParams p{ vki::dp( z ), vki::dp( t_hi ), vki::dp( t_lo ), vki::dp( post ), ld, rank, hc, has_inject ? 1 : 0 };
+	vki::GrGateActParams p{ vki::dp( z ), vki::dp( t_hi ), vki::dp( t_lo ), vki::dp( post ), ld, rank, hc, has_inject ? 1 : 0, t_lo != nullptr ? 1 : 0 };
 	vki::launch( "gr_gate_act", p, stream, rows );
 }
 

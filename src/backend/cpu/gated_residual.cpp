@@ -49,7 +49,7 @@ void GatedResidual::norm( float* x, const backend::half_t* norm_w, float* normed
 				if ( normed_hi != nullptr ) {
 					const backend::half_t hi = f2h( nv );
 					normed_hi[base + d] = hi;
-					normed_lo[base + d] = f2h( nv - h2f( hi ) );
+					if ( normed_lo != nullptr ) normed_lo[base + d] = f2h( nv - h2f( hi ) );
 				}
 			}
 		}
@@ -134,7 +134,7 @@ void GatedResidual::gate_act( const float* z, int ld, backend::half_t* t_hi, bac
 				const float tv = v / ( 1.0f + std::exp( -v ) );
 				const backend::half_t hi = f2h( tv );
 				t_hi[static_cast<size_t>( r ) * rank + j] = hi;
-				t_lo[static_cast<size_t>( r ) * rank + j] = f2h( tv - h2f( hi ) );
+				if ( t_lo != nullptr ) t_lo[static_cast<size_t>( r ) * rank + j] = f2h( tv - h2f( hi ) );
 			}
 			else post[static_cast<size_t>( r ) * hc + ( j - rank )] = 2.0f * sigmoid( v );
 		}

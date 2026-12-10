@@ -445,6 +445,10 @@ if(ENGINE_BACKEND STREQUAL "VULKAN")
 	target_link_libraries(test_mtp PRIVATE engine_backend_vulkan pthread)
 	set_target_properties(test_mtp PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
 	add_dependencies(test_mtp slang_kernels)
+	add_executable(diag_rows tests/4_coherence/diag_rows.cpp ${ENGINE_VK_OBJECTS})
+	target_link_libraries(diag_rows PRIVATE engine_backend_vulkan pthread)
+	set_target_properties(diag_rows PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
+	add_dependencies(diag_rows slang_kernels)
 
 	# GGUF block types against the ggml fixtures (tests/tools/gguf_fixtures.py), same source as the CUDA and CPU builds
 	add_executable(bench_gguf_shapes tests/3_bench/bench_gguf_shapes.cpp ${ENGINE_VK_OBJECTS})
