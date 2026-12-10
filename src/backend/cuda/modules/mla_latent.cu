@@ -1247,7 +1247,8 @@ void attend_q( const pod::KVRef& kv, const pod::TensorView& q_lat, pod::TensorVi
 #if defined(USE_ROCM)
 	const bool pairs = false;   // the two-row tile does not fit an RDNA workgroup
 #else
-	const bool pairs = pairs_on && sel_idx != nullptr && sel_n != nullptr && !decode_rows && rows <= pod::MAX_ROWS && slot.row == 0;
+	static const bool exact_rows = runtime::options().exact_rows;   // verify rows of up to 16 (joint rounds) one at a time too
+	const bool pairs = pairs_on && sel_idx != nullptr && sel_n != nullptr && !decode_rows && !( exact_rows && rows <= 16 ) && rows <= pod::MAX_ROWS && slot.row == 0;
 #endif
 	if ( heads > 16 && ( !sparse_path || pairs ) ) {
 		// The other kernels take 16 heads: one group of 16 at a time (q_lat / o_lat are stored by group, the workspace is reused)

@@ -826,10 +826,10 @@ unsigned* router_done( cudaStream_t stream ) {
 	return done;
 }
 
-// router_mma_sigmoid_kernel's shape (GLM's router at decode rows: hidden 4096, 288 experts)
-bool fused_sigmoid_ok( int rows, int hidden_size, int num_experts, int top_k ) {
+// router_mma_sigmoid_kernel's shape (GLM's router at decode rows: hidden 4096, 288 experts; 9 to 16 rows in two launches, without a slot bias)
+bool fused_sigmoid_ok( int rows, int hidden_size, int num_experts, int top_k, bool slot_bias ) {
 	static const bool fused = engine::runtime::options().router_fused;
-	return fused && rows <= 8 && hidden_size == 4096 && num_experts == 288 && top_k <= 16;
+	return fused && rows <= ( slot_bias ? 8 : 16 ) && hidden_size == 4096 && num_experts == 288 && top_k <= 16;
 }
 }
 
@@ -854,14 +854,18 @@ void MoERouter::route_topk(
 	ENGINE_ASSERT( slot_bias == nullptr || d_rows != nullptr, "MoERouter::route_topk: a slot bias needs the rows' slots" );
 	ENGINE_ASSERT( top_k <= 16 && num_experts <= ROUTER_MAX_EXPERTS && hidden_size % 128 == 0, "MoERouter::route_topk: top_k / num_experts / hidden_size out of range" );
 	ENGINE_ASSERT( hidden_size / 128 <= ROUTER_MAX_KSLICES, "MoERouter::route_topk: hidden_size exceeds the router k slices" );
-	if ( fused_sigmoid_ok( rows, hidden_size, num_experts, top_k ) ) {
-		// one launch (router_mma_sigmoid_kernel), its completion count shared with the softmax router's
+	if ( fused_sigmoid_ok( rows, hidden_size, num_experts, top_k, slot_bias != nullptr ) ) {
+		// one launch a group of up to 8 rows (router_mma_sigmoid_kernel), its completion count shared with the softmax router's
 		unsigned* done = router_done( stream );
 		const int parts = hidden_size / 512;
 		float* partials = static_cast<float*>( engine::core::scratch( "moe.router_mma_parts", static_cast<size_t>( parts ) * 8 * num_experts * sizeof( float ) ) );
-		router_mma_sigmoid_kernel<8, 9><<<dim3( num_experts / 32, parts ), 256, 0, stream>>>( x.ptr<const half>(), router_weights.ptr<const half>(), partials, done,
-			e_score_bias.ptr<const float>(), slot_bias, d_rows, bias_stride, expert_bias, d_topk_indices, d_topk_weights, hidden_size, num_experts, top_k, rows,
-			routed_scaling_factor );
+		for ( int r0 = 0; r0 < rows; r0 += 8 ) {
+			const int rn = MIN( 8, rows - r0 );
+			router_mma_sigmoid_kernel<8, 9><<<dim3( num_experts / 32, parts ), 256, 0, stream>>>( x.ptr<const half>() + static_cast<size_t>( r0 ) * hidden_size,
+				router_weights.ptr<const half>(), partials, done, e_score_bias.ptr<const float>(), slot_bias, d_rows, bias_stride, expert_bias,
+				d_topk_indices + static_cast<size_t>( r0 ) * top_k, d_topk_weights + static_cast<size_t>( r0 ) * top_k, hidden_size, num_experts, top_k, rn,
+				routed_scaling_factor );
+		}
 		return;
 	}
 	int k_slices = 0;

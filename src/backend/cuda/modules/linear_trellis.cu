@@ -79,6 +79,20 @@ void LinearTrellis::forward(
 	const int m = x.shape[0];
 	const int k = trellis.shape[0] * 16;
 	const int n = trellis.shape[1] * 16;
+#if !defined(USE_ROCM)
+	// exact_rows: 9 to 16 rows as two calls of up to 8 (the GEMV's 16-row mode pairs rows in its fragments), so every row computes as it does alone
+	static const bool exact_rows = runtime::options().exact_rows;
+	if ( exact_rows && m > 8 && m <= 16 && bits <= 8 ) {
+		const size_t esz = out.dtype == pod::DType::FP32 ? sizeof( float ) : sizeof( half );
+		for ( int r0 = 0; r0 < m; r0 += 8 ) {
+			const int rn = MIN( 8, m - r0 );
+			const pod::TensorView xr = pod::make_tensor_2d( const_cast<half*>( x.ptr<const half>() ) + static_cast<size_t>( r0 ) * k, pod::DType::FP16, rn, k );
+			pod::TensorView yr = pod::make_tensor_2d( static_cast<char*>( out.data ) + static_cast<size_t>( r0 ) * n * esz, out.dtype, rn, n );
+			forward( xr, trellis, suh, svh, yr, bits, mcg, mul1, stream, volta_tiles );
+		}
+		return;
+	}
+#endif
 
 	int device = 0;
 	(void) cudaGetDevice( &device );

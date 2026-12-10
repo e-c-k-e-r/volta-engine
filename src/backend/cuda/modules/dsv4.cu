@@ -1871,7 +1871,7 @@ void DSV4::attend( const half* q, const uint8_t* ring, const uint8_t* comp_kv, c
 		// exact_rows: decode and verify rows (up to 8) keep a single row's split of the keys, in groups the partials hold, so a row sums its keys
 		// in the same order in any block; otherwise (and for larger chunks) the partials are spread over the rows
 		static const bool exact_rows = engine::runtime::options().exact_rows;
-		const bool row_split = exact_rows && rows <= pod::MAX_BATCH;
+		const bool row_split = exact_rows && rows <= 16;   // decode and verify rows, joint rounds included
 		for ( int r0 = 0; r0 < rows; ) {
 			const int nsplit_row = att_splits( tiles, 1 );
 			const int n = row_split ? std::min( rows - r0, std::max( 1, DSV4::ATTEND_PARTIALS / nsplit_row ) ) : std::min( rows - r0, DSV4::ATTEND_PARTIALS );
