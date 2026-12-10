@@ -77,6 +77,7 @@ tier2_fast() {
 		run $t gpu ./$t
 	done
 	run router_hashes router_hashes
+	run gemv_exact_rows sh -c "ENGINE_EXACT_ROWS=1 taskset -c 0-9 ./test_gemv_int8"
 	run all_reduce_2ranks sh -c "AR_RANKS=2 taskset -c 0-9 ./test_all_reduce"
 	run jinja_chat_templates ./test_jinja
 	run image_preprocess ./test_image

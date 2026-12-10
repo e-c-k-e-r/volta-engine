@@ -336,8 +336,8 @@ void lin_fwd( const pod::TensorView& x, const pod::LinearWeight& w, pod::TensorV
 	else engine::modules::DSV4::linear_fp8( x.ptr<const backend::half_t>(), w.w0.ptr<const uint8_t>(), w.w1.ptr<const uint8_t>(), out.ptr<backend::half_t>(), x.shape[0], w.w0.shape[1], w.w0.shape[0], scratch, stream );
 }
 
-// 2 to 4 projections in one launch when they are EXL3 weights of one width, codebook and tile order at one or two rows (the int8 GEMV over
-// their columns together): of the same input x, or projection i of xs[i]
+// 2 to 4 projections in one launch when they are EXL3 weights of one width, codebook and tile order at up to 16 rows (the GEMV over their
+// columns together): of the same input x, or projection i of xs[i]
 bool lin_trellis_multi( const pod::TensorView& x, int n, const pod::LinearWeight* const* w, pod::TensorView* const* out, backend::stream_t stream,
 	const pod::TensorView* xs = nullptr ) {
 	pod::TensorView tr[4], su[4], sv[4], in[4];

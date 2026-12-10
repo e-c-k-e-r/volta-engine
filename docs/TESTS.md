@@ -34,7 +34,7 @@ Benchmark baselines depend on the GPU power cap and clocks: record one per setti
 
 | Test | Tier | GPU | Checks |
 |---|---|---|---|
-| `test_trellis`, `test_gemv_int8` | 2 | yes | trellis (1 to 8 bits) and int8 GEMV kernels against FP32 references |
+| `test_trellis`, `test_gemv_int8` | 2 | yes | trellis (1 to 8 bits) and int8 GEMV kernels against FP32 references; `test_gemv_int8` with `ENGINE_EXACT_ROWS=1` (gate `gemv_exact_rows`): the tensor-core GEMV's rows and its several-projection launch in blocks of 2 to 16 bit-identical to the row alone, both tile orders |
 | `test_trellis_order` | 2 | yes | both EXL3 tile orders on the same random codes: the Volta reconstruction equals the permuted stock one bit for bit, and each order's GEMV / GEMM / reconstruct paths match a double-precision product from 1 to 48 rows (SM_70 builds; skips elsewhere) |
 | `test_trellis_decode` | 2 | yes | the trellis pair decode (on ROCm its RDNA form) against the 32-bit multiply form, every index of the three codebooks, bit for bit |
 | `test_quant_source <DeepSeek-V4.1 dir> [layer]` | 2 | yes | the quantizer's source reader (`SourceWeights`) on DeepSeek's MXFP4 experts and FP8 + E8M0 32 x 32 dense weights against a host decode of the same bytes, bit for bit (a directory with one shard of the layer is enough) |

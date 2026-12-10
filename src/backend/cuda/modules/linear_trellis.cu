@@ -146,7 +146,30 @@ bool trellis_forward_multi( const pod::TensorView* x, int count, const pod::Tens
 	pod::TensorView* const* out, int bits, bool mcg, bool mul1, cudaStream_t stream, bool volta_tiles ) {
 	if ( count < 2 || count > 4 || bits > 8 ) return false;
 	const int m = x[0].shape[0], k = trellis[0].shape[0] * 16;
-	if ( m > 2 || k % 128 ) return false;
+	// up to 16 rows: the int8 GEMV where exl3_gemv takes it, else the tensor-core GEMV over the projections together, 9 to 16 rows as two calls
+	// of up to 8 (under exact_rows the launch a single row takes, so every row computes as it does alone)
+	if ( m > 16 || k % 128 ) return false;
+	if ( m > 8 ) {
+		const bool fp32 = out[0]->dtype == pod::DType::FP32;
+		pod::TensorView xa[4], xb[4], oa[4], ob[4];
+		pod::TensorView* pa[4];
+		pod::TensorView* pb[4];
+		for ( int t = 0; t < count; ++t ) {
+			const int n = trellis[t].shape[1] * 16;
+			const size_t esz = fp32 ? sizeof( float ) : sizeof( half );
+			xa[t] = pod::make_tensor_2d( x[t].data, pod::DType::FP16, 8, k );
+			xb[t] = pod::make_tensor_2d( const_cast<half*>( x[t].ptr<const half>() ) + static_cast<size_t>( 8 ) * k, pod::DType::FP16, m - 8, k );
+			oa[t] = pod::make_tensor_2d( out[t]->data, out[t]->dtype, 8, n );
+			ob[t] = pod::make_tensor_2d( static_cast<char*>( out[t]->data ) + static_cast<size_t>( 8 ) * n * esz, out[t]->dtype, m - 8, n );
+			pa[t] = &oa[t];
+			pb[t] = &ob[t];
+		}
+		// both halves qualify alike (the same shapes but the row count)
+		if ( !trellis_forward_multi( xa, count, trellis, suh, svh, pa, bits, mcg, mul1, stream, volta_tiles ) ) return false;
+		const bool ok = trellis_forward_multi( xb, count, trellis, suh, svh, pb, bits, mcg, mul1, stream, volta_tiles );
+		ENGINE_ASSERT( ok, "trellis_forward_multi: the second half of a 9-16-row call declined after the first launched" );
+		return true;
+	}
 	const bool c_fp32 = out[0]->dtype == pod::DType::FP32;
 	const half* A[4];
 	const uint16_t* B[4];

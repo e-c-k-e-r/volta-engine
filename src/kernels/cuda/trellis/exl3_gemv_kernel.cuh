@@ -38,7 +38,29 @@
 #define EXL3_GEMV_SPLITK_WS ( EXL3_GEMV_SPLITK_MAX * EXL3_GEMV_MAX_M * 5120 )
 __device__ float g_exl3_gemv_splitk_ws[EXL3_GEMV_SPLITK_WS];
 
+// Several projections in one launch (exl3_gemv_multi when the int8 GEMV is off: exact_rows): tensor t reads its own input A[t] (size_m x
+// size_k, input scales suh[t], transformed into A_had + t size_m size_k) and owns the output columns n0[t] .. n0[t + 1) of the launch's
+// size_n, written to C[t] (size_m x its width). T = 0: the plain arguments. The decomposition is the summed width's at every row count
+#define EXL3_GEMV_MULTI_MAX 4
+struct GemvMulti {
+    int T;
+    int n0[EXL3_GEMV_MULTI_MAX + 1];
+    const half* A[EXL3_GEMV_MULTI_MAX];
+    const uint16_t* B[EXL3_GEMV_MULTI_MAX];
+    void* C[EXL3_GEMV_MULTI_MAX];
+    const half* suh[EXL3_GEMV_MULTI_MAX];
+    const half* svh[EXL3_GEMV_MULTI_MAX];
+};
+
 namespace exl3_gemv_ns {
+
+// the tensor of output column col (multi launches)
+__device__ __forceinline__ int multi_tensor(const GemvMulti& mt, int col)
+{
+    int t = 0;
+    while (t + 1 < mt.T && col >= mt.n0[t + 1]) ++t;
+    return t;
+}
 
 // mma.m16n8k16 with the A operand supplied as two FragB halves, fp16 accumulate.
 // On Turing this splits into the two k=8 halves it is already expressed as (a01 pairs with
@@ -325,7 +347,7 @@ inline __device__ uint4 ld_cs_v4(const uint4* ptr)
 
 template <int bits, bool c_fp32, int cb, int MMODE, int CFG, bool SMEM_STAGE>
 __global__ __launch_bounds__(CFG == 0 ? 512 : 256)
-void exl3_gemv_kernel(EXL3_GEMM_ARGS)
+void exl3_gemv_kernel(EXL3_GEMM_ARGS, const GemvMulti mt)
 {
     static_assert(bits == 2 || bits == 3 || bits == 4 || bits == 5 || bits == 6, "exl3_gemv_kernel supports 2, 3, 4, 5 and 6 bpw");
     static_assert(bits != 5 || (CFG == 1 && SMEM_STAGE), "5 bpw requires CFG 1 and SMEM_STAGE");
@@ -347,20 +369,25 @@ void exl3_gemv_kernel(EXL3_GEMM_ARGS)
 
     auto grid = cooperative_groups::this_grid();
 
-    // Input scales and Hadamard transform, same as exl3_gemm_kernel
+    // Input scales and Hadamard transform, same as exl3_gemm_kernel (multi: every tensor's input with its own scales)
+    const int mk = size_m * size_k;
     {
-        int total_warps = size_m * size_k / 128;
+        const int T_in = mt.T > 0 ? mt.T : 1;
+        int total_warps = T_in * mk / 128;
         int warps_grid = gridDim.x * gridDim.y * blockDim.x / 32;
         int this_warp = threadIdx.x / 32 + (blockDim.x / 32) * (blockIdx.x + blockIdx.y * gridDim.x);
 
         for(; this_warp < total_warps; this_warp += warps_grid)
+        {
+            const int ti = this_warp / (mk / 128), w = this_warp % (mk / 128);
             had_hf_r_128_inner<true, false, true>
             (
-                A + this_warp * 128,
-                A_had + this_warp * 128,
-                suh + (this_warp * 128) % size_k,
+                (mt.T > 0 ? mt.A[ti] : A) + w * 128,
+                A_had + (size_t) ti * mk + w * 128,
+                (mt.T > 0 ? mt.suh[ti] : suh) + (w * 128) % size_k,
                 0.088388347648f  // 1/sqrt(128)
             );
+        }
 
         grid.sync();
         A = A_had;
@@ -381,9 +408,9 @@ void exl3_gemv_kernel(EXL3_GEMM_ARGS)
     const int ks0 = k_slice_start + warp * chunk;
     const int myn = max(0, min(chunk, k_slice_end - ks0));
 
-    const uint32_t* B32 = (const uint32_t*) B;
-    const size_t slice_stride = (size_t) ntiles * TWORDS;   // uint32 per k-slice row
-    const half2* A2 = (const half2*) A;
+    const uint32_t* B32_0 = (const uint32_t*) B;
+    const size_t slice_stride_0 = (size_t) ntiles * TWORDS;   // uint32 per k-slice row
+    const half2* A2_0 = (const half2*) A;
     const half2 hzero = __half2half2(__ushort_as_half(0));
 
     // A fragment row indices for this lane
@@ -419,7 +446,20 @@ void exl3_gemv_kernel(EXL3_GEMM_ARGS)
 
     for (int group = blockIdx.x; group < num_groups; group += gridDim.x)
     {
-        const uint32_t* bp = B32 + (size_t) ks0 * slice_stride + group * WNT * TWORDS + lane;
+        // multi: the group's tensor, its weights, input and group index among its own columns
+        const uint32_t* B32 = B32_0;
+        size_t slice_stride = slice_stride_0;
+        const half2* A2 = A2_0;
+        int bgroup = group;
+        if (mt.T > 0)
+        {
+            const int tg = exl3_gemv_ns::multi_tensor(mt, group * COLS);
+            B32 = (const uint32_t*) mt.B[tg];
+            slice_stride = (size_t) ((mt.n0[tg + 1] - mt.n0[tg]) / 16) * TWORDS;
+            A2 = (const half2*) (A_had + (size_t) tg * mk);
+            bgroup = group - mt.n0[tg] / COLS;
+        }
+        const uint32_t* bp = B32 + (size_t) ks0 * slice_stride + bgroup * WNT * TWORDS + lane;
         const bool is_coalesced = ((uintptr_t) locks & 1) != 0;
         const bool is_zero_shfl = ((uintptr_t) locks & 2) != 0;
 
@@ -443,7 +483,7 @@ void exl3_gemv_kernel(EXL3_GEMM_ARGS)
             {
                 if (d < myn)
                 {
-                    const uint4* p4 = (const uint4*)(B32 + (size_t)(ks0 + d) * slice_stride + group * WNT * TWORDS);
+                    const uint4* p4 = (const uint4*)(B32 + (size_t)(ks0 + d) * slice_stride + bgroup * WNT * TWORDS);
                     pf4_0[d] = ld_cs_v4(p4 + lane);
                     if constexpr (bits == 5)
                     {
@@ -495,7 +535,7 @@ void exl3_gemv_kernel(EXL3_GEMM_ARGS)
 
                 if (i + PF < myn)
                 {
-                    const uint4* p4 = (const uint4*)(B32 + (size_t)(ks0 + i + PF) * slice_stride + group * WNT * TWORDS);
+                    const uint4* p4 = (const uint4*)(B32 + (size_t)(ks0 + i + PF) * slice_stride + bgroup * WNT * TWORDS);
                     pf4_0[d] = ld_cs_v4(p4 + lane);
                     if constexpr (bits == 5)
                     {
@@ -855,8 +895,17 @@ void exl3_gemv_kernel(EXL3_GEMM_ARGS)
             const int col = group * COLS + c;
             if (gridDim.y == 1)
             {
-                if constexpr (c_fp32) ((float*) C)[(size_t) r * size_n + col] = sum;
-                else                  ((half*)  C)[(size_t) r * size_n + col] = __float2half_rn(sum);
+                void* Ct = C;
+                int nt = size_n, ct = col;
+                if (mt.T > 0)
+                {
+                    const int tg = exl3_gemv_ns::multi_tensor(mt, col);
+                    Ct = mt.C[tg];
+                    nt = mt.n0[tg + 1] - mt.n0[tg];
+                    ct = col - mt.n0[tg];
+                }
+                if constexpr (c_fp32) ((float*) Ct)[(size_t) r * nt + ct] = sum;
+                else                  ((half*)  Ct)[(size_t) r * nt + ct] = __float2half_rn(sum);
             }
             else
             {
@@ -878,8 +927,17 @@ void exl3_gemv_kernel(EXL3_GEMM_ARGS)
             float sum = 0.0f;
             for (int s = 0; s < (int) gridDim.y; ++s)
                 sum += g_exl3_gemv_splitk_ws[(size_t) s * total + idx];
-            if constexpr (c_fp32) ((float*) C)[idx] = sum;
-            else                  ((half*)  C)[idx] = __float2half_rn(sum);
+            void* Ct = C;
+            size_t o = idx;
+            if (mt.T > 0)
+            {
+                const int r = idx / size_n, col = idx % size_n;
+                const int tg = exl3_gemv_ns::multi_tensor(mt, col);
+                Ct = mt.C[tg];
+                o = (size_t) r * (mt.n0[tg + 1] - mt.n0[tg]) + col - mt.n0[tg];
+            }
+            if constexpr (c_fp32) ((float*) Ct)[o] = sum;
+            else                  ((half*)  Ct)[o] = __float2half_rn(sum);
         }
     }
 
@@ -893,20 +951,33 @@ void exl3_gemv_kernel(EXL3_GEMM_ARGS)
 
         for(; this_warp < total_warps; this_warp += warps_grid)
         {
+            void* Ct = C;
+            const half* svt = svh;
+            size_t o = (size_t) this_warp * 128;
+            int so = (this_warp * 128) % size_n;
+            if (mt.T > 0)
+            {
+                const int r = this_warp / (size_n / 128), col = (this_warp % (size_n / 128)) * 128;
+                const int tg = exl3_gemv_ns::multi_tensor(mt, col);
+                Ct = mt.C[tg];
+                svt = mt.svh[tg];
+                so = col - mt.n0[tg];
+                o = (size_t) r * (mt.n0[tg + 1] - mt.n0[tg]) + so;
+            }
             if constexpr (c_fp32)
                 had_ff_r_128_inner<false, true, true>
                 (
-                    ((const float*) C) + this_warp * 128,
-                    ((float*) C) + this_warp * 128,
-                    svh + (this_warp * 128) % size_n,
+                    ((const float*) Ct) + o,
+                    ((float*) Ct) + o,
+                    svt + so,
                     0.088388347648f  // 1/sqrt(128)
                 );
             else
                 had_hf_r_128_inner<false, true, true>
                 (
-                    ((const half*) C) + this_warp * 128,
-                    ((half*) C) + this_warp * 128,
-                    svh + (this_warp * 128) % size_n,
+                    ((const half*) Ct) + o,
+                    ((half*) Ct) + o,
+                    svt + so,
                     0.088388347648f  // 1/sqrt(128)
                 );
         }

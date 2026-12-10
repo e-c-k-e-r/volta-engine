@@ -239,6 +239,155 @@ void run_multi( int k_dim, std::initializer_list<int> widths, int K, pod::Memory
 	}
 }
 
+// exact_rows (ENGINE_EXACT_ROWS=1, the int8 path off): the tensor-core GEMV's rows in blocks of 2 to 16 bit-identical to the row computed
+// alone, in both tile orders, with the times a call
+void run_exact_rows( int k_dim, int n_dim, int K, pod::MemoryArena& arena, cudaStream_t stream, bool volta = false ) {
+	constexpr int R = 16;
+	engine::core::arena_reset( arena );
+	unsigned int seed = 12345u + static_cast<unsigned int>( k_dim * 31 + n_dim + K );
+	auto rnd = [&] ( float scale ) {
+		seed = seed * 1664525u + 1013904223u;
+		return __float2half_rn( ( static_cast<float>( seed & 0xffff ) / 65536.0f - 0.5f ) * scale );
+	};
+	const size_t tn = static_cast<size_t>( k_dim / 16 ) * ( n_dim / 16 ) * ( 16 * K );
+	std::vector<half> hx( static_cast<size_t>( R ) * k_dim ), hsu( k_dim ), hsv( n_dim );
+	std::vector<uint16_t> ht( tn );
+	for ( auto& v : hx ) v = rnd( 0.4f );
+	for ( auto& v : hsu ) v = rnd( 0.2f );
+	for ( auto& v : hsv ) v = rnd( 0.2f );
+	for ( auto& v : ht ) { seed = seed * 1664525u + 1013904223u; v = static_cast<uint16_t>( seed & 0xffff ); }
+	int xs[2] = { R, k_dim }, ts[3] = { k_dim / 16, n_dim / 16, 16 * K }, ss[1] = { k_dim }, vs[1] = { n_dim }, os[2] = { R, n_dim };
+	pod::TensorView x = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, xs, 2 );
+	pod::TensorView tr = engine::core::arena_alloc_tensor( arena, pod::DType::UINT16, ts, 3 );
+	pod::TensorView su = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, ss, 1 );
+	pod::TensorView sv = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, vs, 1 );
+	pod::TensorView out = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, os, 2 );
+	CUDA_CHECK( cudaMemcpy( x.data, hx.data(), hx.size() * sizeof( half ), cudaMemcpyHostToDevice ) );
+	CUDA_CHECK( cudaMemcpy( tr.data, ht.data(), tn * sizeof( uint16_t ), cudaMemcpyHostToDevice ) );
+	CUDA_CHECK( cudaMemcpy( su.data, hsu.data(), k_dim * sizeof( half ), cudaMemcpyHostToDevice ) );
+	CUDA_CHECK( cudaMemcpy( sv.data, hsv.data(), n_dim * sizeof( half ), cudaMemcpyHostToDevice ) );
+	auto rows_view = [&]( pod::TensorView t, int r0, int rows, int cols ) {
+		return pod::make_tensor_2d( static_cast<half*>( t.data ) + static_cast<size_t>( r0 ) * cols, pod::DType::FP16, rows, cols );
+	};
+	std::vector<uint16_t> alone( static_cast<size_t>( R ) * n_dim ), blk( static_cast<size_t>( R ) * n_dim );
+	for ( int r = 0; r < R; ++r ) {
+		pod::TensorView xr = rows_view( x, r, 1, k_dim ), yr = rows_view( out, r, 1, n_dim );
+		engine::modules::LinearTrellis::forward( xr, tr, su, sv, yr, K, false, true, stream, volta );
+	}
+	CUDA_CHECK( cudaStreamSynchronize( stream ) );
+	CUDA_CHECK( cudaMemcpy( alone.data(), out.data, alone.size() * 2, cudaMemcpyDeviceToHost ) );
+	cudaEvent_t e0, e1;
+	CUDA_CHECK( cudaEventCreate( &e0 ) );
+	CUDA_CHECK( cudaEventCreate( &e1 ) );
+	std::printf( "  exact rows k%-5d n%-6d %db%s:", k_dim, n_dim, K, volta ? " volta" : "" );
+	for ( int m : { 1, 2, 3, 4, 5, 8, 12, 16 } ) {
+		pod::TensorView xm = rows_view( x, 0, m, k_dim ), ym = rows_view( out, 0, m, n_dim );
+		CUDA_CHECK( cudaMemset( out.data, 0, blk.size() * 2 ) );
+		engine::modules::LinearTrellis::forward( xm, tr, su, sv, ym, K, false, true, stream, volta );
+		CUDA_CHECK( cudaEventRecord( e0, stream ) );
+		for ( int i = 0; i < 20; ++i ) engine::modules::LinearTrellis::forward( xm, tr, su, sv, ym, K, false, true, stream, volta );
+		CUDA_CHECK( cudaEventRecord( e1, stream ) );
+		CUDA_CHECK( cudaStreamSynchronize( stream ) );
+		float ms = 0.0f;
+		CUDA_CHECK( cudaEventElapsedTime( &ms, e0, e1 ) );
+		CUDA_CHECK( cudaMemcpy( blk.data(), out.data, static_cast<size_t>( m ) * n_dim * 2, cudaMemcpyDeviceToHost ) );
+		int bad = 0;
+		for ( size_t i = 0; i < static_cast<size_t>( m ) * n_dim; ++i ) bad += blk[i] != alone[i];
+		std::printf( " m%d %.1fus%s", m, ms * 1000.0f / 20, bad ? " DIFFERS" : "" );
+		ENGINE_ASSERT( bad == 0, "exact rows: a block row differs from the row alone" );
+	}
+	std::printf( "\n" );
+	CUDA_CHECK( cudaEventDestroy( e0 ) );
+	CUDA_CHECK( cudaEventDestroy( e1 ) );
+}
+
+// exact_rows: several projections in one launch (trellis_forward_multi on the tensor-core GEMV), each row of a block bit-identical to the
+// row alone, and within rounding of the projections run one by one
+void run_multi_exact( int k_dim, std::initializer_list<int> widths, int K, pod::MemoryArena& arena, cudaStream_t stream, bool volta ) {
+	constexpr int R = 16;
+	engine::core::arena_reset( arena );
+	const int T = static_cast<int>( widths.size() );
+	std::vector<int> n( widths );
+	unsigned int seed = 777u + static_cast<unsigned int>( k_dim + 13 * T + K );
+	auto rnd = [&] ( float scale ) {
+		seed = seed * 1664525u + 1013904223u;
+		return __float2half_rn( ( static_cast<float>( seed & 0xffff ) / 65536.0f - 0.5f ) * scale );
+	};
+	std::vector<pod::TensorView> x( T ), tr( T ), su( T ), sv( T ), o( T ), o1( T );
+	for ( int t = 0; t < T; ++t ) {
+		const size_t tn = static_cast<size_t>( k_dim / 16 ) * ( n[t] / 16 ) * ( 16 * K );
+		std::vector<half> hx( static_cast<size_t>( R ) * k_dim ), hsu( k_dim ), hsv( n[t] );
+		std::vector<uint16_t> ht( tn );
+		for ( auto& v : hx ) v = rnd( 0.4f );
+		for ( auto& v : hsu ) v = rnd( 0.2f );
+		for ( auto& v : hsv ) v = rnd( 0.2f );
+		for ( auto& v : ht ) { seed = seed * 1664525u + 1013904223u; v = static_cast<uint16_t>( seed & 0xffff ); }
+		int xs[2] = { R, k_dim }, ts[3] = { k_dim / 16, n[t] / 16, 16 * K }, ss[1] = { k_dim }, vs[1] = { n[t] }, os[2] = { R, n[t] };
+		x[t] = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, xs, 2 );
+		tr[t] = engine::core::arena_alloc_tensor( arena, pod::DType::UINT16, ts, 3 );
+		su[t] = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, ss, 1 );
+		sv[t] = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, vs, 1 );
+		o[t] = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, os, 2 );
+		o1[t] = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, os, 2 );
+		CUDA_CHECK( cudaMemcpy( x[t].data, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice ) );
+		CUDA_CHECK( cudaMemcpy( tr[t].data, ht.data(), tn * 2, cudaMemcpyHostToDevice ) );
+		CUDA_CHECK( cudaMemcpy( su[t].data, hsu.data(), k_dim * 2, cudaMemcpyHostToDevice ) );
+		CUDA_CHECK( cudaMemcpy( sv[t].data, hsv.data(), n[t] * 2, cudaMemcpyHostToDevice ) );
+	}
+	auto rows = [&]( const pod::TensorView& v, int r0, int m, int cols ) {
+		return pod::make_tensor_2d( static_cast<half*>( v.data ) + static_cast<size_t>( r0 ) * cols, pod::DType::FP16, m, cols );
+	};
+	auto multi = [&]( int r0, int m, std::vector<pod::TensorView>& dst ) {
+		std::vector<pod::TensorView> xv( T ), ov( T );
+		std::vector<pod::TensorView*> op( T );
+		for ( int t = 0; t < T; ++t ) { xv[t] = rows( x[t], r0, m, k_dim ); ov[t] = rows( dst[t], r0, m, n[t] ); op[t] = &ov[t]; }
+		ENGINE_ASSERT( engine::modules::trellis_forward_multi( xv.data(), T, tr.data(), su.data(), sv.data(), op.data(), K, false, true, stream, volta ),
+			"multi exact: declined" );
+	};
+	for ( int r = 0; r < R; ++r ) multi( r, 1, o1 );
+	// one by one, for the rounding check
+	std::vector<half> alone( n[0] );
+	{
+		pod::TensorView xr = rows( x[0], 0, 1, k_dim ), yr = rows( o[0], 0, 1, n[0] );
+		engine::modules::LinearTrellis::forward( xr, tr[0], su[0], sv[0], yr, K, false, true, stream, volta );
+		CUDA_CHECK( cudaStreamSynchronize( stream ) );
+		CUDA_CHECK( cudaMemcpy( alone.data(), o[0].data, n[0] * 2, cudaMemcpyDeviceToHost ) );
+	}
+	std::printf( "  exact multi k%-5d T%d %db%s:", k_dim, T, K, volta ? " volta" : "" );
+	for ( int m : { 1, 2, 3, 5, 8, 12, 16 } ) {
+		for ( int t = 0; t < T; ++t ) CUDA_CHECK( cudaMemset( o[t].data, 0, static_cast<size_t>( R ) * n[t] * 2 ) );
+		multi( 0, m, o );
+		CUDA_CHECK( cudaStreamSynchronize( stream ) );
+		int bad = 0;
+		for ( int t = 0; t < T; ++t ) {
+			std::vector<uint16_t> a( static_cast<size_t>( m ) * n[t] ), b( a.size() );
+			CUDA_CHECK( cudaMemcpy( a.data(), o[t].data, a.size() * 2, cudaMemcpyDeviceToHost ) );
+			CUDA_CHECK( cudaMemcpy( b.data(), o1[t].data, b.size() * 2, cudaMemcpyDeviceToHost ) );
+			for ( size_t i = 0; i < a.size(); ++i ) bad += a[i] != b[i];
+		}
+		cudaEvent_t e0, e1;
+		CUDA_CHECK( cudaEventCreate( &e0 ) );
+		CUDA_CHECK( cudaEventCreate( &e1 ) );
+		CUDA_CHECK( cudaEventRecord( e0, stream ) );
+		for ( int i = 0; i < 20; ++i ) multi( 0, m, o );   // the time a call
+		CUDA_CHECK( cudaEventRecord( e1, stream ) );
+		CUDA_CHECK( cudaStreamSynchronize( stream ) );
+		float ms = 0.0f;
+		CUDA_CHECK( cudaEventElapsedTime( &ms, e0, e1 ) );
+		CUDA_CHECK( cudaEventDestroy( e0 ) );
+		CUDA_CHECK( cudaEventDestroy( e1 ) );
+		std::printf( " m%d %.1fus%s", m, ms * 50.0f, bad ? " DIFFERS" : "" );
+		ENGINE_ASSERT( bad == 0, "exact multi: a block row differs from the row alone" );
+	}
+	std::vector<half> m1( n[0] );
+	CUDA_CHECK( cudaMemcpy( m1.data(), o1[0].data, n[0] * 2, cudaMemcpyDeviceToHost ) );
+	double dot = 0, na = 0, nb = 0;
+	for ( int j = 0; j < n[0]; ++j ) { const double a = __half2float( alone[j] ), b = __half2float( m1[j] ); dot += a * b; na += a * a; nb += b * b; }
+	const double cos = dot / ( std::sqrt( na * nb ) + 1e-30 );
+	std::printf( " | vs alone cos %.7f\n", cos );
+	ENGINE_ASSERT( cos >= 0.99999, "exact multi: differs from the projection alone beyond rounding" );
+}
+
 } // namespace
 
 int main() {
@@ -248,8 +397,9 @@ int main() {
 
 	CUDA_CHECK( cudaSetDevice( 0 ) );
 	g_int8_on = exl3_gemv_int8_enabled();
-	ENGINE_ASSERT( g_int8_on, "the int8 GEMV path is disabled" );
-	std::printf( "[*] int8 GEMV enabled, max K = %d\n", exl3_gemv_int8_max_k( 0 ) );
+	const bool exact = !g_int8_on && std::getenv( "ENGINE_EXACT_ROWS" ) != nullptr;   // exact_rows turns the int8 path off: the row checks only
+	ENGINE_ASSERT( g_int8_on || exact, "the int8 GEMV path is disabled" );
+	std::printf( exact ? "[*] exact_rows: the tensor-core GEMV's block rows\n" : "[*] int8 GEMV enabled, max K = %d\n", exl3_gemv_int8_max_k( 0 ) );
 
 	cudaStream_t stream;
 	CUDA_CHECK( cudaStreamCreate( &stream ) );
@@ -267,13 +417,35 @@ int main() {
 		{ "attn q+gate", 5120, 3072, 4 },
 		{ "mlp gate/up 5b", 5120, 4352, 5 },
 	};
-	for ( const auto& sh : shapes ) run_shape( sh, 1, arena, stream );
+	for ( const auto& sh : shapes ) if ( !exact ) run_shape( sh, 1, arena, stream );
 	// DeepSeek-V4.1's projections of one input (wq_a + wkv, the shared expert's gate + up, with the compressor's two), and of one input each
-	run_multi( 5120, { 1280, 512 }, 5, arena, stream );
-	run_multi( 5120, { 512, 512 }, 5, arena, stream );
-	run_multi( 5120, { 1280, 512, 512, 512 }, 5, arena, stream );
-	run_multi( 2560, { 1024, 1024 }, 4, arena, stream );
-	run_multi( 4096, { 1024, 1024 }, 5, arena, stream, true );   // the output groups (wo_a) of a rank
+	if ( !exact ) {
+		run_multi( 5120, { 1280, 512 }, 5, arena, stream );
+		run_multi( 5120, { 512, 512 }, 5, arena, stream );
+		run_multi( 5120, { 1280, 512, 512, 512 }, 5, arena, stream );
+		run_multi( 2560, { 1024, 1024 }, 4, arena, stream );
+		run_multi( 4096, { 1024, 1024 }, 5, arena, stream, true );   // the output groups (wo_a) of a rank
+	}
+	if ( exact ) {
+		for ( const auto& sh : shapes ) run_exact_rows( sh.k, sh.n, sh.bits, arena, stream );
+		run_exact_rows( 5120, 61952, 6, arena, stream );   // a head shard
+		run_exact_rows( 4096, 1024, 3, arena, stream );
+		run_exact_rows( 16384, 1280, 2, arena, stream );
+		if ( engine::modules::trellis_volta_tiles_supported() ) {
+			for ( const auto& sh : shapes ) run_exact_rows( sh.k, sh.n, sh.bits, arena, stream, true );
+			run_exact_rows( 5120, 61952, 6, arena, stream, true );
+			run_exact_rows( 4096, 1024, 3, arena, stream, true );
+			run_exact_rows( 16384, 1280, 2, arena, stream, true );
+		}
+		// DeepSeek-V4.1's projections of one input in both orders
+		for ( bool volta : { false, true } ) {
+			if ( volta && !engine::modules::trellis_volta_tiles_supported() ) continue;
+			run_multi_exact( 5120, { 1280, 512 }, 4, arena, stream, volta );
+			run_multi_exact( 5120, { 1280, 512, 512, 512 }, 4, arena, stream, volta );
+			run_multi_exact( 1280, { 8192, 1024 }, 4, arena, stream, volta );
+			run_multi_exact( 4096, { 1024, 1024 }, 5, arena, stream, volta );
+		}
+	}
 
 	CUDA_CHECK( cudaStreamDestroy( stream ) );
 	engine::core::arena_destroy( arena );

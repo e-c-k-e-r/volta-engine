@@ -15,7 +15,8 @@ bool exl3_gemv_try_launch(
 	int device,
 	cudaStream_t stream,
 	void** launched_kernel = nullptr,
-	bool force = false
+	bool force = false,
+	const void* multi = nullptr   // GemvMulti (exl3_gemv_kernel.cuh): several projections, size_n their summed width
 );
 
 void exl3_gemv(
@@ -35,8 +36,9 @@ void exl3_gemv(
 	cudaStream_t stream = nullptr
 );
 
-// count (2 to 4) projections in one launch, tensor t of input A[t] [size_m, size_k], where exl3_gemv would take the int8 GEMV for each:
-// every tensor of width K and the codebook flags, size_n[t] outputs, multiples of 256. False when the call does not qualify (nothing enqueued)
+// count (2 to 4) projections in one launch, tensor t of input A[t] [size_m, size_k]: every tensor of width K and the codebook flags,
+// size_n[t] outputs, multiples of 256. The int8 GEMV where exl3_gemv would take it for each, else the tensor-core GEMV over their columns
+// together, 1 to 8 rows (a row computes alike at every row count). False when the call does not qualify (nothing enqueued)
 bool exl3_gemv_multi(
 	const half* const* A,
 	int count,

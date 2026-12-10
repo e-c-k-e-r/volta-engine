@@ -139,10 +139,10 @@ bool check_layout( const char* model_dir, Qwen4ExpConfig& c, bool log ) {
 
 // The router kernel reads the gate as [hidden, experts]; the checkpoint stores [experts, hidden]. rows (not null): also the stored layout,
 // [experts, hidden], for router_dump's logits GEMM (out = x w^T)
-// 2 to 4 EXL3 projections of the same input in one launch (the int8 GEMV over their columns together) at one or two rows, when they are of one width, codebook and tile
+// 2 to 4 EXL3 projections of the same input in one launch (the GEMV over their columns together) at up to 16 rows, when they are of one width, codebook and tile
 // order: false when they do not qualify, nothing launched (the caller runs them one by one)
 bool trellis_multi( const pod::TensorView& x, int n, const pod::LinearWeight* const* w, pod::TensorView* const* out, backend::stream_t stream ) {
-	if ( x.ndim < 2 || x.shape[0] > 2 ) return false;
+	if ( x.ndim < 2 ) return false;
 	pod::TensorView tr[4], su[4], sv[4], in[4];
 	for ( int i = 0; i < n; ++i ) {
 		if ( w[i]->type != pod::QuantType::TRELLIS || w[i]->extended() || w[i]->bits != w[0]->bits || w[i]->mcg != w[0]->mcg || w[i]->volta_tiles != w[0]->volta_tiles ) return false;

@@ -88,7 +88,8 @@ bool exl3_gemv_try_launch(
 	int device,
 	cudaStream_t stream,
 	void** launched_kernel,
-	bool force
+	bool force,
+	const void* multi
 ) {
 	if ( !has_su_sv ) return false;
 	if ( K < 2 || K > 6 ) return false;
@@ -98,7 +99,9 @@ bool exl3_gemv_try_launch(
 
 	int mode = force ? 2 : 1;
 	int cc = engine::modules::trellis_get_cc( device );
-	int mmode = size_m == 1 ? 0 : size_m <= 8 ? 1 : 2;
+	// One row in the Volta tile order on the 2-to-8-row kernel: as fast or faster than the one-row kernel (5120 x 4352 at 4 bits 44 -> 29.5 us),
+	// and a row then computes as it does in a block of up to 8 (the one-row kernel's 3-bit rows differ in the last bits)
+	int mmode = ( size_m == 1 && !EXL3_VOLTA_LAYOUT ) ? 0 : size_m <= 8 ? 1 : 2;
 	int num_sms = engine::modules::trellis_get_num_sms( device );
 
 	auto& cache = occ_cache[device < ENGINE_NUM_GPUS ? device : 0];
@@ -156,19 +159,22 @@ bool exl3_gemv_try_launch(
 
 	uintptr_t flags = 0;
 	int* flags_ptr = (int*) flags;
-	void* saved_arg6 = kernel_args[6];
-	kernel_args[6] = (void*) &flags_ptr;
+	GemvMulti mt{};
+	if ( multi != nullptr ) mt = *static_cast<const GemvMulti*>( multi );
+	void* args[11];
+	for ( int i = 0; i < 10; ++i ) args[i] = kernel_args[i];
+	args[6] = (void*) &flags_ptr;
+	args[10] = (void*) &mt;
 
 	cudaError_t err = cudaLaunchCooperativeKernel(
 		kernel,
 		dim3( gx, gy, 1 ),
 		dim3( block_dim ),
-		kernel_args,
+		args,
 		0,
 		stream
 	);
 
-	kernel_args[6] = saved_arg6;
 	if ( err != cudaSuccess ) return false;
 
 	if ( launched_kernel ) *launched_kernel = kernel;
@@ -268,7 +274,35 @@ bool exl3_gemv_multi(
 #else
 	int device = 0;
 	(void) cudaGetDevice( &device );
-	if ( EXL3_VOLTA_LAYOUT && size_m == 2 && K >= 4 ) return false;   // exl3_gemv's tensor-core choice at two rows in the Volta order
-	return exl3_gemv_int8_multi( A, count, B, C, suh, svh, size_n, size_m, size_k, K, mcg, mul1, c_fp32, device, stream );
+	// The int8 GEMV for the rows exl3_gemv gives it (one, and two but in the Volta order from 4 bits)
+	if ( exl3_gemv_int8_enabled() && size_m <= 2 && !( EXL3_VOLTA_LAYOUT && size_m == 2 && K >= 4 ) )
+		return exl3_gemv_int8_multi( A, count, B, C, suh, svh, size_n, size_m, size_k, K, mcg, mul1, c_fp32, device, stream );
+	// Else the tensor-core GEMV over the projections' columns together (one launch: its syncs, and a grid the narrow projections fill together)
+	if ( count < 2 || count > EXL3_GEMV_MULTI_MAX || size_m < 1 || size_m > 8 || size_k % 128 ) return false;
+	GemvMulti mt{};
+	mt.T = count;
+	for ( int t = 0; t < count; ++t ) {
+		if ( size_n[t] % 128 || suh[t] == nullptr || svh[t] == nullptr ) return false;
+		mt.n0[t + 1] = mt.n0[t] + size_n[t];
+		mt.A[t] = A[t];
+		mt.B[t] = B[t];
+		mt.C[t] = C[t];
+		mt.suh[t] = suh[t];
+		mt.svh[t] = svh[t];
+	}
+	const int cb = mcg ? 1 : mul1 ? 2 : 0;
+	half* A_had = engine::modules::trellis_get_workspace( device, static_cast<size_t>( count ) * size_m * size_k * sizeof( half ) );
+	int* locks = engine::modules::trellis_get_locks( device );
+	const half* A0 = A[0];
+	const uint16_t* B0 = B[0];
+	void* C0 = C[0];
+	const half* su0 = suh[0];
+	const half* sv0 = svh[0];
+	int n_total = mt.n0[count];
+	void* kernel_args[] = { (void*) &A0, (void*) &B0, (void*) &C0, (void*) &size_m, (void*) &size_k, (void*) &n_total, (void*) &locks, (void*) &su0,
+		(void*) &A_had, (void*) &sv0 };
+	// the column groups of every tensor whole (the wide configuration's 64 columns)
+	for ( int t = 0; t < count; ++t ) if ( size_n[t] % 64 ) return false;
+	return exl3_gemv_try_launch( kernel_args, size_m, size_k, n_total, K, cb, c_fp32, true, device, stream, nullptr, true, &mt );
 #endif
 }
