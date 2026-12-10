@@ -176,7 +176,8 @@ int main( int argc, char** argv ) {
 			size_t d = 0;
 			while ( d < plain.tokens.size() && d < spec.tokens.size() && plain.tokens[d] == spec.tokens[d] ) ++d;
 			bool same = plain.tokens == spec.tokens;
-			if ( !same && d < spec.tokens.size() ) same = one_ulp_tie( mc, jp[i], plain.tokens, d, spec.tokens[d], std::max( 0.25f, max_gap ) );
+			// exact_rows: a joint block's rows (up to 16) compute as single rows do, so the rounds match plain decoding token for token
+			if ( !same && d < spec.tokens.size() && !engine::runtime::options().exact_rows ) same = one_ulp_tie( mc, jp[i], plain.tokens, d, spec.tokens[d], std::max( 0.25f, max_gap ) );
 			std::printf( "[%s] joint slot %zu (%zu tokens): %d rounds, accepted %d / %d, first difference at %zu of %zu\n", same ? "ok" : "FAIL", i, jp[i].size(), spec.rounds,
 				spec.accepted, spec.proposed, d, plain.tokens.size() );
 			if ( !same ) std::printf( "   plain %s\n   joint %s\n", test::format_tokens( plain.tokens, 24 ).c_str(), test::format_tokens( spec.tokens, 24 ).c_str() );

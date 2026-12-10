@@ -47,6 +47,21 @@ void LinearNVFP4::forward(
 	const half* x_ptr = x.ptr<const half>();
 	half* y_ptr = out.ptr<half>();
 
+#if !defined(USE_ROCM)
+	// exact_rows: 9 to 16 rows as two calls of the 8-row kernels, so every row computes as it does alone (the 9-16-row kernels split the work
+	// across rows otherwise); the weights are read twice
+	static const bool exact_rows = engine::runtime::options().exact_rows;
+	if ( exact_rows && m > 8 && m <= 16 ) {
+		for ( int r0 = 0; r0 < m; r0 += 8 ) {
+			const int rn = MIN( 8, m - r0 );
+			const pod::TensorView xr = pod::make_tensor_2d( const_cast<half*>( x_ptr ) + static_cast<size_t>( r0 ) * k, pod::DType::FP16, rn, k );
+			pod::TensorView yr = pod::make_tensor_2d( y_ptr + static_cast<size_t>( r0 ) * n, pod::DType::FP16, rn, n );
+			forward( xr, codes, scales, gscale, yr, stream );
+		}
+		return;
+	}
+#endif
+
 	dim3 grid( n / 32 );
 
 #if defined(USE_ROCM)

@@ -883,17 +883,17 @@ void MoERouter::route_topk(
 }
 
 namespace {
-// router_mma_softmax_kernel's shapes (the decode rows of the fused router)
+// router_mma_softmax_kernel's shapes (the decode rows of the fused router: up to 8 a launch, 9 to 16 in two, a row routed as it is alone)
 bool fused_router_ok( int rows, int hidden_size, int num_experts, int top_k ) {
 	static const bool fused = engine::runtime::options().router_fused;
 	const int parts = hidden_size / 512, epl = num_experts / 32;
-	return fused && rows <= 8 && hidden_size % 512 == 0 && num_experts % 32 == 0 && top_k <= 16 &&
+	return fused && rows <= 16 && hidden_size % 512 == 0 && num_experts % 32 == 0 && top_k <= 16 &&
 		( ( parts == 4 && ( epl == 8 || epl == 16 ) ) || ( ( parts == 5 || parts == 1 ) && epl == 16 ) );
 }
 }
 
 bool MoERouter::shared_route_ok( int rows, int hidden_size, int num_experts, int top_k ) {
-	return rows >= 1 && top_k < 16 && num_experts <= ROUTER_MAX_EXPERTS && fused_router_ok( rows, hidden_size, num_experts, top_k );
+	return rows >= 1 && rows <= 8 && top_k < 16 && num_experts <= ROUTER_MAX_EXPERTS && fused_router_ok( rows, hidden_size, num_experts, top_k );
 }
 
 void MoERouter::route_softmax_topk(
@@ -921,16 +921,23 @@ void MoERouter::route_softmax_topk(
 		unsigned* done = router_done( stream );
 		float* partials = static_cast<float*>( engine::core::scratch( "moe.router_mma_parts", static_cast<size_t>( parts ) * 8 * num_experts * sizeof( float ) ) );
 		const dim3 grid( num_experts / 32, parts );
-		// the NVFP4 dispatch too when asked (a local expert count that fits the kernel's shared counts)
-		const bool disp = dispatch != nullptr && dispatch->disp != nullptr && dispatch->num_local <= ROUTER_MAX_EXPERTS;
-		#define ROUTER_MMA( P, L ) ( shared_slot ? router_mma_softmax_kernel<P, L, true> : router_mma_softmax_kernel<P, L> )<<<grid, 256, 0, stream>>>( x.ptr<const half>(), \
-			router_weights.ptr<const half>(), partials, done, d_topk_indices, d_topk_weights, hidden_size, num_experts, top_k, rows, round_fp16, disp ? dispatch->disp : nullptr, \
-			disp ? dispatch->min_expert : 0, disp ? dispatch->num_local : 0, disp ? dispatch->heat : nullptr )
-		if ( parts == 4 && epl == 8 ) ROUTER_MMA( 4, 8 );
-		else if ( parts == 4 ) ROUTER_MMA( 4, 16 );
-		else if ( parts == 5 ) ROUTER_MMA( 5, 16 );
-		else ROUTER_MMA( 1, 16 );   // hidden 512 (test_ops_flash's router case)
-		#undef ROUTER_MMA
+		// the NVFP4 dispatch too when asked (a local expert count that fits the kernel's shared counts; one launch only: the dispatch covers its rows)
+		const bool disp = rows <= 8 && dispatch != nullptr && dispatch->disp != nullptr && dispatch->num_local <= ROUTER_MAX_EXPERTS;
+		const int kslot = top_k + ( shared_slot ? 1 : 0 );
+		for ( int r0 = 0; r0 < rows; r0 += 8 ) {
+			const int rn = MIN( 8, rows - r0 );
+			const half* xr = x.ptr<const half>() + static_cast<size_t>( r0 ) * hidden_size;
+			int* ir = d_topk_indices + static_cast<size_t>( r0 ) * kslot;
+			half* wr = d_topk_weights + static_cast<size_t>( r0 ) * kslot;
+			#define ROUTER_MMA( P, L ) ( shared_slot ? router_mma_softmax_kernel<P, L, true> : router_mma_softmax_kernel<P, L> )<<<grid, 256, 0, stream>>>( xr, \
+				router_weights.ptr<const half>(), partials, done, ir, wr, hidden_size, num_experts, top_k, rn, round_fp16, disp ? dispatch->disp : nullptr, \
+				disp ? dispatch->min_expert : 0, disp ? dispatch->num_local : 0, disp ? dispatch->heat : nullptr )
+			if ( parts == 4 && epl == 8 ) ROUTER_MMA( 4, 8 );
+			else if ( parts == 4 ) ROUTER_MMA( 4, 16 );
+			else if ( parts == 5 ) ROUTER_MMA( 5, 16 );
+			else ROUTER_MMA( 1, 16 );   // hidden 512 (test_ops_flash's router case)
+			#undef ROUTER_MMA
+		}
 		if ( disp ) dispatch->built = true;
 		return;
 	}

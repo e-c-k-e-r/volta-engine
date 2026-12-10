@@ -1946,7 +1946,8 @@ void engine::modules::LinearPlainGEMV::forward(
 	int k,
 	cudaStream_t stream
 ) {
-	static const int gemm_rows = engine::runtime::options().f16_gemm_rows;
+	// exact_rows: the GEMV to 16 rows (its rows compute as one row does), so a verify block of up to 16 rows matches single-row decoding
+	static const int gemm_rows = engine::runtime::options().exact_rows ? std::max( engine::runtime::options().f16_gemm_rows, 17 ) : engine::runtime::options().f16_gemm_rows;
 	if ( ( m >= gemm_rows && k % 8 == 0 ) || m >= 128 ) {
 		// From 9 rows on (verify blocks, prefill chunks, an unquantized vision tower): the tensor-core GEMM, which costs about what the skinny
 		// GEMV does at 8 rows (the 16-row skinny form about twice that; past 16 rows a warp per row and column reads the weight once a row)
