@@ -31,7 +31,8 @@ namespace {
 // 0: disabled; 1: int8 + error-feedback residual pass (~15-16 bit activation precision);
 // 2: plain int8 (cheaper, lossy).
 int int8_mode() {
-	return engine::runtime::options().gemv_int8 ? 1 : 0;
+	const auto& o = engine::runtime::options();
+	return o.gemv_int8 && !o.exact_rows ? 1 : 0;   // exact_rows: the tensor-core GEMV, whose rows compute as a block's do
 }
 
 // Smem-staged unit routing. Upstream measured K = 3, 5, 7 on Ampere, where cp.async hides the

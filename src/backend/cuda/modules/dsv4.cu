@@ -1,4 +1,5 @@
 #include "engine/modules/dsv4.h"
+#include "engine/runtime/options.h"
 #include "engine/core/scratch.h"
 #include "engine/modules/gemm.h"
 #include "engine/modules/linear.h"
@@ -1867,9 +1868,14 @@ void DSV4::attend( const half* q, const uint8_t* ring, const uint8_t* comp_kv, c
 	if ( ws != nullptr && att_tc_ok( nh ) ) {
 		// the rows in groups the partials hold (a prefill chunk's in several, a split each)
 		const int tiles = ( DSV4::WINDOW + ( comp_kv ? DSV4::TOPK : 0 ) + TC_BK - 1 ) / TC_BK;
+		// exact_rows: decode and verify rows (up to 8) keep a single row's split of the keys, in groups the partials hold, so a row sums its keys
+		// in the same order in any block; otherwise (and for larger chunks) the partials are spread over the rows
+		static const bool exact_rows = engine::runtime::options().exact_rows;
+		const bool row_split = exact_rows && rows <= pod::MAX_BATCH;
 		for ( int r0 = 0; r0 < rows; ) {
-			const int n = std::min( rows - r0, DSV4::ATTEND_PARTIALS );
-			const int nsplit = att_splits( tiles, n );
+			const int nsplit_row = att_splits( tiles, 1 );
+			const int n = row_split ? std::min( rows - r0, std::max( 1, DSV4::ATTEND_PARTIALS / nsplit_row ) ) : std::min( rows - r0, DSV4::ATTEND_PARTIALS );
+			const int nsplit = row_split ? nsplit_row : att_splits( tiles, n );
 			ENGINE_ASSERT( n * nsplit <= DSV4::ATTEND_PARTIALS, "DSV4::attend: the partials hold ATTEND_PARTIALS rows x splits" );
 			attend_tc_kernel<false><<<dim3( n, nsplit, nh / 16 ), 256, TC_SMEM, stream>>>( q, ring, comp_kv, sel, nsel, rope, nh, layer, d_rows, ring_slot_stride,
 				comp_pool, ws, win_floor, 0, 0, 0, rows, r0 );
