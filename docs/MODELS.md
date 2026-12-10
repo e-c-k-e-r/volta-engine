@@ -228,12 +228,11 @@ BF16 experts, a BF16 n-gram table and the tokenizer / chat template under `token
   see [QUANTIZATION.md](QUANTIZATION.md#qwen4-35b-a3b). A ModelOpt NVFP4 checkpoint (`RadixArk/Qwen4-35B-A3B-NVFP4`) loads as the model directory: its NVFP4
   routed experts, its BF16 tensors as FP16, its FP8 n-gram table (one FP32 scale) and its MTP block's stacked BF16 experts as dense FP16.
 * **Images and video** run on the Flash-Next tower code: the same vision config apart from the merger's output width (2048, read from `vision_config`).
-* **Speculation.** `speculator=mtp` with the checkpoint's own MTP block. At `tp` 4 a verify block's rows (up to 8, one slot's block or two slots'
-  together) compute exactly as single rows do, so with NVFP4 or FP16 projections speculative output equals plain greedy decoding through such rounds
-  (`diag_rows` measures it): the fused sites sum in an order that does not depend on the row count, and the mixes outside them take the split-K gate at
-  every row count. Blocks of 9 rows and more (joint rounds of three or four slots) run other projection kernels, a GGUF checkpoint's K-quant
-  projections take a tensor-core decoder from 6 rows, and at tp other than 4 the mixes outside the fused sites take another kernel from 5 rows:
-  those can flip near-ties (`test_mtp --max-gap`); `exact_rows` makes them compute as single rows do. A DFlash2 drafter (`draft_model_dir`, e.g.
+* **Speculation.** `speculator=mtp` with the checkpoint's own MTP block. A verify block's rows (up to 16, one slot's block or several slots'
+  together) compute exactly as single rows do, so speculative output equals plain greedy decoding (`diag_rows` measures it): the fused sites sum in
+  an order that does not depend on the row count, the mixes outside them take the split-K gate at every row count, and with `exact_rows` at its
+  default (`auto`) blocks of 9 to 16 rows run as calls of up to 8 and a GGUF checkpoint's projections stay on the GEMV up to 8 rows. Exceptions that
+  can flip near-ties (`test_mtp --max-gap`): a dense trunk left in FP16 at 12 to 16 rows (`exact_rows=all` covers it), and everything under `exact_rows=off`. A DFlash2 drafter (`draft_model_dir`, e.g.
   `RadixArk/Qwen4-35B-A3B-Dflash2`: 2 KV heads, each held by two of the four GPUs) is tapped at the layers its `target_layer_ids` name, at the
   boundary after each, in the form it was trained on: an SGLang / SpecForge export (`specforge_artifact.format` `sglang`, as RadixArk's) reads the
   next layer's attention-site input (the mix of the streams that sublayer reads), other drafters (Flash-Next's) the mean of the streams.

@@ -77,7 +77,7 @@ tier2_fast() {
 		run $t gpu ./$t
 	done
 	run router_hashes router_hashes
-	run gemv_exact_rows sh -c "ENGINE_EXACT_ROWS=1 taskset -c 0-9 ./test_gemv_int8"
+	run gemv_exact_rows sh -c "ENGINE_EXACT_ROWS=all taskset -c 0-9 ./test_gemv_int8"
 	run all_reduce_2ranks sh -c "AR_RANKS=2 taskset -c 0-9 ./test_all_reduce"
 	run jinja_chat_templates ./test_jinja
 	run image_preprocess ./test_image
@@ -154,10 +154,10 @@ tier2_models() {
 	run dflash_greedy_qwen4 gpu ./test_mtp --model $(model_dir ENGINE_TEST_QWEN4_DIR) --dflash --draft $(model_dir ENGINE_TEST_QWEN4_DRAFT_DIR)
 	# DeepSeek-V4.1 with its DFly2 drafter: every expert resident beside it needs the serving reserve
 	run dfly2_greedy_dsv41 sh -c "ENGINE_VRAM_RESERVE_MIB=224 ENGINE_MAX_SEQ=32768 ENGINE_MAX_IMAGE_TOKENS=0 taskset -c 0-9 ./test_mtp --model deepseek_v41 --dfly2"
-	# exact_rows: GLM's and DeepSeek's rounds token for token (GLM's BF16 test drafter beside the experts the arena holds)
-	run dfly2_exact_dsv41 sh -c "ENGINE_EXACT_ROWS=1 ENGINE_VRAM_RESERVE_MIB=224 ENGINE_MAX_SEQ=32768 ENGINE_MAX_IMAGE_TOKENS=0 taskset -c 0-9 ./test_mtp --model deepseek_v41 --dfly2"
-	run dflash_exact_glm sh -c "ENGINE_EXACT_ROWS=1 ENGINE_EXPERT_CACHE=auto ENGINE_MAX_IMAGE_TOKENS=0 taskset -c 0-9 ./test_mtp --model glm5_next --dflash"
-	run mtp_joint_exact_flash sh -c "ENGINE_EXACT_ROWS=1 taskset -c 0-9 ./test_mtp --model qwen4_exp --joint"
+	# GLM's and DeepSeek's rounds token for token (exact_rows auto in dfly2_greedy_dsv41, all here; GLM's BF16 test drafter beside the experts the arena holds)
+	run dfly2_exact_dsv41 sh -c "ENGINE_EXACT_ROWS=all ENGINE_VRAM_RESERVE_MIB=224 ENGINE_MAX_SEQ=32768 ENGINE_MAX_IMAGE_TOKENS=0 taskset -c 0-9 ./test_mtp --model deepseek_v41 --dfly2"
+	run dflash_exact_glm sh -c "ENGINE_EXACT_ROWS=all ENGINE_EXPERT_CACHE=auto ENGINE_MAX_IMAGE_TOKENS=0 taskset -c 0-9 ./test_mtp --model glm5_next --dflash"
+	run mtp_joint_exact_flash sh -c "ENGINE_EXACT_ROWS=all taskset -c 0-9 ./test_mtp --model qwen4_exp --joint"
 	# the GLM decode options (side_streams, hc_fuse) must not change the output of test_glm_rows in the NVFP4 dense configuration; out of the
 	# gate: that configuration needs the modelopt NVFP4 GLM checkpoint, which is not kept (the Volta-layout EXL3 serves at comparable speed)
 	# run glm_option_identity $ROOT/tests/tools/glm_option_identity.sh

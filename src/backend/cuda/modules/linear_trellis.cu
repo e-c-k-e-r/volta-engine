@@ -81,7 +81,7 @@ void LinearTrellis::forward(
 	const int n = trellis.shape[1] * 16;
 #if !defined(USE_ROCM)
 	// exact_rows: 9 to 16 rows as two calls of up to 8 (the GEMV's 16-row mode pairs rows in its fragments), so every row computes as it does alone
-	static const bool exact_rows = runtime::options().exact_rows;
+	static const bool exact_rows = runtime::exact_rows_level() >= 1;
 	if ( exact_rows && m > 8 && m <= 16 && bits <= 8 ) {
 		const size_t esz = out.dtype == pod::DType::FP32 ? sizeof( float ) : sizeof( half );
 		for ( int r0 = 0; r0 < m; r0 += 8 ) {

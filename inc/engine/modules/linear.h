@@ -122,6 +122,10 @@ namespace engine::modules {
 // in src/spec/dflash.cu rather than duplicating the kernel; used only by unquantized projections and
 // by tests that need a backbone they can also evaluate on the CPU.
 struct LinearPlainGEMV {
+	// A model whose dense trunk is FP16 (Flash-Next or Qwen4-35B-A3B without nvfp4_dense): exact_rows=auto keeps the GEMM from 9 rows there (the
+	// GEMV at 12-16 rows costs those verify blocks up to 12%), exact_rows=all the GEMV to 16 rows; other models' FP16 projections stay on the GEMV
+	// to 16 rows under auto
+	static inline bool fp16_trunk = false;
 	static void forward(
 		const backend::half_t* w,
 		const backend::half_t* x,

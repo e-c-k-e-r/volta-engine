@@ -8,6 +8,7 @@
 #include "engine/core/tensor.h"
 #include "engine/core/arena.h"
 #include "engine/modules/trellis.h"
+#include "engine/runtime/options.h"
 #include "exl3_gemv_int8.cuh"
 #include "reconstruct.cuh"
 #include "trellis_context.h"
@@ -239,7 +240,7 @@ void run_multi( int k_dim, std::initializer_list<int> widths, int K, pod::Memory
 	}
 }
 
-// exact_rows (ENGINE_EXACT_ROWS=1, the int8 path off): the tensor-core GEMV's rows in blocks of 2 to 16 bit-identical to the row computed
+// exact_rows=all (ENGINE_EXACT_ROWS=all, the int8 path off): the tensor-core GEMV's rows in blocks of 2 to 16 bit-identical to the row computed
 // alone, in both tile orders, with the times a call
 void run_exact_rows( int k_dim, int n_dim, int K, pod::MemoryArena& arena, cudaStream_t stream, bool volta = false ) {
 	constexpr int R = 16;
@@ -397,7 +398,7 @@ int main() {
 
 	CUDA_CHECK( cudaSetDevice( 0 ) );
 	g_int8_on = exl3_gemv_int8_enabled();
-	const bool exact = !g_int8_on && std::getenv( "ENGINE_EXACT_ROWS" ) != nullptr;   // exact_rows turns the int8 path off: the row checks only
+	const bool exact = !g_int8_on && engine::runtime::exact_rows_level() >= 2;   // exact_rows=all turns the int8 path off: the row checks only
 	ENGINE_ASSERT( g_int8_on || exact, "the int8 GEMV path is disabled" );
 	std::printf( exact ? "[*] exact_rows: the tensor-core GEMV's block rows\n" : "[*] int8 GEMV enabled, max K = %d\n", exl3_gemv_int8_max_k( 0 ) );
 

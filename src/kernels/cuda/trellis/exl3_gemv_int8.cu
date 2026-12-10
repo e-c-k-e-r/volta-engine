@@ -32,7 +32,7 @@ namespace {
 // 2: plain int8 (cheaper, lossy).
 int int8_mode() {
 	const auto& o = engine::runtime::options();
-	return o.gemv_int8 && !o.exact_rows ? 1 : 0;   // exact_rows: the tensor-core GEMV, whose rows compute as a block's do
+	return o.gemv_int8 && engine::runtime::exact_rows_level() < 2 ? 1 : 0;   // exact_rows=all: the tensor-core GEMV, whose rows compute as a block's do
 }
 
 // Smem-staged unit routing. Upstream measured K = 3, 5, 7 on Ampere, where cp.async hides the

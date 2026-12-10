@@ -354,7 +354,7 @@ bool Qwen4ExpPipeline::init( int device_id, pod::MemoryArena& arena, engine::com
 	post_ = static_cast<float*>( engine::core::arena_alloc( arena, static_cast<size_t>( R ) * config_.hc_mult * sizeof( float ) ) );
 	gr_scratch_ = static_cast<float*>( engine::core::arena_alloc( arena,
 		engine::modules::GatedResidual::scratch_floats( R, H, config_.hc_mult, config_.hc_rank ) * sizeof( float ) ) );
-	exact_rows_ = runtime::options().exact_rows;
+	exact_rows_ = runtime::exact_rows_level() >= 1;
 #if ENGINE_BACKEND_CUDA
 	// hcx: the decode and verify sites as one fused kernel (CollectiveRing::hc_site, tp 4, up to kHcxRows rows)
 	if ( runtime::options().hcx && ring != nullptr && tp_ == 4 && config_.hc_mult == 4 && ring->hc_site_fits( kHcxRows, H, config_.hc_rank ) )
@@ -1047,6 +1047,9 @@ bool Qwen4ExpPipeline::load_weights( const char* model_dir, backend::stream_t st
 		moe_scratch_.fp16_ws = loaded.fp16_ws;
 		moe_scratch_.fp4_ws = loaded.fp4_ws;
 	}
+	// a dense trunk left in FP16 (no nvfp4_dense, an unquantized checkpoint's groups): exact_rows=auto keeps its 9-16-row projections on the GEMM
+	for ( const auto& lw : layers_ )
+		if ( !lw.is_full_attention && lw.in_proj_qkv.type == pod::QuantType::FP16 ) { engine::modules::LinearPlainGEMV::fp16_trunk = true; break; }
 	weights_loaded_ = true;
 	return true;
 }

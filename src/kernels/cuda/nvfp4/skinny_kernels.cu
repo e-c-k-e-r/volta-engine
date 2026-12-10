@@ -50,7 +50,7 @@ void LinearNVFP4::forward(
 #if !defined(USE_ROCM)
 	// exact_rows: 9 to 16 rows as two calls of the 8-row kernels, so every row computes as it does alone (the 9-16-row kernels split the work
 	// across rows otherwise); the weights are read twice
-	static const bool exact_rows = engine::runtime::options().exact_rows;
+	static const bool exact_rows = engine::runtime::exact_rows_level() >= 1;
 	if ( exact_rows && m > 8 && m <= 16 ) {
 		for ( int r0 = 0; r0 < m; r0 += 8 ) {
 			const int rn = MIN( 8, m - r0 );
