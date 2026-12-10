@@ -222,6 +222,13 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
   C=1 chat round 8.54 -> 9.04 ms. Several ranks read the shared expert and the busiest rank takes some of its rows. The owner stays the rank
   with the fewest distinct experts over the batch (a decode row's MoE sums depend on the batch's routes; Qwen4's verify rows and one-row
   decode differ in the last bits anyway).
+* **The routed shared expert kept apart from the routes and added after the ranks' sum** (so a row's result would not depend on the owner and
+  routing could stay on with verify rows computing as single rows: the owner's expert kernels write the gated output to its own buffer, the
+  fused hcx site receives the owner's rows beside the partials and adds them after the rank-order sum; `.work/parity/shared_apart.patch`).
+  Exact (diag_rows, every block size), perplexity level, but no faster than the shared expert on rank 0: Qwen4-35B-A3B one row 207.8 tok/s
+  against 207.6 with routing off and 214.4 with the shared output inside the owner's partial, 8-row blocks 6.86 against 6.53 ms; with the
+  shared rows in their own hcx instantiation 186.9 tok/s. GPU kernel time +3%, step time +9%: every rank now waits for the owner's rows at the
+  site, where the owner's partial used to carry them.
 * **Balanced expert routes at decode rows** (timing bound: each row's routes remapped two a rank inside the ranks' own experts, as experts
   replicated on every rank would allow): 8 rows 7.35 -> 7.58 ms (rows stop sharing experts), 1 row 5.17 -> 5.15. Expert-parallel imbalance
   costs less than the sharing that balancing gives up.
