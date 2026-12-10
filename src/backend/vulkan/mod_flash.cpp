@@ -56,17 +56,17 @@ void GatedResidual::mix(
 	backend::half_t* mixed, float* post, float* scratch, int rows, int hidden, int hc, int rank, float eps, backend::stream_t stream,
 	const float* prev_post, const backend::half_t* prev_y, bool row_invariant
 ) {
-	(void) row_invariant;   // the CUDA kernels' choice
 	const int flat = hc * hidden;
 	float* normed = scratch;
 	float* t = scratch + static_cast<size_t>( rows ) * flat;
 	norm( const_cast<float*>( x ), norm_w, normed, nullptr, nullptr, rows, hidden, hc, eps, prev_post, prev_y, stream );
 	const int has_inject = inject != nullptr ? 1 : 0;
 	const int outputs = rank + ( has_inject ? hc : 0 ), slices = flat / 128;
-	// 3 to 16 rows: the gate split along K (the weights read once for all rows, CUDA's split-K gate); fewer rows a group per output and row
+	// 3 to 16 rows: the gate split along K (the weights read once for all rows, CUDA's split-K gate); fewer rows a group per output and row, unless
+	// row_invariant (every row count takes the split, so a row's gate sums do not depend on the rows beside it)
 	constexpr int kSkSlices = 80, kSkOutputs = 384;
 	const bool aligned = reinterpret_cast<uintptr_t>( down ) % 16 == 0 && ( inject == nullptr || reinterpret_cast<uintptr_t>( inject ) % 16 == 0 );
-	if ( rows >= 3 && rows <= 16 && flat % 128 == 0 && slices <= kSkSlices && outputs <= kSkOutputs && aligned ) {
+	if ( rows >= ( row_invariant ? 1 : 3 ) && rows <= 16 && flat % 128 == 0 && slices <= kSkSlices && outputs <= kSkOutputs && aligned ) {
 		// sized for the largest call once, so a captured graph never grows it
 		auto* partials = static_cast<float*>( vki::scratch( 53, static_cast<size_t>( kSkSlices ) * 16 * kSkOutputs * sizeof( float ), stream ) );
 		vki::GrGateSkParams g{ vki::dp( normed ), vki::dp( down ), vki::dp( inject ), vki::dp( partials ), flat, rank, outputs, rows };
