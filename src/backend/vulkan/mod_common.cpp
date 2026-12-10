@@ -1,10 +1,14 @@
 // Vulkan module layer: SPIR-V kernel cache
 #include "mod_common.h"
+#include "engine/core/scratch.h"
 #include <cstdlib>
 #include <map>
 #include <mutex>
 #include <string>
 #include <vector>
+
+// The arena's scratch lives in the host library, which the module-only smoke binaries do not link: bind it weakly (those fall back to device allocations)
+namespace engine::core { __attribute__(( weak )) void* scratch( const char* site, size_t bytes, uintptr_t sub ); }
 
 #ifndef SLANG_SPV_DIR
 	#error "SLANG_SPV_DIR must point at the generated .spv directory"
@@ -29,35 +33,23 @@ vk::Pipeline* kernel( const char* name, uint32_t push_bytes ) {
 }
 
 void* scratch( int slot, size_t bytes, stream_t stream ) {
-	struct Slot { void* p = nullptr; size_t bytes = 0; bool graphed = false; };   // graphed: a capture recorded the slot's buffer
-	static std::vector<Slot> all_slots[ENGINE_NUM_GPUS];   // per device: a scratch buffer lives on the device that was current when it was made
-	static std::mutex mus[ENGINE_NUM_GPUS];   // the threads sharing a device share its slots (a slot itself belongs to one caller at a time)
+	// the arena's workspaces (engine::core::scratch: the scratch_mib budget, then the arena's free space), one block a slot: a grown slot takes a new
+	// block and never frees the old one, so the graphs that recorded it replay safely and no workspace sits outside the arena's sizing
+	vk::scratch_use( stream );
+	if ( &engine::core::scratch != nullptr ) return engine::core::scratch( "vk.scratch", bytes, static_cast<uintptr_t>( slot ) );
+	// the module-only smoke binaries (no host library): a device allocation a slot, grown the same way (the old one kept)
+	struct Slot { void* p = nullptr; size_t bytes = 0; };
+	static std::vector<Slot> all_slots[ENGINE_NUM_GPUS];
+	static std::mutex mus[ENGINE_NUM_GPUS];
 	std::lock_guard<std::mutex> lock( mus[get_device()] );
 	auto& slots = all_slots[get_device()];
-	vk::scratch_use( stream );
 	if ( slot >= static_cast<int>( slots.size() ) ) slots.resize( slot + 1 );
-	Slot& s = slots[slot];
-	const bool capturing = vk::capturing( stream );
-	if ( bytes > s.bytes ) {
-		if ( s.p ) {
-			if ( capturing || s.graphed ) {
-				// a graph recorded the old buffer's address (one being captured now, or one captured before and replayed later: a decode graph's
-				// slot grown by an eager prefill chunk), so it is not freed (each of those commands uses the slot on its own, the later ones the new
-				// buffer); the graphs keep it alive for the run
-				static std::vector<void*> retired;
-				retired.push_back( s.p );
-				s.graphed = false;
-			}
-			else {
-				stream_sync( stream );   // recorded commands may reference the old buffer
-				device_free( s.p );
-			}
-		}
-		s.p = device_malloc( bytes );
-		s.bytes = bytes;
+	Slot& sl = slots[slot];
+	if ( bytes > sl.bytes ) {
+		sl.p = device_malloc( bytes );
+		sl.bytes = bytes;
 	}
-	if ( capturing ) s.graphed = true;
-	return s.p;
+	return sl.p;
 }
 
 } // namespace engine::backend::impl

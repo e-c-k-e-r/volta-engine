@@ -22,7 +22,7 @@ inline uint64_t rows_bidir( const pod::BatchRows* r ) { return dp( r ) + offseto
 // Pipeline of <spv dir>/<name>.spv (env ENGINE_SPV_DIR overrides the build directory), created once. Aborts when missing
 vk::Pipeline* kernel( const char* name, uint32_t push_bytes );
 
-// Device scratch buffer of at least `bytes` for slot `slot`; grows by reallocation (syncs `stream` first: recorded commands may reference the old buffer)
+// Device scratch of at least `bytes` for slot `slot`, in the arena (engine::core::scratch); a slot that grows takes a new block, the old one stays valid
 void* scratch( int slot, size_t bytes, stream_t stream );
 
 // out [m, n] = x [m, k] times the FP16 weights w [n, k] on llama.cpp's FP16 mat-vec (up to 8 rows, a row's sum whatever the row count) or
