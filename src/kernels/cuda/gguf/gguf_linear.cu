@@ -1148,9 +1148,12 @@ void LinearGguf::forward( const pod::TensorView& x, const void* w, GgmlType type
 	ENGINE_ASSERT( x.dtype == pod::DType::FP16 && out.dtype == pod::DType::FP16, "LinearGguf: FP16 activations and output" );
 	ENGINE_ASSERT( x.shape[1] == k && k % ggml_block( type ).elems == 0 && k % QK8_1 == 0, "LinearGguf: k does not match the weight's blocks" );
 	ENGINE_ASSERT( tiling.heads == 0 || ( tiling.dim > 0 && k % ( tiling.heads * tiling.dim ) == 0 ), "LinearGguf: tiling does not divide k" );
-	if ( m > kTileRows && m <= pass_rows( type, n, k ) ) {
-		for ( int r0 = 0; r0 < m; r0 += kTileRows ) {
-			const int r = std::min( kTileRows, m - r0 );
+	// exact_rows: 9 to 16 rows as two calls of up to 8 (the small-row kernels' rows then compute as one row does)
+	static const bool exact_rows = engine::runtime::options().exact_rows;
+	const int pass = exact_rows && m > 8 && m <= 16 ? 8 : kTileRows;
+	if ( ( m > kTileRows && m <= pass_rows( type, n, k ) ) || pass == 8 ) {
+		for ( int r0 = 0; r0 < m; r0 += pass ) {
+			const int r = std::min( pass, m - r0 );
 			const pod::TensorView xs = pod::make_tensor_2d( const_cast<half*>( x.ptr<half>() ) + static_cast<size_t>( r0 ) * k, pod::DType::FP16, r, k );
 			pod::TensorView os = pod::make_tensor_2d( out.ptr<half>() + static_cast<size_t>( r0 ) * n, pod::DType::FP16, r, n );
 			forward( xs, w, type, n, k, os, stream, tiling );
