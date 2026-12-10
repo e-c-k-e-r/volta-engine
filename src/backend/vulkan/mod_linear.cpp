@@ -19,6 +19,10 @@ void LinearPlainGEMV::forward(
 	int k,
 	backend::stream_t stream
 ) {
+	// exact_rows=all: 9 to 16 rows as calls of up to 8 (llama.cpp's mat-vec, a row's sum whatever the row count)
+	if ( vki::split_rows( m, [&]( int r0, int rn ) {
+		forward( w, x + static_cast<size_t>( r0 ) * k, out + static_cast<size_t>( r0 ) * n, rn, n, k, stream );
+	} ) ) return;
 	if ( vki::ggml_f16_linear( w, x, out, m, n, k, stream ) ) return;
 	vki::RefGemmParams p{ vki::dp( x ), vki::dp( w ), vki::dp( out ), m, k, n };
 	vki::launch( "ref_gemm_nt_f16", p, stream, ( n + 15 ) / 16, ( m + 15 ) / 16 );

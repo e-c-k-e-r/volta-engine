@@ -431,6 +431,12 @@ void LinearGguf::forward( const pod::TensorView& x, const void* w, GgmlType type
 	ENGINE_ASSERT( gguf_linear_supported( type ), "LinearGguf::forward (Vulkan): unsupported block type" );
 	int m = 1;
 	for ( int d = 0; d < x.ndim - 1; ++d ) m *= x.shape[d];
+	// exact_rows=all: 9 to 16 rows as calls of up to 8 (the block mat-vec, whose rows compute as one row does)
+	if ( vki::split_rows( m, [&]( int r0, int rn ) {
+		const pod::TensorView xs = pod::make_tensor_2d( static_cast<char*>( x.data ) + static_cast<size_t>( r0 ) * k * pod::dtype_bytes( x.dtype ), x.dtype, rn, k );
+		pod::TensorView os = pod::make_tensor_2d( static_cast<char*>( out.data ) + static_cast<size_t>( r0 ) * n * pod::dtype_bytes( out.dtype ), out.dtype, rn, n );
+		forward( xs, w, type, n, k, os, stream, tiling );
+	} ) ) return;
 	GgufParams p{ vki::dp( w ), vki::dp( tables() ), vki::dp( x.data ), vki::dp( out.data ), row_bytes( type, k ), static_cast<int>( type ), m, k, n,
 		tiling.heads, tiling.dim };
 	ENGINE_ASSERT( k % 8 == 0 && ( tiling.heads == 0 || tiling.dim % 8 == 0 ) && reinterpret_cast<uintptr_t>( x.data ) % 16 == 0,

@@ -22,6 +22,19 @@ inline uint64_t rows_bidir( const pod::BatchRows* r ) { return dp( r ) + offseto
 // Pipeline of <spv dir>/<name>.spv (env ENGINE_SPV_DIR overrides the build directory), created once. Aborts when missing
 vk::Pipeline* kernel( const char* name, uint32_t push_bytes );
 
+// exact_rows as engine::runtime::exact_rows_level (0 off, 1 auto, 2 all); 1 in the module-only smoke binaries (no option table)
+int exact_level();
+
+// Rows of a linear: m = 9 to 16 under exact_rows=all run as calls of up to 8 rows (the 8-row kernels, whose rows compute as one row does), each
+// call fn( row0, rows ); true when it split (the caller is done). Only under all on Vulkan: 16-row verify blocks paid 6-8% on the V100s
+template <class Fn>
+bool split_rows( int m, Fn&& fn ) {
+	if ( m <= 8 || m > 16 || exact_level() < 2 ) return false;
+	fn( 0, 8 );
+	fn( 8, m - 8 );
+	return true;
+}
+
 // Device scratch of at least `bytes` for slot `slot`, in the arena (engine::core::scratch); a slot that grows takes a new block, the old one stays valid
 void* scratch( int slot, size_t bytes, stream_t stream );
 

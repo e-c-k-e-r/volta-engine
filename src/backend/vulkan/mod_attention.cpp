@@ -112,7 +112,7 @@ constexpr size_t kFaScratch = size_t( 16 ) << 20;
 
 void tiled( const pod::KVRef& kv, const pod::TensorView& q, const pod::TensorView& gate, pod::TensorView& out, size_t slot_stride, int layer_idx,
 	const pod::BatchRows* d_rows, int count, int num_q_heads, int num_kv_heads, int head_dim, int max_seq, backend::stream_t stream, float scale, int window,
-	bool one_slot, int key_hint ) {
+	bool one_slot, int key_hint, int force_splits, int row0 ) {
 	ENGINE_ASSERT( kv.ring == 0 || ( window > 0 && window <= kv.ring && kv.ring == max_seq ), "Attention (Vulkan): a ring cache holds a sliding window of max_seq rows" );
 	ENGINE_ASSERT( head_dim <= 512 && head_dim % 16 == 0 && num_kv_heads > 0 && num_q_heads % num_kv_heads == 0, "Attention (Vulkan): head_dim a multiple of 16 up to 512, GQA" );
 	ENGINE_ASSERT( kv.vq != pod::KVQ::Q4 || head_dim % 64 == 0, "Attention (Vulkan): Q4 values need head_dim % 64 == 0" );
@@ -136,14 +136,16 @@ void tiled( const pod::KVRef& kv, const pod::TensorView& q, const pod::TensorVie
 	const int blocks = groups * parts * num_kv_heads;
 	int splits = std::min( { kMaxSplits, ( kTargetGroups + blocks - 1 ) / blocks, ( span + bc - 1 ) / bc, static_cast<int>( kFaScratch / per_split ) } );
 	splits = std::max( splits, 1 );
+	if ( force_splits > 0 ) splits = force_splits;   // exact_rows: a single row's split (the caller keeps the partials within the scratch)
+	const uint64_t r_off = static_cast<uint64_t>( row0 ) * sizeof( int );   // a group of the call's rows from row0 (their slot, position and key end)
 	const bool q4 = kv.vq == pod::KVQ::Q4;
 	const bool direct = splits == 1;
 	float* part = splits > 1 ? static_cast<float*>( vki::scratch( 40, kFaScratch, stream ) ) : nullptr;
 	const bool has_gate = gate.data != nullptr;
-	vki::FaParams p{ vki::dp( q.data ), vki::dp( kv.k ), vki::dp( kv.v ), vki::dp( gate.data ), vki::dp( out.data ), vki::rows_slot( d_rows ), vki::rows_pos( d_rows ),
+	vki::FaParams p{ vki::dp( q.data ), vki::dp( kv.k ), vki::dp( kv.v ), vki::dp( gate.data ), vki::dp( out.data ), vki::rows_slot( d_rows ) + r_off, vki::rows_pos( d_rows ) + r_off,
 		static_cast<int64_t>( slot_stride ), layer_idx, num_q_heads, num_kv_heads, head_dim, max_seq, has_gate && !( direct && q4 ) ? 1 : 0,
 		scale > 0.0f ? scale : 1.0f / std::sqrt( static_cast<float>( head_dim ) ), vki::dp( kv.ks ), vki::dp( kv.vs ), static_cast<int>( kv.kq ), static_cast<int>( kv.vq ),
-		window, kv.ring, vki::rows_key_end( d_rows ), vki::rows_bidir( d_rows ), count, group_rows, splits, bc, direct ? 1 : 0, vki::dp( part ), parts };
+		window, kv.ring, vki::rows_key_end( d_rows ) + r_off, vki::rows_bidir( d_rows ), count, group_rows, splits, bc, direct ? 1 : 0, vki::dp( part ), parts };
 	const char* kernel = !decode ? "fa_attn" : head_dim == 256 ? "fa_decode_256" : "fa_decode_512";
 	vki::launch( kernel, p, stream, static_cast<uint32_t>( groups * parts ), static_cast<uint32_t>( num_kv_heads ), static_cast<uint32_t>( splits ) );
 	vki::FaReduceParams r{ vki::dp( part ), vki::dp( gate.data ), vki::dp( out.data ), count, num_q_heads, head_dim, splits, has_gate ? 1 : 0, static_cast<int>( kv.vq ) };
@@ -157,7 +159,7 @@ void tiled( const pod::KVRef& kv, const pod::TensorView& q, const pod::TensorVie
 // partials' scratch), merged by fa_reduce. False where it does not apply
 bool tensor_core( const pod::KVRef& kv, const pod::TensorView& q, const pod::TensorView& gate, pod::TensorView& out, size_t slot_stride, int layer_idx,
 	const pod::BatchRows* d_rows, int count, int num_q_heads, int num_kv_heads, int head_dim, int max_seq, backend::stream_t stream, float scale, int window,
-	int key_hint, bool per_row ) {
+	int key_hint, bool per_row, int force_splits, int row0 ) {
 	if ( vki::tensor_path() != vki::TensorPath::CudaLaunch || ( head_dim != 256 && head_dim != 512 ) ) return false;
 	if ( num_kv_heads <= 0 || num_q_heads % num_kv_heads != 0 ) return false;
 	const int G = num_q_heads / num_kv_heads, vectors = head_dim == 256 ? 8 : 4;
@@ -172,9 +174,11 @@ bool tensor_core( const pod::KVRef& kv, const pod::TensorView& q, const pod::Ten
 	else if ( kv.ring == 0 ) splits = std::max( 1, std::min( splits, ( max_seq + 31 ) / 32 ) );
 	const size_t per_split = static_cast<size_t>( count ) * num_q_heads * ( head_dim + 2 ) * sizeof( float );
 	splits = std::max( 1, std::min( { splits, kMaxSplits, static_cast<int>( kFaScratch / per_split ) } ) );
+	if ( force_splits > 0 ) splits = force_splits;   // exact_rows: a single row's split
+	const uint64_t r_off = static_cast<uint64_t>( row0 ) * sizeof( int );
 	float* part = splits > 1 ? static_cast<float*>( vki::scratch( 40, kFaScratch, stream ) ) : nullptr;
-	const vki::AttnPrefillArgs a{ q.data, kv.k, kv.v, kv.ks, kv.vs, gate.data, out.data, static_cast<long long>( slot_stride ), layer_idx, vki::rows_slot( d_rows ),
-		vki::rows_pos( d_rows ), vki::rows_key_end( d_rows ), vki::rows_bidir( d_rows ), count, num_q_heads, num_kv_heads, max_seq,
+	const vki::AttnPrefillArgs a{ q.data, kv.k, kv.v, kv.ks, kv.vs, gate.data, out.data, static_cast<long long>( slot_stride ), layer_idx, vki::rows_slot( d_rows ) + r_off,
+		vki::rows_pos( d_rows ) + r_off, vki::rows_key_end( d_rows ) + r_off, vki::rows_bidir( d_rows ), count, num_q_heads, num_kv_heads, max_seq,
 		scale > 0.0f ? scale : 1.0f / std::sqrt( static_cast<float>( head_dim ) ), part, splits, window, kv.ring, head_dim, static_cast<int>( kv.kq ),
 		static_cast<int>( kv.vq ), per_row };
 	if ( !vki::cuda_attn_prefill( a, stream ) ) return false;
@@ -216,6 +220,54 @@ void dense( const backend::half_t* q, const backend::half_t* k, const backend::h
 	if ( !direct ) vki::launch( "fa_reduce", r, stream, static_cast<uint32_t>( num_q_heads ), static_cast<uint32_t>( rows ) );
 }
 
+// exact_rows=all: calls of up to 16 rows (decode and verify) attend a row each with the key split a single decode row takes, whatever the call's rows,
+// the path (tensor-core or tiled) chosen by the shape alone, in groups of rows whose partials the scratch holds; so a verify block's rows compute
+// as single rows do. False where it does not apply (more rows, or exact_rows off)
+bool exact_rows( const pod::KVRef& kv, const pod::TensorView& q, const pod::TensorView& gate, pod::TensorView& out, size_t slot_stride, int layer_idx,
+	const pod::BatchRows* d_rows, int count, int num_q_heads, int num_kv_heads, int head_dim, int max_seq, backend::stream_t stream, float scale, int window ) {
+	if ( count < 1 || count > 16 || vki::exact_level() < 2 ) return false;   // all: on the V100s +3-9% at 8-row blocks
+	const int G = num_q_heads / num_kv_heads, vectors = head_dim == 256 ? 8 : 4;
+	const bool f16 = kv.kq == pod::KVQ::F16 && kv.vq == pod::KVQ::F16;
+	const size_t per_row = static_cast<size_t>( num_q_heads ) * ( head_dim + 2 ) * sizeof( float );
+	// a single decode row's split on either path (tensor_core / tiled with count 1, a row each, no key hint)
+	const bool tc = vki::tensor_path() == vki::TensorPath::CudaLaunch && ( head_dim == 256 || head_dim == 512 ) && num_kv_heads > 0 && num_q_heads % num_kv_heads == 0 &&
+		G <= 32 && !( f16 && G <= 2 * vectors );
+	int splits1 = 1;
+	if ( tc ) {
+		const int key_hint = window > 0 ? window + 1 : 0, base = num_kv_heads;
+		splits1 = base < kTargetGroups ? std::min( ( 2 * kTargetGroups + base - 1 ) / base, 32 ) : 1;
+		if ( key_hint > 0 ) splits1 = std::max( 1, std::min( splits1, key_hint / ( 4 * 32 ) ) );
+		else if ( kv.ring == 0 ) splits1 = std::max( 1, std::min( splits1, ( max_seq + 31 ) / 32 ) );
+		splits1 = std::max( 1, std::min( { splits1, kMaxSplits, static_cast<int>( kFaScratch / per_row ) } ) );
+	}
+	else {
+		const int kDecodeVectors = vectors;
+		const bool decode = f16 && ( head_dim == 256 || head_dim == 512 ) && G <= 2 * kDecodeVectors;
+		const int parts = decode ? ( G + kDecodeVectors - 1 ) / kDecodeVectors : 1, hw = head_dim / 2;
+		const int bc = decode ? 16 : G * hw + 32 * ( hw + 1 ) <= kFaPoolWords ? 32 : 16;
+		int span = window > 0 ? window + 1 + pod::MAX_ROWS : max_seq;
+		if ( kv.ring == 0 ) span = std::min( span, max_seq );
+		const int blocks = parts * num_kv_heads;
+		splits1 = std::max( 1, std::min( { kMaxSplits, ( kTargetGroups + blocks - 1 ) / blocks, ( span + bc - 1 ) / bc, static_cast<int>( kFaScratch / per_row ) } ) );
+	}
+	const int group = std::max( 1, std::min( count, static_cast<int>( kFaScratch / ( per_row * splits1 ) ) ) );
+	const size_t qrow = static_cast<size_t>( num_q_heads ) * head_dim;
+	auto rows_of = [&]( const pod::TensorView& t, int r0, int rn ) {
+		if ( t.data == nullptr ) return t;
+		return pod::make_tensor_2d( static_cast<char*>( t.data ) + static_cast<size_t>( r0 ) * qrow * pod::dtype_bytes( t.dtype ), t.dtype, rn, static_cast<int>( qrow ) );
+	};
+	for ( int r0 = 0; r0 < count; r0 += group ) {
+		const int rn = std::min( group, count - r0 );
+		const pod::TensorView qg = rows_of( q, r0, rn ), gg = rows_of( gate, r0, rn );
+		pod::TensorView og = rows_of( out, r0, rn );
+		if ( tc && tensor_core( kv, qg, gg, og, slot_stride, layer_idx, d_rows, rn, num_q_heads, num_kv_heads, head_dim, max_seq, stream, scale, window, 0, true, splits1, r0 ) )
+			continue;
+		ENGINE_ASSERT( !tc, "Attention (Vulkan): exact_rows took the tensor-core path for a single row's shape but the launch declined" );
+		tiled( kv, qg, gg, og, slot_stride, layer_idx, d_rows, rn, num_q_heads, num_kv_heads, head_dim, max_seq, stream, scale, window, false, 0, splits1, r0 );
+	}
+	return true;
+}
+
 } // namespace vk_attn
 
 namespace {
@@ -230,6 +282,7 @@ bool attn_ref() {
 void Attention::forward_decode( const pod::KVRef& kv, const pod::TensorView& q, const pod::TensorView& gate, pod::TensorView& out, size_t slot_stride, int layer_idx,
 	const pod::BatchRows* d_rows, int count, int num_q_heads, int num_kv_heads, int head_dim, int max_seq, backend::stream_t stream, float scale, int window ) {
 	if ( attn_ref() ) vk_attn::reference( kv, q, gate, out, slot_stride, layer_idx, d_rows, count, num_q_heads, num_kv_heads, head_dim, max_seq, stream, scale, window );
+	else if ( vk_attn::exact_rows( kv, q, gate, out, slot_stride, layer_idx, d_rows, count, num_q_heads, num_kv_heads, head_dim, max_seq, stream, scale, window ) ) {}
 	else if ( !vk_attn::tensor_core( kv, q, gate, out, slot_stride, layer_idx, d_rows, count, num_q_heads, num_kv_heads, head_dim, max_seq, stream, scale, window, 0, true ) )
 		vk_attn::tiled( kv, q, gate, out, slot_stride, layer_idx, d_rows, count, num_q_heads, num_kv_heads, head_dim, max_seq, stream, scale, window, false, 0 );
 }
@@ -239,6 +292,7 @@ void Attention::forward_prefill( const pod::KVRef& kv, const pod::TensorView& q,
 	const pod::BatchRows* d_rows, int count, int num_q_heads, int num_kv_heads, int head_dim, int max_seq, backend::stream_t stream, int key_hint, bool per_row, float scale,
 	int window ) {
 	if ( attn_ref() ) vk_attn::reference( kv, q, gate, out, slot_stride, layer_idx, d_rows, count, num_q_heads, num_kv_heads, head_dim, max_seq, stream, scale, window );
+	else if ( vk_attn::exact_rows( kv, q, gate, out, slot_stride, layer_idx, d_rows, count, num_q_heads, num_kv_heads, head_dim, max_seq, stream, scale, window ) ) {}
 	else if ( !vk_attn::tensor_core( kv, q, gate, out, slot_stride, layer_idx, d_rows, count, num_q_heads, num_kv_heads, head_dim, max_seq, stream, scale,
 				 window, key_hint, per_row ) )
 		vk_attn::tiled( kv, q, gate, out, slot_stride, layer_idx, d_rows, count, num_q_heads, num_kv_heads, head_dim, max_seq, stream, scale, window, !per_row, key_hint );

@@ -1,11 +1,15 @@
 // Vulkan module layer: SPIR-V kernel cache
 #include "mod_common.h"
 #include "engine/core/scratch.h"
+#include "engine/runtime/options.h"
 #include <cstdlib>
 #include <map>
 #include <mutex>
 #include <string>
 #include <vector>
+
+// The option table too (exact_level)
+namespace engine::runtime { __attribute__(( weak )) Options& options(); }
 
 // The arena's scratch lives in the host library, which the module-only smoke binaries do not link: bind it weakly (those fall back to device allocations)
 namespace engine::core { __attribute__(( weak )) void* scratch( const char* site, size_t bytes, uintptr_t sub ); }
@@ -30,6 +34,11 @@ vk::Pipeline* kernel( const char* name, uint32_t push_bytes ) {
 	ENGINE_ASSERT( p != nullptr, "Vulkan backend: cannot create the compute pipeline from the .spv" );
 	cache[name] = p;
 	return p;
+}
+
+int exact_level() {
+	static const int level = &engine::runtime::options != nullptr ? engine::runtime::exact_rows_level() : 1;
+	return level;
 }
 
 void* scratch( int slot, size_t bytes, stream_t stream ) {

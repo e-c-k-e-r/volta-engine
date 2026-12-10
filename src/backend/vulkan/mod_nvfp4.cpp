@@ -21,6 +21,12 @@ constexpr int kDequantGroups = 4;   // nvfp4.slang NVD_GROUPS
 void LinearNVFP4::forward( const pod::TensorView& x, const pod::TensorView& codes, const pod::TensorView& scales, float gscale, pod::TensorView& out, backend::stream_t stream ) {
 	const int m = x.shape[0], k = x.shape[1], n = out.shape[1];
 	ENGINE_ASSERT( k % 64 == 0 && n % 32 == 0, "NVFP4 (Vulkan): K must be a multiple of 64 and N of 32" );
+	// exact_rows=all: 9 to 16 rows as calls of up to 8 (the GEMV, whose rows compute as one row does)
+	if ( vki::split_rows( m, [&]( int r0, int rn ) {
+		const pod::TensorView xs = pod::make_tensor_2d( static_cast<char*>( x.data ) + static_cast<size_t>( r0 ) * k * pod::dtype_bytes( x.dtype ), x.dtype, rn, k );
+		pod::TensorView os = pod::make_tensor_2d( static_cast<char*>( out.data ) + static_cast<size_t>( r0 ) * n * pod::dtype_bytes( out.dtype ), out.dtype, rn, n );
+		forward( xs, codes, scales, gscale, os, stream );
+	} ) ) return;
 	// Volta: CUDA's kernels below the dequantized chunks
 	if ( vki::cuda_nvfp4_linear( codes.data, scales.data, x.data, out.data, m, n, k, gscale, stream ) ) return;
 	const float gm = backend::to_float( backend::from_float_half( gscale * 16384.0f ) );

@@ -68,6 +68,13 @@ void trellis_linear( const pod::TensorView& x, const pod::TensorView& trellis, c
 }
 
 void LinearTrellis::forward( const pod::TensorView& x, const pod::TensorView& trellis, const pod::TensorView& suh, const pod::TensorView& svh, pod::TensorView& out, int bits, bool mcg, bool mul1, backend::stream_t stream, bool volta_tiles ) {
+	// exact_rows=all: 9 to 16 rows as calls of up to 8 (the 8-row GEMV)
+	const int m = x.shape[0], k = x.shape[1], n = out.shape[1];
+	if ( vki::split_rows( m, [&]( int r0, int rn ) {
+		const pod::TensorView xs = pod::make_tensor_2d( static_cast<char*>( x.data ) + static_cast<size_t>( r0 ) * k * pod::dtype_bytes( x.dtype ), x.dtype, rn, k );
+		pod::TensorView os = pod::make_tensor_2d( static_cast<char*>( out.data ) + static_cast<size_t>( r0 ) * n * pod::dtype_bytes( out.dtype ), out.dtype, rn, n );
+		forward( xs, trellis, suh, svh, os, bits, mcg, mul1, stream, volta_tiles );
+	} ) ) return;
 	trellis_linear( x, trellis, suh, svh, out, bits, mcg, mul1, volta_tiles, false, stream );
 }
 
