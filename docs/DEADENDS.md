@@ -229,6 +229,14 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
   against 207.6 with routing off and 214.4 with the shared output inside the owner's partial, 8-row blocks 6.86 against 6.53 ms; with the
   shared rows in their own hcx instantiation 186.9 tok/s. GPU kernel time +3%, step time +9%: every rank now waits for the owner's rows at the
   site, where the owner's partial used to carry them.
+* **EXL3 tensor-core GEMV without grid barriers for one row** (each block Hadamard-transforms the input k range it reads into shared memory,
+  the last block of a 128-column span sums its k slices and runs the output transform; a plain launch, bit-identical to the cooperative kernel).
+  Per launch 0 to 13% faster at one row (5-bit 39.1 -> 34.8 us, the 6-bit head shard 389 -> 363), slower at two rows, and in the model DeepSeek-V4.1's
+  one row level while Qwen4-35B-A3B EXL3's went 10.4 -> 13.7 ms. The cost of the narrow, wide-input launches is the GEMV's k split, not its barriers.
+* **Exact int8 GEMV rows for verify blocks** (so a block's rows would match the one-row int8 GEMV): the dp4a kernel at 2 to 8 rows a launch on the
+  one-row decomposition is exact but issue-bound (8 rows 5x one row, against the tensor-core GEMV flat to 8 rows); a tensor-core unit forming the same
+  int32 slice sums (the codebook byte sum and the int8 activations as FP16, FP32 accumulators folded every 128 k) is exact too, 8 rows 78 to 143 us
+  against 31 to 60 for the tensor-core GEMV (per-row staging). The tensor-core GEMV became the default for Volta-order weights instead.
 * **Balanced expert routes at decode rows** (timing bound: each row's routes remapped two a rank inside the ranks' own experts, as experts
   replicated on every rank would allow): 8 rows 7.35 -> 7.58 ms (rows stop sharing experts), 1 row 5.17 -> 5.15. Expert-parallel imbalance
   costs less than the sharing that balancing gives up.

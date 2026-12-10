@@ -172,8 +172,9 @@ void moe_down_combine_kernel( const void* const* __restrict__ ptrs, const Item* 
 }
 
 // A multi-row pass's down projection and combine by token: warp (row, token) runs over the token's routes to this rank's experts, the routes' loads
-// in flight together, and sums each route's weighted dot in its lanes, reduced once. For short rows (an expert's width sliced over the ranks: a few
-// blocks), where a (row, work item) warp pays its pointer chain and reductions per couple of blocks; an expert routed by several tokens is read
+// in flight together; each route's dot is reduced across the warp, weighted and added in route order, the sums of the one-row path
+// (moe_down_combine_kernel), so a token's output does not depend on the rows beside it. For short rows (an expert's width sliced over the ranks: a
+// few blocks), where a (row, work item) warp pays its pointer chain and reductions per couple of blocks; an expert routed by several tokens is read
 // once per route instead of once per item (from the L2 after the first)
 template <GgmlType T>
 __global__ __launch_bounds__( 32 * kMoEWarps, 8 )
@@ -196,10 +197,10 @@ void moe_down_tok_kernel( const void* const* __restrict__ ptrs, const int* __res
 		const block_q8_1* y = in + static_cast<size_t>( r ) * y_blocks;
 		float a = 0.0f;
 		for ( int kbx = lane / ( Tr::qi / Tr::vdr ); kbx < blocks_per_row; kbx += per_iter ) a += Tr::dot( w, y + kbx * ( Tr::qk / QK8_1 ), row * blocks_per_row + kbx, kqs );
-		acc += a * __half2float( topw[r] );
+		#pragma unroll
+		for ( int off = 16; off > 0; off >>= 1 ) a += __shfl_xor_sync( 0xffffffff, a, off );
+		acc = __fadd_rn( acc, __fmul_rn( a, __half2float( topw[r] ) ) );   // product and sum rounded apart, as the one-row path's are
 	}
-	#pragma unroll
-	for ( int off = 16; off > 0; off >>= 1 ) acc += __shfl_xor_sync( 0xffffffff, acc, off );
 	if ( lane == 0 ) out[static_cast<size_t>( t ) * n + row] = __float2half_rn( acc );
 }
 

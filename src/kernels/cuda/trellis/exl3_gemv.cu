@@ -208,11 +208,12 @@ void exl3_gemv(
 	if ( exl3_gemv_rocm( A, B, C, suh, A_had, svh, size_m, size_k, size_n, K, mcg, mul1, c_fp32, stream ) ) return;
 #endif
 
-	// dp4a int8 path first: at M=1 it beats both the fp16 GEMV and the Shape 4 GEMM on every
-	// per-rank Qwen shape, and it is a plain launch with a fixed workspace, so it captures cleanly.
-	// In the Volta tile order the tensor-core GEMV needs no fragment shuffles, and from 4 bits it is the faster one at two rows on
-	// every projection shape (bench_kernels: 0.57 to 0.95 of the int8 time, the LM head shards level).
-	const bool int8_first = !( EXL3_VOLTA_LAYOUT && size_m == 2 && K >= 4 );
+	// dp4a int8 path first in the stock tile order: at M=1 it beats both the fp16 GEMV and the Shape 4 GEMM on every per-rank Qwen shape,
+	// and it is a plain launch with a fixed workspace, so it captures cleanly. In the Volta tile order the tensor-core GEMV needs no fragment
+	// shuffles and takes one row on its 2-8-row kernel: level with the int8 GEMV or faster (decode one row: GLM and Qwen4-35B-A3B EXL3 -2-3%,
+	// DeepSeek-V4.1 level; a 6-bit LM head shard 664 -> 388 us), and a row then computes as it does in a verify block. The int8 GEMV keeps the
+	// widths the tensor-core GEMV does not take (7 and 8 bits)
+	const bool int8_first = !( EXL3_VOLTA_LAYOUT && K <= 6 );
 	if ( int8_first && exl3_gemv_int8( A, B, C, suh, A_had, svh, size_m, size_k, size_n, K, mcg, mul1, c_fp32, device, stream ) )
 		return;
 
@@ -274,8 +275,8 @@ bool exl3_gemv_multi(
 #else
 	int device = 0;
 	(void) cudaGetDevice( &device );
-	// The int8 GEMV for the rows exl3_gemv gives it (one, and two but in the Volta order from 4 bits)
-	if ( exl3_gemv_int8_enabled() && size_m <= 2 && !( EXL3_VOLTA_LAYOUT && size_m == 2 && K >= 4 ) )
+	// The int8 GEMV for the rows exl3_gemv gives it (one and two in the stock order; in the Volta order the widths above 6 bits)
+	if ( exl3_gemv_int8_enabled() && size_m <= 2 && !( EXL3_VOLTA_LAYOUT && K <= 6 ) )
 		return exl3_gemv_int8_multi( A, count, B, C, suh, svh, size_n, size_m, size_k, K, mcg, mul1, c_fp32, device, stream );
 	// Else the tensor-core GEMV over the projections' columns together (one launch: its syncs, and a grid the narrow projections fill together)
 	if ( count < 2 || count > EXL3_GEMV_MULTI_MAX || size_m < 1 || size_m > 8 || size_k % 128 ) return false;

@@ -320,8 +320,10 @@ private:
 	bool per_row_ = false;               // the forward's rows are not one sequence (BatchRows::per_row): no single-sequence kernels above MAX_BATCH
 	bool seq_rows( int m ) const { return m > pod::MAX_BATCH && !per_row_; }
 	// With the fused hcx sites (row-invariant sums) the gated-residual mixes left outside them (a forward's first site, the final mixer, a
-	// resolved site) take one kernel for every row count too, so a row's logits do not depend on the block it is verified in
-	bool gr_row_invariant() const { return hcx_scratch_ != nullptr; }
+	// resolved site) take one kernel for every row count too, so a row's logits do not depend on the block it is verified in; without them
+	// (tp other than 4) under exact_rows, where every mix takes that kernel (one row ~3% slower than the streaming kernel)
+	bool exact_rows_ = false;
+	bool gr_row_invariant() const { return hcx_scratch_ != nullptr || exact_rows_; }
 	size_t tap_snapshot_bytes( int tokens ) const;
 	engine::modules::ExpertTier tier_;   // expert_cache < 1: resident experts' codes in device slots, the rest in pinned host memory
 	pod::MemoryArena host_arena_{};

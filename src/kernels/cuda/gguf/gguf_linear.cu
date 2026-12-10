@@ -1185,8 +1185,8 @@ void LinearGguf::forward( const pod::TensorView& x, const void* w, GgmlType type
 		return;
 	}
 	// up to 16 rows of a type with a tensor-core decoder (from its min_rows on: fewer go faster through the GEMV); a type whose blocks are whole
-	// staging units needs rows that are too, the others realign every row
-	if ( mma_takes( type, m, k ) ) {
+	// staging units needs rows that are too, the others realign every row. exact_rows: up to 8 rows the GEMV (its rows compute as one row does)
+	if ( !( exact_rows && m <= kGemvRows ) && mma_takes( type, m, k ) ) {
 		switch ( type ) {
 #define CASE( T ) case GgmlType::T: launch_mma<GgmlType::T>( w, x.ptr<const half>(), out.ptr<half>(), n, k, m, tiling, stream ); return;
 			CASE( Q4_K ) CASE( Q5_K ) CASE( Q6_K ) CASE( IQ4_XS ) CASE( Q8_0 )
@@ -1226,7 +1226,8 @@ bool LinearGguf::forward2( const pod::TensorView& x, const void* w1, int n1, pod
 		forward_q8r( x.ptr<const half>(), w1, n1, k, m, out1.ptr<half>(), GgufColTiling{}, stream, w2, out2.ptr<half>(), n2 );
 		return true;
 	}
-	if ( m > kGemvRows || mma_takes( type, m, k ) ) return false;
+	static const bool exact_rows = engine::runtime::options().exact_rows;
+	if ( m > kGemvRows || ( !exact_rows && mma_takes( type, m, k ) ) ) return false;
 	ENGINE_ASSERT( x.dtype == pod::DType::FP16 && out1.dtype == pod::DType::FP16 && out2.dtype == pod::DType::FP16, "LinearGguf: FP16 activations and output" );
 	ENGINE_ASSERT( x.shape[1] == k && k % ggml_block( type ).elems == 0 && k % QK8_1 == 0, "LinearGguf: k does not match the weight's blocks" );
 	block_q8_1* y = q8_workspace( static_cast<size_t>( m ) * ( k / QK8_1 ) );

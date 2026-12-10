@@ -231,9 +231,9 @@ BF16 experts, a BF16 n-gram table and the tokenizer / chat template under `token
 * **Speculation.** `speculator=mtp` with the checkpoint's own MTP block. At `tp` 4 a verify block's rows (up to 8, one slot's block or two slots'
   together) compute exactly as single rows do, so with NVFP4 or FP16 projections speculative output equals plain greedy decoding through such rounds
   (`diag_rows` measures it): the fused sites sum in an order that does not depend on the row count, and the mixes outside them take the split-K gate at
-  every row count. Blocks of 9 rows and more (joint rounds of three or four slots) run other projection kernels, and an EXL3 checkpoint's one- and two-row
-  projections run the int8 GEMV, which rounds the activations to int8, against its blocks' FP16 tiles: those can flip near-ties (`test_mtp --max-gap`);
-  `exact_rows` makes both compute as single rows do. A DFlash2 drafter (`draft_model_dir`, e.g.
+  every row count. Blocks of 9 rows and more (joint rounds of three or four slots) run other projection kernels, a GGUF checkpoint's K-quant
+  projections take a tensor-core decoder from 6 rows, and at tp other than 4 the mixes outside the fused sites take another kernel from 5 rows:
+  those can flip near-ties (`test_mtp --max-gap`); `exact_rows` makes them compute as single rows do. A DFlash2 drafter (`draft_model_dir`, e.g.
   `RadixArk/Qwen4-35B-A3B-Dflash2`: 2 KV heads, each held by two of the four GPUs) is tapped at the layers its `target_layer_ids` name, at the
   boundary after each, in the form it was trained on: an SGLang / SpecForge export (`specforge_artifact.format` `sglang`, as RadixArk's) reads the
   next layer's attention-site input (the mix of the streams that sublayer reads), other drafters (Flash-Next's) the mean of the streams.

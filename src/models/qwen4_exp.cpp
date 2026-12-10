@@ -354,6 +354,7 @@ bool Qwen4ExpPipeline::init( int device_id, pod::MemoryArena& arena, engine::com
 	post_ = static_cast<float*>( engine::core::arena_alloc( arena, static_cast<size_t>( R ) * config_.hc_mult * sizeof( float ) ) );
 	gr_scratch_ = static_cast<float*>( engine::core::arena_alloc( arena,
 		engine::modules::GatedResidual::scratch_floats( R, H, config_.hc_mult, config_.hc_rank ) * sizeof( float ) ) );
+	exact_rows_ = runtime::options().exact_rows;
 #if ENGINE_BACKEND_CUDA
 	// hcx: the decode and verify sites as one fused kernel (CollectiveRing::hc_site, tp 4, up to kHcxRows rows)
 	if ( runtime::options().hcx && ring != nullptr && tp_ == 4 && config_.hc_mult == 4 && ring->hc_site_fits( kHcxRows, H, config_.hc_rank ) )
