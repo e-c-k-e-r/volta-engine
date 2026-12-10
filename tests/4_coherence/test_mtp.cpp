@@ -6,6 +6,7 @@
 #include "engine/loader/tokenizer.h"
 #include "engine/loader/deepseek_encoding.h"
 #include "engine/runtime/options.h"
+#include "engine/modules/linear.h"
 #include <cmath>
 #include <cstdlib>
 #include <string>
@@ -176,8 +177,11 @@ int main( int argc, char** argv ) {
 			size_t d = 0;
 			while ( d < plain.tokens.size() && d < spec.tokens.size() && plain.tokens[d] == spec.tokens[d] ) ++d;
 			bool same = plain.tokens == spec.tokens;
-			// exact_rows=all: a joint block's rows (up to 16) compute as single rows do, so the rounds match plain decoding token for token
-			if ( !same && d < spec.tokens.size() && engine::runtime::exact_rows_level() < 2 ) same = one_ulp_tie( mc, jp[i], plain.tokens, d, spec.tokens[d], std::max( 0.25f, max_gap ) );
+			// a joint block's rows (up to 16) compute as single rows do under exact_rows=all, and under auto unless the dense trunk is FP16 (its
+			// 12-16-row projections then take the GEMM), so the rounds match plain decoding token for token; otherwise a near-tie flip passes
+			const int lvl = engine::runtime::exact_rows_level();
+			const bool joint_exact = lvl >= 2 || ( lvl == 1 && !engine::modules::LinearPlainGEMV::fp16_trunk );
+			if ( !same && d < spec.tokens.size() && !joint_exact ) same = one_ulp_tie( mc, jp[i], plain.tokens, d, spec.tokens[d], std::max( 0.25f, max_gap ) );
 			std::printf( "[%s] joint slot %zu (%zu tokens): %d rounds, accepted %d / %d, first difference at %zu of %zu\n", same ? "ok" : "FAIL", i, jp[i].size(), spec.rounds,
 				spec.accepted, spec.proposed, d, plain.tokens.size() );
 			if ( !same ) std::printf( "   plain %s\n   joint %s\n", test::format_tokens( plain.tokens, 24 ).c_str(), test::format_tokens( spec.tokens, 24 ).c_str() );
