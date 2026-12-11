@@ -62,11 +62,11 @@ ninja -C build_mingw volta test_library
 
 On Windows:
 
-- `VOLTA_API`'s dllexport is the export list (namespace `volta`); propan2ol's objects are built without the dllexport of its C API.
+- `VOLTA_API`'s dllexport is the export list (namespace `volta`); propan2ol's objects carry no exports of their own (its DLL takes a
+  module-definition file), so nothing of propan2ol's is exported.
 - Weights are mapped with `CreateFileMapping` / `MapViewOfFile` and read with positional `ReadFile`s, and threads pinned with
   `SetThreadAffinityMask` (the CPUs of one processor group, 64 at most), through `engine/core/platform.h`. Paths go to the C runtime as
   narrow strings, in the process's ANSI code page (which a host's manifest can make UTF-8).
-- vall-e's text front-end classifies characters with propan2ol's tables of the C.UTF-8 classes, which Linux takes from glibc's locale.
 - FFmpeg's libraries are taken where pkg-config finds them, as on Linux; without them (`-DENGINE_FFMPEG=OFF`) video files and audio other
   than WAV return an error, and the host's frames and samples work.
 - Several devices (`tp_size` > 1) sum in host memory: sharing semaphores between devices takes `VK_KHR_external_semaphore_fd`, which

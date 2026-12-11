@@ -224,12 +224,8 @@ set(ENGINE_TTS_SOURCES src/tts/tts_model.cpp src/tts/tts_backbone.cpp src/tts/tt
 if(EXISTS ${PROJECT_SOURCE_DIR}/deps/propan2ol/CMakeLists.txt)
 	add_subdirectory(${PROJECT_SOURCE_DIR}/deps/propan2ol ${PROJECT_BINARY_DIR}/propan2ol EXCLUDE_FROM_ALL)
 	set(propan2ol_FOUND ON)
-	if(WIN32)
-		# its objects go into volta.dll, which exports namespace volta alone: without its C API's dllexport
-		target_compile_options(propan2ol_objects PRIVATE -UPROPAN2OL_BUILD_SHARED)
-	endif()
 else()
-	find_package(propan2ol 0.1 CONFIG QUIET HINTS $ENV{HOME}/.local)
+	find_package(propan2ol 0.2 CONFIG QUIET HINTS $ENV{HOME}/.local)
 endif()
 if(propan2ol_FOUND)
 	set(ENGINE_TTS ON)
