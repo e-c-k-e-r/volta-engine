@@ -15,8 +15,10 @@
 	#include "engine/backend/vulkan/device.h"
 #endif
 #include <atomic>
+#include <cctype>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <map>
 #include <thread>
@@ -99,6 +101,7 @@ public:
 	}
 
 	bool on_wait() override { return !cancelled_->load(); }
+	bool stop_requested() const override { return cancelled_->load(); }
 
 	void on_finish( engine::runtime::FinishReason reason, const std::string&, bool had_tool_calls, const engine::server::Usage& usage ) override {
 		ChatEvent e;
@@ -269,13 +272,24 @@ std::unique_ptr<Engine> Engine::create( const std::string& config_json, std::str
 	}
 	std::unique_ptr<Engine> e( new Engine() );
 	Impl& P = *e->p_;
-	// Inside a host application: the scheduler thread is left to the OS, and one GPU unless the config says otherwise (its values win)
-	engine::runtime::set_option( "pin_threads", "false" );
+	// Inside a host application: the scheduler thread is left to the OS, one GPU, and 2 GiB of pinned host RAM for the prefix cache (the
+	// server's 16 GiB is too much beside a game, on a machine without swap least of all), unless the environment or the config say
+	// otherwise (the config's values win)
+	auto host_default = []( const char* key, const char* value ) {
+		std::string env = "ENGINE_";
+		for ( const char* c = key; *c; ++c ) env += static_cast<char>( std::toupper( static_cast<unsigned char>( *c ) ) );
+		if ( std::getenv( env.c_str() ) == nullptr ) engine::runtime::set_option( key, value );
+	};
+	host_default( "pin_threads", "false" );
+	host_default( "prefix_cache_gib", "2" );
 	P.cfg.tp_size = 1;
 	if ( !P.cfg.load_from_json_text( config_json ) || !P.cfg.resolve() ) {
 		*error = take_last_error( "invalid launch config" );
 		return nullptr;
 	}
+	if ( engine::runtime::options().arena_gib <= 0 && !P.cfg.model_dir.empty() )
+		LOG_WARN( "[volta] options.arena_gib is not set: the arena takes the device's free memory but vram_reserve_mib; a host that renders on the "
+			"same GPU sets it (Gemma 4 E4B Q4_0 at max_seq 8192: 6)\n" );
 	if ( P.cfg.model_type == "minimax_h3" ) {
 		*error = "MiniMax-H3 video generation is not part of the library";
 		return nullptr;

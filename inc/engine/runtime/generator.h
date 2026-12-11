@@ -77,6 +77,7 @@ struct GenerationRequest {
 	float frequency_penalty = 0.0f;
 	float repetition_penalty = 1.0f;  // multiplicative, over prompt and output (1 = off)
 	int logprobs = -1;                // >= 0: report each token's log-probability and this many alternatives (at most 16)
+	std::vector<LogitBias> logit_bias;   // over each row's top 16 candidates (-100: banned); non-empty takes the host's choice of token
 	struct Checkpoint {
 		int pos = 0;
 		bool pinned = false;

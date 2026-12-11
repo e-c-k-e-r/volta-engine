@@ -67,6 +67,7 @@ struct ChatRequest {
 	float frequency_penalty = 0.0f;
 	float repetition_penalty = -1.0f;     // <0: server default
 	int logprobs = -1;                    // >= 0: report token log-probabilities with this many alternatives
+	std::vector<std::pair<int, float>> logit_bias;   // OpenAI logit_bias: token id -> bias in [-100, 100] (-100 bans), over the top 16 candidates
 	int priority = INT_MIN;               // INT_MIN: from the model name (low_priority_models), else 0
 	std::vector<std::string> probes;      // probe files scored on the request (empty: the probe option's)
 	std::vector<std::string> stop;
@@ -117,7 +118,7 @@ struct LogprobOut {
 class Responder {
 public:
 	virtual ~Responder() = default;
-	// Parsed pieces in order. Returning false cancels the generation.
+	// Parsed pieces in order. Returning false cancels the generation (from the scheduler's next callback: a token or a speculation round on).
 	virtual void on_prompt( int prompt_tokens ) { (void) prompt_tokens; }
 	// A text completion's prompt as text (decoded when it came as token ids), before generation starts
 	virtual void on_raw_prompt( const std::string& text ) { (void) text; }
@@ -128,6 +129,8 @@ public:
 	virtual void on_logprobs( const std::vector<LogprobOut>& entries ) { (void) entries; }
 	// While queued or prefilling (every few seconds): a streaming response starts and sends keepalives. False when the client is gone.
 	virtual bool on_wait() { return true; }
+	// Polled from the scheduler thread at every callback (thread-safe): true stops the generation (finish Cancelled) as on_event's false does
+	virtual bool stop_requested() const { return false; }
 	virtual void on_finish( engine::runtime::FinishReason reason, const std::string& matched_stop, bool had_tool_calls, const Usage& usage ) = 0;
 };
 

@@ -4,7 +4,7 @@
 #define JSON_NOEXCEPTION 1
 #include "engine/server/json_safe.h"
 #include <chrono>
-
+#include <cstdlib>
 #include <ctime>
 
 namespace engine::server {
@@ -207,6 +207,18 @@ bool generation_options( const json& j, ChatRequest* r, ApiError* err ) {
 			const float v = j[key].get<float>();
 			if ( v < -2.0f || v > 2.0f ) return fail( err, std::string( key ) + " must be between -2 and 2" );
 			( key[0] == 'p' ? r->presence_penalty : r->frequency_penalty ) = v;
+		}
+	}
+	if ( j.contains( "logit_bias" ) && !j["logit_bias"].is_null() ) {
+		if ( !j["logit_bias"].is_object() ) return fail( err, "logit_bias must be an object of token ids to numbers" );
+		for ( auto it = j["logit_bias"].begin(); it != j["logit_bias"].end(); ++it ) {
+			char* end = nullptr;
+			const long id = std::strtol( it.key().c_str(), &end, 10 );
+			if ( it.key().empty() || *end != '\0' || id < 0 || id > INT_MAX ) return fail( err, "logit_bias keys must be token ids" );
+			if ( !it.value().is_number() ) return fail( err, "logit_bias values must be numbers" );
+			const float v = it.value().get<float>();
+			if ( v < -100.0f || v > 100.0f ) return fail( err, "logit_bias values must be between -100 and 100" );
+			r->logit_bias.emplace_back( static_cast<int>( id ), v );
 		}
 	}
 	if ( j.contains( "repetition_penalty" ) && j["repetition_penalty"].is_number() ) {

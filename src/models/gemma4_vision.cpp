@@ -61,7 +61,7 @@ bool Gemma4VisionTower::load( const char* model_dir, pod::MemoryArena& arena, in
 	auto has = [&]( const std::string& n ) { return repo.find( n.c_str() ) != nullptr; };
 	// a GGUF model keeps the tower in its mmproj file
 	if ( !has( std::string( VT ) + "patch_embedder.input_proj.weight" ) && !repo.open( model_dir, true ) ) {
-		LOG_WARN( "[vision] checkpoint has no Gemma 4 vision tower; image input disabled\n" );
+		LOG_INFO( "[vision] no vision tower in the checkpoint (a GGUF directory keeps it in a *mmproj*.gguf); image and video input off\n" );
 		return false;
 	}
 	if ( !has( std::string( VT ) + "patch_embedder.input_proj.weight" ) || !has( "model.embed_vision.embedding_projection.weight" ) ) {

@@ -107,6 +107,9 @@ if(ENGINE_BACKEND STREQUAL "CPU" AND ENGINE_CPU_NATIVE)
 	set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -march=native")
 endif()
 
+if(NOT EXISTS ${PROJECT_SOURCE_DIR}/deps/json/single_include/nlohmann/json.hpp)
+	message(FATAL_ERROR "deps/json is empty: run git submodule update --init (deps/json, and deps/propan2ol for speech)")
+endif()
 include_directories(
 	${PROJECT_SOURCE_DIR}/inc
 	${PROJECT_SOURCE_DIR}/src/kernels/cuda/trellis
@@ -217,7 +220,7 @@ if(propan2ol_FOUND)
 	set(ENGINE_TTS ON)
 	list(APPEND ENGINE_TTS_SOURCES src/tts/g2p.cpp src/tts/tts.cpp src/server/tts_service.cpp src/server/tts_page.cpp)
 else()
-	message(STATUS "propan2ol not found: vall-e TTS without its text front-end, pipeline and speech endpoint")
+	message(STATUS "propan2ol not found: vall-e TTS without its text front-end, pipeline and speech endpoint (git submodule update --init deps/propan2ol)")
 endif()
 
 # Video files as model input (src/loader/video_decode.cpp): FFmpeg's libavformat, libavcodec and libswscale where pkg-config finds them;
@@ -434,7 +437,12 @@ endif()
 
 # Slang Tier B kernels (src/kernels/slang/*.slang): portable sources for the CUDA / Vulkan / CPU backends. The CUDA build keeps its
 # hand-tuned kernels as the default; these are generated for the parity test and as the base for the other backends.
-find_program(SLANGC slangc HINTS /opt/shader-slang/bin)
+# slangc from PATH, /opt/shader-slang or a per-user install (~/.local/shader-slang, ~/.local/opt/slang-<version>, ~/.local/bin); -DSLANGC=
+# names another. The ROCm configuration builds no Slang kernels.
+if(NOT ENGINE_BACKEND STREQUAL "ROCM")
+	file(GLOB SLANGC_USER_DIRS $ENV{HOME}/.local/opt/slang-*/bin)
+	find_program(SLANGC slangc HINTS /opt/shader-slang/bin $ENV{HOME}/.local/shader-slang/bin ${SLANGC_USER_DIRS} $ENV{HOME}/.local/bin)
+endif()
 if(SLANGC)
 	get_filename_component(SLANG_BIN_DIR ${SLANGC} DIRECTORY)
 	set(SLANG_INCLUDE_DIR ${SLANG_BIN_DIR}/../include)

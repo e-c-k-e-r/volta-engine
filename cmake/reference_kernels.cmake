@@ -65,7 +65,6 @@ endif()
 
 # ---- E1 begin
 # Portable reference linear algebra (ref_gemm.slang, ref_trellis.slang): cuda / spirv / cpp outputs, CUDA launcher library, host + GPU test
-find_program(SLANGC slangc HINTS /opt/shader-slang/bin)
 if(SLANGC)
 	get_filename_component(REF_LIN_SLANG_BIN_DIR ${SLANGC} DIRECTORY)
 	set(REF_LIN_SLANG_INCLUDE_DIR ${REF_LIN_SLANG_BIN_DIR}/../include)

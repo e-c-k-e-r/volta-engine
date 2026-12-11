@@ -169,6 +169,7 @@ void Generator::admit_pending() {
 			slot.history.init( cluster_.metadata().vocab_size, slot.req.prompt_tokens, slot.sp.repetition_penalty != 1.0f );
 			slot.sp.history = &slot.history;
 		}
+		slot.sp.bias = slot.req.logit_bias.empty() ? nullptr : &slot.req.logit_bias;
 		slot.in_reasoning = slot.req.starts_in_reasoning;
 		slot.loop_mode = slot.req.loop_detect >= 0 ? slot.req.loop_detect : loop_detect_mode();
 		if ( slot.loop_mode > 0 ) {
@@ -1264,16 +1265,18 @@ void Generator::step_batch() {
 	}
 	int preds[MAX_SLOTS];
 	cluster_.forward_sample( tokens, pod::BatchRows::batched( n, ids, positions ), preds );
-	bool any_sampled = false;
-	for ( int i = 0; i < n; ++i ) any_sampled = any_sampled || slots_[ids[i]].sp.host();
+	bool any_sampled = false, any_banned = false;
+	for ( int i = 0; i < n; ++i ) any_sampled = any_sampled || slots_[ids[i]].sp.host_step();
+	for ( int i = 0; i < n; ++i ) any_banned = any_banned || ( !slots_[ids[i]].sp.host_step() && slots_[ids[i]].sp.banned( preds[i] ) );
 	Candidates raw[MAX_SLOTS];
-	if ( any_sampled ) {
+	if ( any_sampled || any_banned ) {
 		Candidates cs[MAX_SLOTS];
 		cluster_.sample_topk( n, cs );
 		std::copy( cs, cs + n, raw );
 		for ( int i = 0; i < n; ++i ) {
 			Slot& sl = slots_[ids[i]];
-			if ( !sl.sp.host() ) continue;
+			// a greedy row with bans only keeps the device's argmax unless it is banned
+			if ( !sl.sp.host_step() && !sl.sp.banned( preds[i] ) ) continue;
 			penalize( cs[i], sl.sp, nullptr, 0 );
 			preds[i] = sample_token( cs[i], sl.sp, sl.rng );
 		}

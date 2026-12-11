@@ -50,7 +50,10 @@ bool Gemma4AudioTower::load( const char* model_dir, pod::MemoryArena& arena, int
 	auto has = [&]( const std::string& n ) { return repo.find( n.c_str() ) != nullptr; };
 	const std::string probe = std::string( AT ) + "layers.0.self_attn.q_proj.linear.weight";
 	// a GGUF model keeps the tower in its mmproj file
-	if ( !has( probe ) && !repo.open( model_dir, true ) ) return false;
+	if ( !has( probe ) && !repo.open( model_dir, true ) ) {
+		LOG_INFO( "[audio] no audio tower in the checkpoint (a GGUF directory keeps it in a *mmproj*.gguf); audio input off\n" );
+		return false;
+	}
 	if ( !has( probe ) || !has( "model.embed_audio.embedding_projection.weight" ) ) {
 		LOG_WARN( "[audio] checkpoint has no Gemma 4 audio tower; audio input disabled\n" );
 		repo.close();

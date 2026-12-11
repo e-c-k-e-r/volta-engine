@@ -3,6 +3,7 @@
 #include "engine/core/batch.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <condition_variable>
 #include <deque>
@@ -24,6 +25,7 @@ struct ChatState {
 	OutputParser parser;
 	std::shared_ptr<Responder> responder;
 	ConnPtr conn;
+	std::atomic<bool> stopped{ false };   // the responder returned false on the output thread: the scheduler's next callback stops the generation
 	ChatState( OutputParser p, std::shared_ptr<Responder> r, ConnPtr c ) : parser( std::move( p ) ), responder( std::move( r ) ), conn( std::move( c ) ) {}
 };
 
@@ -461,13 +463,30 @@ PromptModel prompt_model( engine::runtime::Generator& gen ) {
 		[&gen]( const engine::runtime::GenerationRequest::Image& im ) { gen.prefetch_image( im ); }, gen.audio_params() };
 }
 
+// Whether a request asks for thinking (enable_thinking, else a reasoning_effort, else the server default)
+bool thinking_for( const ServerConfig& cfg, const ChatRequest& req ) {
+	if ( req.enable_thinking >= 0 ) return req.enable_thinking != 0;
+	return !req.reasoning_effort.empty() || cfg.default_enable_thinking;
+}
+
+// tool_choice required / named without thinking: the reply starts inside a call (the family's call marker, and on Gemma 4 the named
+// function's head), so the model cannot answer in prose instead. Thinking replies and DeepSeek's call wrappers keep the hint alone.
+std::string forced_call( engine::loader::ModelFamily family, const engine::loader::Tokenizer& tok, const ChatRequest& req ) {
+	if ( family == engine::loader::ModelFamily::DEEPSEEK ) return std::string();
+	const char* open = family == engine::loader::ModelFamily::GEMMA ? "<|tool_call>" : "<tool_call>";
+	if ( tok.get_special_token( open ) < 0 ) return std::string();
+	std::string s = open;
+	if ( family == engine::loader::ModelFamily::GEMMA && !req.force_tool.empty() ) s += "call:" + req.force_tool + "{";
+	return s;
+}
+
 bool render_prompt( const PromptModel& m, const ServerConfig& cfg, const ChatRequest& req, std::string* prompt, std::vector<int>* tokens, ImageList* images,
-	MediaTokens* media, ApiError* err, std::string* vars_json = nullptr ) {
+	MediaTokens* media, ApiError* err, std::string* vars_json = nullptr, std::string* forced = nullptr ) {
 	const auto family = m.chat_template.model_family();
 
-	bool thinking = req.enable_thinking >= 0 ? req.enable_thinking != 0 : cfg.default_enable_thinking;
+	const bool thinking = thinking_for( cfg, req );
 	const std::string effort = effort_for( family, req.reasoning_effort, m.chat_template.mentions( "'xhigh', 'high', 'low', 'off'" ) );
-	if ( req.enable_thinking < 0 && !req.reasoning_effort.empty() ) thinking = true;
+	std::string call_head;
 
 	nlohmann::ordered_json vars;
 	vars["messages"] = nlohmann::ordered_json::parse( req.messages_json, nullptr, false );
@@ -499,6 +518,7 @@ bool render_prompt( const PromptModel& m, const ServerConfig& cfg, const ChatReq
 		auto& last = vars["messages"].back();
 		if ( last["content"].is_string() ) last["content"] = last["content"].get<std::string>() + hint;
 		else if ( last["content"].is_array() ) last["content"].push_back( { { "type", "text" }, { "text", hint } } );
+		if ( !thinking ) call_head = forced_call( family, m.tokenizer, req );
 	}
 	if ( !req.tools_json.empty() ) {
 		nlohmann::ordered_json tools = nlohmann::ordered_json::parse( req.tools_json, nullptr, false );
@@ -531,6 +551,8 @@ bool render_prompt( const PromptModel& m, const ServerConfig& cfg, const ChatReq
 	}
 	// The GLM template always opens <think>; non-thinking mode closes it right away (GLM-4.5 convention)
 	if ( !thinking && family == engine::loader::ModelFamily::GLM && ends_with( *prompt, "<think>" ) ) *prompt += "</think>";
+	*prompt += call_head;
+	if ( forced ) *forced = call_head;
 	*tokens = encode_prompt( m.tokenizer, *prompt );
 	MediaTokens local;
 	MediaTokens& mt = media ? *media : local;
@@ -766,7 +788,13 @@ bool start_chat( engine::runtime::Generator& gen, const ServerConfig& cfg, ChatR
 		err->message = why;
 		return false;
 	}
-	std::string prompt;
+	for ( const auto& b : req.logit_bias ) {
+		if ( b.first >= static_cast<int>( gen.tokenizer().vocab_size() ) ) {
+			err->message = "logit_bias token id " + std::to_string( b.first ) + " is outside the vocabulary";
+			return false;
+		}
+	}
+	std::string prompt, forced;
 	std::vector<int> tokens;
 	ImageList images;
 	MediaTokens media;
@@ -797,13 +825,17 @@ bool start_chat( engine::runtime::Generator& gen, const ServerConfig& cfg, ChatR
 		}
 		responder->on_raw_prompt( prompt );
 	}
-	else if ( !render_prompt( prompt_model( gen ), cfg, req, &prompt, &tokens, &images, &media, err ) ) return false;
+	else if ( !render_prompt( prompt_model( gen ), cfg, req, &prompt, &tokens, &images, &media, err, nullptr, &forced ) ) return false;
 	responder->on_prompt( static_cast<int>( tokens.size() ) );
 	dump_prompt( gen, prompt, request_id );
 
 	const bool in_reasoning = !req.raw && ( ends_with( prompt, "<think>\n" ) || ends_with( prompt, "<think>" ) );
 	auto state = std::make_shared<ChatState>(
 		OutputParser( family, in_reasoning, tool_schemas_from_json( req.tools_json ) ), std::move( responder ), conn );
+	if ( !forced.empty() ) {
+		std::vector<OutputEvent> none;
+		state->parser.feed( forced, none );   // the reply's call head is the prompt's end: the parser reads it as the reply's start
+	}
 
 	const int max_tokens = req.max_tokens > 0 ? req.max_tokens : cfg.default_max_tokens;
 	if ( req.strict_context && static_cast<int>( tokens.size() ) + max_tokens > reply_window( gen.max_context() ) ) {
@@ -825,6 +857,16 @@ bool start_chat( engine::runtime::Generator& gen, const ServerConfig& cfg, ChatR
 	g.frequency_penalty = req.frequency_penalty;
 	g.repetition_penalty = req.repetition_penalty > 0.0f ? req.repetition_penalty : cfg.default_repetition_penalty;
 	g.logprobs = req.logprobs;
+	for ( const auto& b : req.logit_bias ) {
+		if ( b.second != 0.0f ) g.logit_bias.push_back( { b.first, b.second } );   // a zero bias changes nothing (and keeps the device's argmax)
+	}
+	// Gemma 4 without thinking: its thought channel is banned (the model opened it on its own now and then, tool requests most, and spent the reply there)
+	if ( family == engine::loader::ModelFamily::GEMMA && !req.raw && !thinking_for( cfg, req ) ) {
+		const int channel = gen.tokenizer().get_special_token( "<|channel>" );
+		bool given = false;
+		for ( const auto& b : req.logit_bias ) given = given || b.first == channel;
+		if ( channel >= 0 && !given ) g.logit_bias.push_back( { channel, -100.0f } );
+	}
 	g.probes = req.probes;
 	g.priority = req.priority;
 	if ( g.priority == INT_MIN ) {
@@ -884,25 +926,32 @@ bool start_chat( engine::runtime::Generator& gen, const ServerConfig& cfg, ChatR
 	const bool raw = req.raw;
 	// The callbacks run on the scheduler thread: they queue the output work on the pump (in order) and only check for a closed connection
 	// themselves (a failed write closes it, so the next callback sees it)
-	auto gone = [state]() { return state->conn && state->conn->closed(); };
+	// A responder that returned false (the library's callback, Engine::cancel) or asks to stop stops the generation as a closed connection does
+	auto gone = [state]() { return state->stopped.load() || state->responder->stop_requested() || ( state->conn && state->conn->closed() ); };
 	g.on_text = [state, raw, gone]( const std::string& delta ) {
 		if ( gone() ) return false;
 		OutputPump::get().post( [state, raw, delta]() {
+			if ( state->stopped.load() ) return;
 			if ( raw ) {
-				state->responder->on_event( { OutputEvent::Type::Content, delta, {} } );   // plain text: nothing to parse out
+				if ( !state->responder->on_event( { OutputEvent::Type::Content, delta, {} } ) ) state->stopped.store( true );   // plain text: nothing to parse out
 				return;
 			}
 			std::vector<OutputEvent> events;
 			state->parser.feed( delta, events );
 			for ( const OutputEvent& ev : events ) {
-				if ( !state->responder->on_event( ev ) ) return;
+				if ( !state->responder->on_event( ev ) ) {
+					state->stopped.store( true );
+					return;
+				}
 			}
 		} );
 		return true;
 	};
 	g.on_wait = [state, gone]() {
 		if ( gone() ) return false;
-		OutputPump::get().post( [state]() { state->responder->on_wait(); } );
+		OutputPump::get().post( [state]() {
+			if ( !state->stopped.load() && !state->responder->on_wait() ) state->stopped.store( true );
+		} );
 		return true;
 	};
 	g.on_admit = [state]( int cached ) { OutputPump::get().post( [state, cached]() { state->responder->on_admit( cached ); } ); };

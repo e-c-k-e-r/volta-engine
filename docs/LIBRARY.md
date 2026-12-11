@@ -20,6 +20,8 @@ ninja -C build_vklib volta test_library
 - With propan2ol (the deps/propan2ol submodule, or an installed one) the library has speech, the same condition as volta_server; propan2ol's
   data is built in, so speech needs no files beyond the models. Without it `speak` returns an error.
 - The host builds with the same C++ standard library (std::string, std::vector and std::function cross the boundary). Linux only.
+- A fresh checkout needs its submodules (`git submodule update --init`: deps/json, and deps/propan2ol for speech). slangc is looked for on the
+  PATH, in /opt/shader-slang/bin, ~/.local/shader-slang/bin, ~/.local/opt/slang-*/bin and ~/.local/bin; `-DSLANGC=` names another.
 
 ## The API
 
@@ -33,13 +35,19 @@ auto engine = volta::Engine::create( config_json, &error );   // or ( config_jso
 
 - `Engine::create( config_json, error, vulkan )`: `config_json` is a volta_server launch config as text ([CONFIG.md](CONFIG.md)): `model_dir`
   (the text model), `options`, and a `tts` section (`model`, `codec`, `voices_dir`, `device`) for speech; either part may be absent. Inside the
-  library `tp_size` defaults to 1 and the `pin_threads` option to false (the scheduler thread is left to the OS); the config overrides both.
-  One Engine per process: a second `create` while one exists fails.
+  library `tp_size` defaults to 1, the `pin_threads` option to false (the scheduler thread is left to the OS) and `prefix_cache_gib` to 2 (the
+  server's 16 GiB of pinned host RAM is too much beside a game); an `ENGINE_*` variable or the config overrides them. `arena_gib` has no
+  library default: unset, the arena takes the device's free memory less `vram_reserve_mib` (and `create` logs a warning), so a host that
+  renders on the same GPU sets it (Gemma 4 E4B Q4_0 at `max_seq` 8192: 6). One Engine per process: a second `create` while one exists fails.
 - Text: `chat( request_json, on_event, error )` takes an OpenAI chat-completions body (messages, tools, tool_choice, max_tokens, sampling,
   stop, reasoning_effort, ...) and returns the request's id. `on_event` receives `ChatEvent`s in order on the engine's output thread (one for every reply):
   Content and Reasoning deltas, ToolCall (name and a JSON object of arguments), and a final Finish with `finish_reason` (`stop`, `length`,
   `tool_calls`, `cancelled`) and the usage (prompt / cached / completion tokens, time to first token, decode rate). Returning false from
-  `on_event` cancels the reply; so does `cancel( id )`. `count_tokens( request_json, error )` is the prompt length a body renders to.
+  `on_event` cancels the reply; so does `cancel( id )`: the generation stops at its next token (or speculation round) and frees its slot.
+  `count_tokens( request_json, error )` is the prompt length a body renders to.
+- `tool_choice` `required` or a named function without thinking starts the reply inside a call (the family's call marker; on Gemma 4 also
+  the named function's head), so the reply is a call, not prose; the arguments are the model's. `logit_bias` (token ids to biases, -100
+  bans) applies to each row's top 16 candidates, and Gemma 4 without thinking cannot open its thought channel ([FEATURES.md](FEATURES.md#serving)).
 - Media: `chat( request_json, media, on_event, error )` and `count_tokens( request_json, media, error )` take the host's videos and audio
   (`volta::Media`): `Video`s as frames (`VideoFrame`s of 8-bit RGB, one size, each with its time in seconds) and `Audio` clips as mono float
   samples with their rate. Each `{"type": "video"}` content part without a source of its own takes the next video, each `{"type": "input_audio"}`
@@ -103,6 +111,9 @@ engine->release_context( ctx.tokens, /*drop*/ false, &error );   // evictable ag
   host's device is the only one: `tp_size` 1 and `tts.device` 0.
 
 The arena is sized from the memory the device reports free (`VK_EXT_memory_budget`), so what the host has already allocated is left alone.
+A Vulkan build keeps the embedding table in the arena too (the CUDA build reads it from pinned host memory mapped into the device, which
+Vulkan has no counterpart for here; the load logs that): VRAM the host's renderer shares (Gemma 4 E4B Q4_0: about 0.35 GiB; its per-layer
+input table, 1.5 GiB, stays in host memory).
 
 ## The test
 

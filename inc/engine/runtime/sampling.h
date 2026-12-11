@@ -31,6 +31,12 @@ struct TokenHistory {
 	}
 };
 
+// A logit bias (OpenAI logit_bias): added to a token's logit when it is among the row's candidates; -100 or less bans it
+struct LogitBias {
+	int id = 0;
+	float value = 0.0f;
+};
+
 struct SamplingParams {
 	float temperature = 0.0f;   // 0 = greedy
 	float top_p = 1.0f;
@@ -41,11 +47,30 @@ struct SamplingParams {
 	float frequency_penalty = 0.0f;
 	float repetition_penalty = 1.0f;
 	const TokenHistory* history = nullptr;
+	const std::vector<LogitBias>* bias = nullptr;   // non-empty: applied over the candidates (the top kSampleTopK)
 	int logprobs = -1;          // >= 0: report each token's log-probability and this many alternatives
 	bool greedy() const { return temperature <= 0.0f; }
-	bool penalized() const { return history != nullptr && ( presence_penalty != 0.0f || frequency_penalty != 0.0f || repetition_penalty != 1.0f ); }
+	bool penalized() const {
+		return ( history != nullptr && ( presence_penalty != 0.0f || frequency_penalty != 0.0f || repetition_penalty != 1.0f ) ) ||
+			( bias != nullptr && !bias->empty() );
+	}
 	// the token is chosen on the host from the top-k candidates (sampling, or greedy over penalized logits) instead of the device argmax
 	bool host() const { return !greedy() || penalized() || logprobs >= 0; }
+	// Bans only (every bias -100): a greedy plain decode step keeps the device's argmax and takes the candidates only when it is banned
+	bool bans_only() const {
+		if ( bias == nullptr || bias->empty() ) return false;
+		for ( const LogitBias& b : *bias ) if ( b.value > -100.0f ) return false;
+		return true;
+	}
+	bool banned( int tok ) const {
+		if ( bias == nullptr ) return false;
+		for ( const LogitBias& b : *bias ) if ( b.id == tok && b.value <= -100.0f ) return true;
+		return false;
+	}
+	bool host_step() const {
+		const bool penalties = history != nullptr && ( presence_penalty != 0.0f || frequency_penalty != 0.0f || repetition_penalty != 1.0f );
+		return !greedy() || logprobs >= 0 || penalties || ( bias != nullptr && !bias->empty() && !bans_only() );
+	}
 };
 
 struct Candidates {
@@ -141,16 +166,43 @@ inline void make_dist( const Candidates& c, const SamplingParams& p, double prob
 // this row (they precede it in the text the row's logits condition on); n_drafted of them count as generated.
 inline void penalize( Candidates& c, const SamplingParams& p, const int* drafted, int n_drafted ) {
 	if ( !p.penalized() ) return;
-	const TokenHistory& h = *p.history;
-	for ( int i = 0; i < c.n; ++i ) {
-		const int id = c.ids[i];
-		int cnt = ( id >= 0 && static_cast<size_t>( id ) < h.out.size() ) ? h.out[id] : 0;
-		for ( int j = 0; j < n_drafted; ++j ) cnt += drafted[j] == id ? 1 : 0;
-		const bool in_prompt = id >= 0 && static_cast<size_t>( id ) < h.prompt.size() && h.prompt[id];
-		float l = c.logits[i];
-		if ( p.repetition_penalty != 1.0f && ( cnt > 0 || in_prompt ) ) l = l > 0.0f ? l / p.repetition_penalty : l * p.repetition_penalty;
-		l -= p.frequency_penalty * static_cast<float>( cnt ) + ( cnt > 0 ? p.presence_penalty : 0.0f );
-		c.logits[i] = l;
+	if ( p.history != nullptr ) {
+		const TokenHistory& h = *p.history;
+		for ( int i = 0; i < c.n; ++i ) {
+			const int id = c.ids[i];
+			int cnt = ( id >= 0 && static_cast<size_t>( id ) < h.out.size() ) ? h.out[id] : 0;
+			for ( int j = 0; j < n_drafted; ++j ) cnt += drafted[j] == id ? 1 : 0;
+			const bool in_prompt = id >= 0 && static_cast<size_t>( id ) < h.prompt.size() && h.prompt[id];
+			float l = c.logits[i];
+			if ( p.repetition_penalty != 1.0f && ( cnt > 0 || in_prompt ) ) l = l > 0.0f ? l / p.repetition_penalty : l * p.repetition_penalty;
+			l -= p.frequency_penalty * static_cast<float>( cnt ) + ( cnt > 0 ? p.presence_penalty : 0.0f );
+			c.logits[i] = l;
+		}
+	}
+	if ( p.bias != nullptr && !p.bias->empty() ) {
+		// biases, then the banned candidates dropped (all of them banned: the row keeps its candidates)
+		int kept = 0;
+		for ( int i = 0; i < c.n; ++i ) {
+			bool banned = false;
+			for ( const LogitBias& b : *p.bias ) {
+				if ( b.id != c.ids[i] ) continue;
+				if ( b.value <= -100.0f ) banned = true;
+				else c.logits[i] += b.value;
+			}
+			kept += banned ? 0 : 1;
+		}
+		if ( kept > 0 && kept < c.n ) {
+			int w = 0;
+			for ( int i = 0; i < c.n; ++i ) {
+				bool banned = false;
+				for ( const LogitBias& b : *p.bias ) banned = banned || ( b.id == c.ids[i] && b.value <= -100.0f );
+				if ( banned ) continue;
+				c.ids[w] = c.ids[i];
+				c.logits[w] = c.logits[i];
+				++w;
+			}
+			c.n = w;
+		}
 	}
 	for ( int i = 1; i < c.n; ++i ) {
 		const float l = c.logits[i];

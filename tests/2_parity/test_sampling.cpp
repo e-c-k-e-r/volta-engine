@@ -138,6 +138,28 @@ int main() {
 		check_freq( "spec    penalized T=1.0 draft=old best", hs, N, pc, probs );
 	}
 
+	// Logit bias (no history): a bias moves its token, -100 drops it from the candidates, and a row whose candidates are all banned keeps them
+	{
+		const std::vector<LogitBias> bias = { { c.ids[0], -100.0f }, { c.ids[3], 50.0f } };
+		SamplingParams p{ 0.0f, 1.0f, 16, 1 };
+		p.bias = &bias;
+		Candidates bc = c;
+		penalize( bc, p, nullptr, 0 );
+		bool gone = true;
+		for ( int i = 0; i < bc.n; ++i ) gone = gone && bc.ids[i] != c.ids[0];
+		Rng r0( 1 );
+		const bool ok = p.host() && gone && bc.n == c.n - 1 && bc.ids[0] == c.ids[3] && bc.logits[0] == c.logits[3] + 50.0f && sample_token( bc, p, r0 ) == c.ids[3];
+		std::vector<LogitBias> all;
+		for ( int i = 0; i < c.n; ++i ) all.push_back( { c.ids[i], -100.0f } );
+		SamplingParams pa = p;
+		pa.bias = &all;
+		Candidates ac = c;
+		penalize( ac, pa, nullptr, 0 );
+		const bool kept = ac.n == c.n;
+		g_fail += ok && kept ? 0 : 1;
+		std::printf( "  %-44s %s\n", "logit bias and bans", ok && kept ? "PASS" : "FAIL" );
+	}
+
 	// Reproducibility.
 	{
 		Rng a( 123 ), b( 123 );

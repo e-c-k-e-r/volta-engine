@@ -80,7 +80,10 @@ The launch file (`--config`), `--set key=value`, `ENGINE_*` environment variable
     array of its frames' image `data:` URLs, with `"timestamps"` in seconds or an `"fps"`, default 2); Anthropic's messages have no video block
   * audio arrives as OpenAI `input_audio` parts (`{"data": <base64 file>, "format": ...}`; WAV, or any format FFmpeg reads) or `audio_url` parts
     (a `data:` URL)
-  * `tool_choice` `required` / a named function tells the model to call a tool (best effort, no constrained decoding)
+  * `tool_choice` `required` / a named function tells the model to call a tool: a hint on the last user turn, and without thinking the reply
+    starts inside a call (the rendered prompt ends with the call marker, and on Gemma 4 with the named function's `call:name{`; the parser
+    reads that head as the reply's start). The arguments are not constrained
+  * `logit_bias` (OpenAI): token ids to biases over each row's top 16 candidates, -100 a ban; Gemma 4 without thinking bans `<|channel>`
 * usage reports the prefix cache hits: OpenAI `prompt_tokens_details.cached_tokens`, Anthropic `cache_read_input_tokens` (with `input_tokens` excluding them)
   * a streamed Anthropic response sends its headers at once and `message_start` when the request takes its slot, so that usage already
     splits the prompt; a request still queued after 30 s gets `message_start` with the whole prompt as `input_tokens`, then pings

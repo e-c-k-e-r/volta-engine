@@ -321,6 +321,28 @@ int main( int argc, char** argv ) {
 			}
 		}
 		{
+			// tool_choice required / named on a prompt that invites prose: the reply starts inside a call
+			const std::string tools = R"("tools":[{"type":"function","function":{"name":"visit","description":"Walk to a place in town","parameters":{"type":"object","properties":{"place":{"type":"string"}},"required":["place"]}}},
+				{"type":"function","function":{"name":"talk","description":"Talk to someone","parameters":{"type":"object","properties":{"who":{"type":"string"},"line":{"type":"string"}},"required":["who","line"]}}}])";
+			const std::string ask = R"({"messages":[{"role":"system","content":"You are Bob, a villager. Decide your next action."},{"role":"user","content":"It is noon. Shop 1 sells bread, Alice is at the well. Describe what you would like to do today and why."}],"max_tokens":96,"temperature":0,)";
+			Reply r;
+			if ( engine->chat( ask + tools + R"(,"tool_choice":"required"})", r.handler(), &error ) ) {
+				r.wait();
+				std::printf( "    required: tool %s %s, finish %s, content \"%s\"\n", r.tool_name.c_str(), r.tool_args.c_str(), r.finish.c_str(), r.content.c_str() );
+				check( !r.tool_name.empty() && r.finish == "tool_calls", "tool_choice required answers with a call" );
+			} else {
+				check( false, ( "required chat: " + error ).c_str() );
+			}
+			Reply r2;
+			if ( engine->chat( ask + tools + R"(,"tool_choice":{"type":"function","function":{"name":"talk"}}})", r2.handler(), &error ) ) {
+				r2.wait();
+				std::printf( "    named: tool %s %s, finish %s\n", r2.tool_name.c_str(), r2.tool_args.c_str(), r2.finish.c_str() );
+				check( r2.tool_name == "talk" && r2.finish == "tool_calls", "a named tool_choice calls that function" );
+			} else {
+				check( false, ( "named chat: " + error ).c_str() );
+			}
+		}
+		{
 			Reply r;
 			if ( engine->chat( R"({"messages":[{"role":"user","content":"Count from one to one hundred in words."}],"max_tokens":400,"temperature":0})", r.handler( 4 ), &error ) ) {
 				r.wait();
