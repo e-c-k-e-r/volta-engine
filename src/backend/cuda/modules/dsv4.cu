@@ -1868,10 +1868,11 @@ void DSV4::attend( const half* q, const uint8_t* ring, const uint8_t* comp_kv, c
 	if ( ws != nullptr && att_tc_ok( nh ) ) {
 		// the rows in groups the partials hold (a prefill chunk's in several, a split each)
 		const int tiles = ( DSV4::WINDOW + ( comp_kv ? DSV4::TOPK : 0 ) + TC_BK - 1 ) / TC_BK;
-		// exact_rows: decode and verify rows (up to 8) keep a single row's split of the keys, in groups the partials hold, so a row sums its keys
-		// in the same order in any block; otherwise (and for larger chunks) the partials are spread over the rows
-		static const bool exact_rows = engine::runtime::exact_rows_level() >= 1;
-		const bool row_split = exact_rows && rows <= 16;   // decode and verify rows, joint rounds included
+		// exact_rows: decode and verify rows keep a single row's split of the keys, in groups the partials hold, so a row sums its keys in the same
+		// order in any block; otherwise (and for larger chunks) the partials are spread over the rows. auto up to 8 rows (8-row blocks +1.4% on the
+		// V100s), all up to 16 (joint rounds; 12-16-row blocks +6-7%: every row writes and combines a single row's 20 partials)
+		static const int exact_level = engine::runtime::exact_rows_level();
+		const bool row_split = exact_level >= 1 && rows <= ( exact_level >= 2 ? 16 : 8 );
 		for ( int r0 = 0; r0 < rows; ) {
 			const int nsplit_row = att_splits( tiles, 1 );
 			const int n = row_split ? std::min( rows - r0, std::max( 1, DSV4::ATTEND_PARTIALS / nsplit_row ) ) : std::min( rows - r0, DSV4::ATTEND_PARTIALS );

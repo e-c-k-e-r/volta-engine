@@ -125,7 +125,9 @@ void tiled( const pod::KVRef& kv, const pod::TensorView& q, const pod::TensorVie
 		( kv.kq == pod::KVQ::F16 && kv.vq == pod::KVQ::F16 && ( head_dim == 256 || head_dim == 512 ) && decode_rows * G <= 2 * kDecodeVectors );
 	const int group_rows = force_group_rows > 0 ? force_group_rows : decode ? decode_rows : one_slot ? std::max( 1, 16 / G ) : 1;
 	const int groups = ( count + group_rows - 1 ) / group_rows;
-	const int parts = decode ? ( group_rows * G + kDecodeVectors - 1 ) / kDecodeVectors : 1;
+	// the query vectors' parts of a group: of the rows the call has (a forced group size above the call's rows must not launch empty parts, which
+	// would read every key)
+	const int parts = decode ? ( std::min( group_rows, count ) * G + kDecodeVectors - 1 ) / kDecodeVectors : 1;
 	const int R = std::min( group_rows, count ) * G, hw = head_dim / 2;
 	// keys per tile (fa_attn), per share of a split (fa_decode: four warps' steps of 4 keys)
 	const int bc = decode ? 16 : R * hw + 32 * ( hw + 1 ) <= kFaPoolWords ? 32 : 16;
@@ -259,10 +261,10 @@ bool exact_rows( const pod::KVRef& kv, const pod::TensorView& q, const pod::Tens
 	// shapes a row at a time (exact_rows=all only: 8-row blocks paid 3-9% on the V100s)
 	const bool fa_dec = !tc && f16 && ( head_dim == 256 || head_dim == 512 ) && G <= 2 * vectors;
 	if ( !fa_dec && vki::exact_level() < 2 ) return false;
-	// auto: a block of one slot up to 4 rows (an MTP verify), or while fa_decode would take it anyway (rows x query heads within two of its
-	// workgroups): on the V100s 3-4 rows cost E4B 3-4% and the 27B 3-6%; past that the fast path is fa_attn, which reads K / V once per four rows,
-	// and 8-row blocks paid 3-11% (exact_rows=all)
-	if ( fa_dec && !per_row && count > 4 && count * G > 2 * vectors && vki::exact_level() < 2 ) return false;
+	// auto: a block of one slot while fa_decode would take it anyway (rows x query heads within two of its workgroups); past that the fast path
+	// is fa_attn, which reads K / V once for up to four rows where fa_decode's groups each read them: on the V100s E4B's 4-row blocks paid 3-4%
+	// at short contexts and 10% at 16K, the 27B's 3-6%, 8-row blocks 3-11% (exact_rows=all)
+	if ( fa_dec && !per_row && count * G > 2 * vectors && vki::exact_level() < 2 ) return false;
 	constexpr int kFixedBlock = 16;   // keys a block: one round of fa_decode's 4 warps' steps (head_dim 256; two at 512), so every split has keys at short contexts
 	const int share = fa_dec && !per_row ? std::max( 1, 2 * vectors / G ) : 1;
 	const int group = std::max( 1, std::min( count, static_cast<int>( kFaScratch / ( per_row_bytes * splits1 ) ) ) );

@@ -7,6 +7,7 @@ namespace cg = cooperative_groups;
 #include "util.cuh"
 #include "exl3_gemv_kernel.cuh"
 #include "trellis_context.h"
+#include "engine/runtime/options.h"
 #include <map>
 #include <cstdlib>
 
@@ -14,6 +15,16 @@ static std::map<void*, int> occ_cache[ENGINE_NUM_GPUS];
 
 void exl3_gemv_reset_caches() {
 	for ( auto& m : occ_cache ) m.clear();
+}
+
+// The rows the dp4a int8 GEMV takes ahead of the tensor-core GEMV. Stock tile order: one and two (it beats the tensor-core GEMV there). Volta
+// tile order: the widths above 6 bits, which the tensor-core GEMV does not take, and under exact_rows=off a single row of up to 4 bits (6% faster
+// on DeepSeek-V4.1's 4-bit projections); at 5 and 6 bits and at two rows the tensor-core GEMV is the faster one, and on it a row computes as it
+// does in a verify block
+static bool exl3_int8_rows( int size_m, int K ) {
+	if ( !EXL3_VOLTA_LAYOUT || K > 6 ) return size_m <= 2;
+	static const bool fastest = engine::runtime::exact_rows_level() == 0;
+	return fastest && size_m == 1 && K <= 4;
 }
 
 // -1: not eligible, 0: narrow config, 1: wide config. narrow_coresident = narrow-config blocks that fit on the device at once
@@ -25,8 +36,9 @@ static int exl3_gemv_cfg( int cc, int size_m, int size_k, int size_n, int K, int
 	if ( size_k % 128 || size_n % 128 ) return -1;
 	if ( cc == CC_OLD ) {
 		if ( mode == 1 && size_n >= 4096 ) return -1;
-		if ( K == 5 ) return 1;
-		if ( K == 2 || K == 3 || K == 4 || K == 6 ) return ( size_n <= 8192 ) ? 0 : 1;
+		// 4 bits on the wide config at every width: DeepSeek-V4.1's 512- to 8192-column projections 6-20% faster than on the narrow one at 1-8 rows
+		if ( K == 4 || K == 5 ) return 1;
+		if ( K == 2 || K == 3 || K == 6 ) return ( size_n <= 8192 ) ? 0 : 1;
 		return -1;
 	}
 	// Above Volta: upstream exllamav3's exl3_gemv_cfg. Its kernels cover K = 2..4 (the K = 5 / 6 variants here were measured on V100
@@ -145,15 +157,24 @@ bool exl3_gemv_try_launch(
 #else
 	int max_blocks = occupancy( kernel, block_dim ) * num_sms;
 #endif
-	int gx = MIN( size_n / cols, max_blocks );
+	// The k split by the 2-8-row kernel's residency at every row count: the 9-16-row kernel holds half the blocks an SM (its registers), and
+	// split by its own residency it summed each row's k slices in fewer, longer runs than a launch of up to 8 rows. Its column grid shrinks
+	// instead (a block takes several column tiles), so a block of 9 to 16 rows computes each row as a single row does
+	int split_blocks = max_blocks;
+	if ( mmode == 2 ) {
+		void* k8 = exl3_gemv_select_kernel( K, cb, c_fp32, 1, cfg, smem );
+		if ( k8 ) split_blocks = MAX( split_blocks, occupancy( k8, block_dim ) * num_sms );
+	}
+	int gx = MIN( size_n / cols, split_blocks );
 	int gy = 1;
 
 	if ( cc == CC_OLD && gx < num_sms && size_k >= 1024 ) {
-		gy = MIN( EXL3_GEMV_SPLITK_MAX, max_blocks / gx );
+		gy = MIN( EXL3_GEMV_SPLITK_MAX, split_blocks / gx );
 		gy = MIN( gy, MAX( 1, size_k / 512 ) );
-		// Deterministic split-K reduces through a fixed device workspace
+		// Deterministic split-K reduces through a fixed device workspace (it holds 16 rows of every split width: gx < num_sms caps size_n)
 		if ( gy > 1 && static_cast<size_t>( gy ) * size_m * size_n > EXL3_GEMV_SPLITK_WS ) gy = 1;
 	}
+	gx = MIN( gx, max_blocks / gy );
 	int total_grid = gx * gy;
 	if ( total_grid < 1 || total_grid > max_blocks ) return false;
 
@@ -210,11 +231,10 @@ void exl3_gemv(
 
 	// dp4a int8 path first in the stock tile order: at M=1 it beats both the fp16 GEMV and the Shape 4 GEMM on every per-rank Qwen shape,
 	// and it is a plain launch with a fixed workspace, so it captures cleanly. In the Volta tile order the tensor-core GEMV needs no fragment
-	// shuffles and takes one row on its 2-8-row kernel: level with the int8 GEMV or faster (decode one row: GLM and Qwen4-35B-A3B EXL3 -2-3%,
-	// DeepSeek-V4.1 level; a 6-bit LM head shard 664 -> 388 us), and a row then computes as it does in a verify block. The int8 GEMV keeps the
-	// widths the tensor-core GEMV does not take (7 and 8 bits)
-	const bool int8_first = !( EXL3_VOLTA_LAYOUT && K <= 6 );
-	if ( int8_first && exl3_gemv_int8( A, B, C, suh, A_had, svh, size_m, size_k, size_n, K, mcg, mul1, c_fp32, device, stream ) )
+	// shuffles and takes one row on its 2-8-row kernel: faster than the int8 GEMV at 5 and 6 bits (decode one row: GLM and Qwen4-35B-A3B EXL3
+	// -2-3%; a 6-bit LM head shard 664 -> 388 us), ~6% behind it at 4 bits (exl3_int8_rows), and a row then computes as it does in a verify block.
+	// The int8 GEMV keeps the widths the tensor-core GEMV does not take (7 and 8 bits)
+	if ( exl3_int8_rows( size_m, K ) && exl3_gemv_int8( A, B, C, suh, A_had, svh, size_m, size_k, size_n, K, mcg, mul1, c_fp32, device, stream ) )
 		return;
 
 	int* locks = engine::modules::trellis_get_locks( device );
@@ -275,11 +295,11 @@ bool exl3_gemv_multi(
 #else
 	int device = 0;
 	(void) cudaGetDevice( &device );
-	// The int8 GEMV for the rows exl3_gemv gives it (one and two in the stock order; in the Volta order the widths above 6 bits)
-	if ( exl3_gemv_int8_enabled() && size_m <= 2 && !( EXL3_VOLTA_LAYOUT && K <= 6 ) )
+	// The int8 GEMV for the rows exl3_gemv gives it
+	if ( exl3_gemv_int8_enabled() && exl3_int8_rows( size_m, K ) )
 		return exl3_gemv_int8_multi( A, count, B, C, suh, svh, size_n, size_m, size_k, K, mcg, mul1, c_fp32, device, stream );
 	// Else the tensor-core GEMV over the projections' columns together (one launch: its syncs, and a grid the narrow projections fill together)
-	if ( count < 2 || count > EXL3_GEMV_MULTI_MAX || size_m < 1 || size_m > 8 || size_k % 128 ) return false;
+	if ( count < 2 || count > EXL3_GEMV_MULTI_MAX || size_m < 1 || size_m > EXL3_GEMV_MAX_M || size_k % 128 ) return false;
 	GemvMulti mt{};
 	mt.T = count;
 	for ( int t = 0; t < count; ++t ) {

@@ -331,6 +331,7 @@ void fa_decode_body<let NV : int, let RM : int>(uint3 gid, int t, FaParams p) {
 	let r0 = grp * p.group_rows;
 	let nr = min(p.group_rows, p.rows - r0);
 	let R = min(RM, nr * G - v0);
+	if (R <= 0) return;   // a part past the group's query vectors (the last group of a forced group size): no keys to read
 	let hd = p.head_dim;
 	let row_elems = p.num_kv_heads * hd;
 	let q_all = int64_t(p.rows) * p.num_q_heads;

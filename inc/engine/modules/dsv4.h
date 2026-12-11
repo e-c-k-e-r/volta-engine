@@ -89,7 +89,7 @@ struct DSV4 {
 	static void attend( const backend::half_t* q, const uint8_t* ring, const uint8_t* comp_kv, const int* sel, const int* nsel,
 		const float* sink, const float* rope, backend::half_t* o, int nh, int layer, int rows, const pod::BatchRows* d_rows, size_t ring_slot_stride,
 		DSPool comp_pool, float* ws, backend::stream_t stream, int win_floor = 0 );
-	static constexpr int ATTEND_PARTIALS = 80;   // rows x splits of the split-KV path
+	static constexpr int ATTEND_PARTIALS = 320;   // rows x splits of the split-KV path: 16 rows at a single row's 20 splits (exact_rows) in one launch
 	static constexpr size_t attend_ws_floats( int nh ) { return static_cast<size_t>( ATTEND_PARTIALS ) * nh * ( HD + 2 ); }
 
 	// DSpark drafter. Taps: the mean of the four hyper-connection streams of each row (times scale; the drafter's entry RMSNorm makes it scale-free),

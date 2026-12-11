@@ -47,21 +47,6 @@ void LinearNVFP4::forward(
 	const half* x_ptr = x.ptr<const half>();
 	half* y_ptr = out.ptr<half>();
 
-#if !defined(USE_ROCM)
-	// exact_rows: 9 to 16 rows as two calls of the 8-row kernels, so every row computes as it does alone (the 9-16-row kernels split the work
-	// across rows otherwise); the weights are read twice
-	static const bool exact_rows = engine::runtime::exact_rows_level() >= 1;
-	if ( exact_rows && m > 8 && m <= 16 ) {
-		for ( int r0 = 0; r0 < m; r0 += 8 ) {
-			const int rn = MIN( 8, m - r0 );
-			const pod::TensorView xr = pod::make_tensor_2d( const_cast<half*>( x_ptr ) + static_cast<size_t>( r0 ) * k, pod::DType::FP16, rn, k );
-			pod::TensorView yr = pod::make_tensor_2d( y_ptr + static_cast<size_t>( r0 ) * n, pod::DType::FP16, rn, n );
-			forward( xr, codes, scales, gscale, yr, stream );
-		}
-		return;
-	}
-#endif
-
 	dim3 grid( n / 32 );
 
 #if defined(USE_ROCM)
@@ -104,9 +89,11 @@ void LinearNVFP4::forward(
 		}
 	}
 	else if ( fused && m <= 16 ) {
-		// 9 to 16 rows: the split-K kernel with two row tiles keeps the 8-row kernel's K split, which a few hundred column tiles need to fill the GPU;
-		// wider outputs (lm_head, the drafter's gate/up) have enough tiles for 4 warps each, and the split's reduction costs more than it hides there
-		const bool split = n <= 8192;
+		// 9 to 16 rows: the split-K kernel with two row tiles keeps the 8-row kernel's K split, which a few hundred column tiles need to fill the GPU,
+		// and computes each row tile as the 8-row kernel does; wider outputs (lm_head, the drafter's gate/up) have enough tiles for 4 warps each, and
+		// the split's reduction costs more than it hides there, but under exact_rows they keep it too, so a row computes as it does alone
+		static const bool exact_rows = engine::runtime::exact_rows_level() >= 1;
+		const bool split = n <= 8192 || exact_rows;
 		if ( split && ( k / 16 ) % 16 == 0 ) {
 			skinny_nvfp4_qpn2<16, 2, 2><<<grid, dim3( 32 * 16 ), 0, stream>>>(
 				codes_ptr, scales_ptr, x_ptr, y_ptr, n, k, m, gscale

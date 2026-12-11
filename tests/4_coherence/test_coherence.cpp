@@ -52,8 +52,9 @@ std::vector<Case> qwen_cases() {
 	return v;
 }
 
-// (GLM: the passage and Japan answers re-recorded 11-25 on GLM-5.3-Flash-exl3-3.05bpw-volta-cal, the e2e4 requant; the primes answer 12-10 when the
-// Volta-order one-row projections moved from the int8 GEMV to the tensor-core GEMV: its 9th token was a near-tie, ":\n\n" against ":" 0.08 apart)
+// (GLM: the passage and Japan answers re-recorded 11-25 on GLM-5.3-Flash-exl3-3.05bpw-volta-cal, the e2e4 requant; the primes answer twice on 12-10,
+// when the Volta-order one-row projections moved from the int8 GEMV to the tensor-core GEMV and when 4-bit projections (the three dense MLP
+// layers) moved to its wide configuration: its 9th token is a near-tie, ":\n\n" against ":" 0.08 apart)
 std::vector<Case> glm_cases() {
 	return {
 		{ "What is the capital of France?",
@@ -61,7 +62,7 @@ std::vector<Case> glm_cases() {
 			{ 154842, 785, 6722, 315, 9621, 374, 12089, 13, 154827 }, "Paris", false, 0 },
 		{ "List the first 5 prime numbers:",
 			{ 154822, 154824, 154826, 25062, 287, 29905, 371, 25, 12035, 154827, 852, 279, 1156, 220, 20, 10245, 5109, 25, 154828, 154841 },
-			{ 154842, 785, 1156, 220, 20, 10245, 5109, 525, 1447, 334, 17, 11, 220, 18, 11, 220, 20, 11, 220, 22, 11, 220, 98965, 55798, 9109 }, "2, 3, 5, 7, 11", false, 0 },
+			{ 154842, 785, 1156, 220, 20, 10245, 5109, 525, 25, 3070, 17, 11, 220, 18, 11, 220, 20, 11, 220, 22, 11, 220, 98965, 334, 154827 }, "2, 3, 5, 7, 11", false, 0 },
 		{ "Passage: The secret access code is 84920. Question: What is the secret access code?",
 			{ 154822, 154824, 154826, 25062, 287, 29905, 371, 25, 12035, 154827, 12181, 424, 25, 576, 6234, 2615, 2038, 374, 220, 23, 101474, 98360, 13, 15834, 25, 3555, 374, 279, 6234, 2615, 2038, 30, 154828, 154841 },
 			{ 16360, 55990, 13, 154842, 785, 6234, 2615, 2038, 374, 3070, 23, 101474, 98360, 334, 13 }, "84920", false, 0 },
