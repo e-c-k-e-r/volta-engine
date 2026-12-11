@@ -50,8 +50,8 @@ struct Staging {
 	size_t capacity = 0;      // the buffer's size (a pooled one: a power of two)
 };
 
-// Host transfers stage through mapped buffers. Those of up to kPoolMax bytes come from a per-device pool of power-of-two sizes and go back to
-// it at the stream's sync (an allocation per eager transfer cost milliseconds); larger ones (weight loads) are made and freed per transfer
+// Host transfers stage through mapped buffers of system memory. Those of up to kPoolMax bytes come from a per-device pool of power-of-two sizes and
+// go back to it at the stream's sync (an allocation per eager transfer cost milliseconds); larger ones (weight loads) go in pieces of kPoolMax
 constexpr size_t kPoolMin = size_t( 64 ) << 10, kPoolMax = size_t( 64 ) << 20, kPoolLimit = size_t( 256 ) << 20;
 
 struct Ctx {
@@ -597,7 +597,19 @@ bool create_buffer( size_t bytes, bool host, VkBuffer& buf, VkDeviceMemory& mem,
 	if ( vkCreateBuffer( cur().device, &bci, nullptr, &buf ) != VK_SUCCESS ) return false;
 	VkMemoryRequirements req;
 	vkGetBufferMemoryRequirements( cur().device, buf, &req );
-	const uint32_t type = find_memory( req.memoryTypeBits, host ? ( VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT ) : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT );
+	// host buffers in system memory: a device-local host-visible type (a BAR window, all of VRAM with resizable BAR) comes first on some drivers
+	// and would take the staging out of the VRAM the arena sized itself from
+	uint32_t type = UINT32_MAX;
+	if ( host ) {
+		for ( uint32_t i = 0; i < cur().mem.memoryTypeCount && type == UINT32_MAX; ++i ) {
+			const VkMemoryPropertyFlags f = cur().mem.memoryTypes[i].propertyFlags;
+			if ( ( req.memoryTypeBits & ( 1u << i ) ) && ( f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT ) && ( f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT ) &&
+				!( f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT ) )
+				type = i;
+		}
+		if ( type == UINT32_MAX ) type = find_memory( req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT );
+	}
+	else type = find_memory( req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT );
 	if ( type == UINT32_MAX ) { vkDestroyBuffer( cur().device, buf, nullptr ); return false; }
 	// device buffers as dedicated allocations: NVIDIA's driver maps those with large pages, the others take about twice as long in kernels
 	// whose reads stride far apart (a GEMM over long rows), like an address-translation miss per access
@@ -608,9 +620,23 @@ bool create_buffer( size_t bytes, bool host, VkBuffer& buf, VkDeviceMemory& mem,
 	VkMemoryAllocateInfo mai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, host ? nullptr : &flags };
 	mai.allocationSize = req.size;
 	mai.memoryTypeIndex = type;
-	if ( vkAllocateMemory( cur().device, &mai, nullptr, &mem ) != VK_SUCCESS ) { vkDestroyBuffer( cur().device, buf, nullptr ); return false; }
+	if ( const VkResult r = vkAllocateMemory( cur().device, &mai, nullptr, &mem ); r != VK_SUCCESS ) {
+		if ( host ) {
+			const uint32_t heap = cur().mem.memoryTypes[type].heapIndex;
+			std::fprintf( stderr, "[-] Vulkan backend: a %.1f MiB staging buffer could not be allocated (VkResult %d; memory type %u, heap %u of %.1f GiB%s)\n",
+				req.size / 1048576.0, static_cast<int>( r ), type, heap, cur().mem.memoryHeaps[heap].size / 1073741824.0,
+				( cur().mem.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT ) ? ", device-local" : "" );
+		}
+		vkDestroyBuffer( cur().device, buf, nullptr );
+		return false;
+	}
 	vkBindBufferMemory( cur().device, buf, mem, 0 );
-	if ( host && map ) vkMapMemory( cur().device, mem, 0, VK_WHOLE_SIZE, 0, map );
+	if ( host && map && vkMapMemory( cur().device, mem, 0, VK_WHOLE_SIZE, 0, map ) != VK_SUCCESS ) {
+		std::fprintf( stderr, "[-] Vulkan backend: a %.1f MiB staging buffer could not be mapped\n", req.size / 1048576.0 );
+		vkFreeMemory( cur().device, mem, nullptr );
+		vkDestroyBuffer( cur().device, buf, nullptr );
+		return false;
+	}
 	return true;
 }
 
@@ -1006,10 +1032,23 @@ bool memcpy_async_try( void* dst, const void* src, size_t bytes, Copy dir, strea
 		const bool d = is_device_ptr( dst ), sr = is_device_ptr( src );
 		dir = d && sr ? Copy::D2D : d ? Copy::H2D : Copy::D2H;
 	}
+	// a host transfer past one pooled staging buffer goes in pieces of kPoolMax (no staging allocation the size of a whole weight)
+	if ( dir != Copy::D2D && bytes > kPoolMax ) {
+		for ( size_t off = 0; off < bytes; off += kPoolMax ) {
+			if ( !memcpy_async_try( static_cast<char*>( dst ) + off, static_cast<const char*>( src ) + off, std::min( kPoolMax, bytes - off ), dir, st ) ) return false;
+		}
+		return true;
+	}
+	auto unknown = [&]( const void* p, const char* which ) {
+		std::fprintf( stderr, "[-] Vulkan backend: a %zu-byte %s copy's %s %p is in no device allocation\n", bytes,
+			dir == Copy::D2D ? "device to device" : dir == Copy::H2D ? "host to device" : "device to host", which, p );
+		return false;
+	};
 	VkBuffer db = VK_NULL_HANDLE, sb = VK_NULL_HANDLE;
 	VkDeviceSize doff = 0, soff = 0;
 	if ( dir == Copy::D2D ) {
-		if ( !resolve( dst, db, doff ) || !resolve( src, sb, soff ) ) return false;
+		if ( !resolve( dst, db, doff ) ) return unknown( dst, "destination" );
+		if ( !resolve( src, sb, soff ) ) return unknown( src, "source" );
 		VkBufferCopy r{ soff, doff, bytes };
 		vkCmdCopyBuffer( command_cb( s ), sb, db, 1, &r );
 	} else {
@@ -1018,10 +1057,8 @@ bool memcpy_async_try( void* dst, const void* src, size_t bytes, Copy dir, strea
 		if ( s->staging_bytes + bytes > ( size_t( 1 ) << 29 ) && s->staging_bytes > 0 ) sync( s );
 		Staging st_buf;
 		size_t cap = bytes;
-		if ( bytes <= kPoolMax ) {
-			cap = kPoolMin;
-			while ( cap < bytes ) cap <<= 1;
-		}
+		cap = kPoolMin;
+		while ( cap < bytes ) cap <<= 1;
 		bool pooled = false;
 		{
 			std::lock_guard<std::mutex> lk( cur().mu );
@@ -1036,12 +1073,12 @@ bool memcpy_async_try( void* dst, const void* src, size_t bytes, Copy dir, strea
 		st_buf.bytes = bytes;
 		st_buf.capacity = cap;
 		if ( dir == Copy::H2D ) {
-			if ( !resolve( dst, db, doff ) ) return false;
+			if ( !resolve( dst, db, doff ) ) return unknown( dst, "destination" );
 			std::memcpy( st_buf.map, src, bytes );
 			VkBufferCopy r{ 0, doff, bytes };
 			vkCmdCopyBuffer( command_cb( s ), st_buf.buffer, db, 1, &r );
 		} else {
-			if ( !resolve( src, sb, soff ) ) return false;
+			if ( !resolve( src, sb, soff ) ) return unknown( src, "source" );
 			st_buf.host_dst = dst;
 			VkBufferCopy r{ soff, 0, bytes };
 			vkCmdCopyBuffer( command_cb( s ), sb, st_buf.buffer, 1, &r );
