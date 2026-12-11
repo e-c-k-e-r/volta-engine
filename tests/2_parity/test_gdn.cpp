@@ -404,7 +404,13 @@ int main() {
 				pod::TensorView tb2 = pod::make_tensor_2d( beta2, pod::DType::FP32, rows, fv );
 				engine::modules::Linear::forward( tx, wqkv, pq[0], stream );
 				engine::modules::Linear::forward( tx, wz, pz[0], stream );
-				ENGINE_ASSERT( GDN::in_proj_nvfp4( tx, wqkv, pq[1], wz, pz[1], twa, twb, tal, tdt, tg2, tb2, fv, hid, rows, stream ), "GDN::in_proj_nvfp4 declined" );
+				const bool fused = GDN::in_proj_nvfp4( tx, wqkv, pq[1], wz, pz[1], twa, twb, tal, tdt, tg2, tb2, fv, hid, rows, stream );
+#if defined(USE_ROCM)
+				// ROCm keeps the separate launches (the skinny NVFP4 kernels are CUDA only)
+				if ( !fused ) std::printf( "    [in_proj %d rows] in_proj_nvfp4 declined (ROCm: the separate launches)\n", rows );
+#else
+				ENGINE_ASSERT( fused, "GDN::in_proj_nvfp4 declined" );
+#endif
 				CUDA_CHECK( cudaStreamSynchronize( stream ) );
 				const Cmp pc[] = {
 					{ "in_proj qkv", proj_out[0], proj_out[1], static_cast<size_t>( rows ) * ch * 2 },
@@ -413,6 +419,7 @@ int main() {
 					{ "in_proj beta", beta, beta2, static_cast<size_t>( rows ) * fv * 4 },
 				};
 				for ( const Cmp& c : pc ) {
+					if ( !fused ) break;
 					const auto ha = down( c.a, c.bytes ), hb = down( c.b, c.bytes );
 					size_t diff = 0, nonzero = 0;
 					for ( size_t i = 0; i < c.bytes; ++i ) {

@@ -64,14 +64,12 @@ void LinearTrellis::forward_recon(
 	had_r_128( out.ptr<const half>(), out.ptr<half>(), nullptr, svh.ptr<const half>(), kRScale, m, n, stream );
 }
 
-#if !defined(USE_ROCM)
 namespace {
 bool exact_all() {
 	static const bool all = runtime::exact_rows_level() >= 2;
 	return all;
 }
 } // namespace
-#endif
 
 void LinearTrellis::forward(
 	const pod::TensorView& x,
@@ -103,8 +101,19 @@ void LinearTrellis::forward(
 #if defined(USE_ROCM)
 	// ROCm: the fused GEMM runs on emulated mma, 15-125x slower than reconstruct + hipBLAS at M = 16..64 (test_prefill_linear on a
 	// 7900 XTX). Up to EXL3_GEMV_ROCM_MAX_M rows the v_dot2 GEMV (src/kernels/rocm/trellis/exl3_gemv.cu), above that reconstruct
+	// exact_rows=all: up to 8 rows on the GEMV (its rows compute as one row does; the WMMA GEMM sums in another order) and 9 to 16 as calls of up to 8
 	const int wmma_max = std::min( EXL3_GEMM_ROCM_MAX_M, runtime::options().exl3_wmma_max_m );
-	const int gemv_max = std::max( 0, std::min( EXL3_GEMV_ROCM_MAX_M, runtime::options().exl3_gemv_max_m ) );
+	const int gemv_max = exact_all() ? EXL3_GEMV_ROCM_MAX_M : std::max( 0, std::min( EXL3_GEMV_ROCM_MAX_M, runtime::options().exl3_gemv_max_m ) );
+	if ( exact_all() && m > gemv_max && m <= 2 * EXL3_GEMV_ROCM_MAX_M && bits <= 8 && k % 128 == 0 && n % 128 == 0 ) {
+		const size_t out_row = static_cast<size_t>( n ) * ( c_fp32 ? sizeof( float ) : sizeof( half ) );
+		for ( int r0 = 0; r0 < m; r0 += gemv_max ) {
+			const int rn = std::min( gemv_max, m - r0 );
+			const pod::TensorView xs = pod::make_tensor_2d( const_cast<half*>( x_ptr ) + static_cast<size_t>( r0 ) * k, pod::DType::FP16, rn, k );
+			pod::TensorView os = pod::make_tensor_2d( static_cast<char*>( out_ptr ) + r0 * out_row, out.dtype, rn, n );
+			forward( xs, trellis, suh, svh, os, bits, mcg, mul1, stream, volta_tiles );
+		}
+		return;
+	}
 	const bool wmma = m > gemv_max && m <= wmma_max && !c_fp32 && ( k % 128 == 0 ) && ( n % 128 == 0 ) && bits <= 8;
 	// the half-integer rates (width codes above 8) have no GEMV or GEMM instances: dequantize and run hipBLAS at any row count
 	const bool recon = ( m > gemv_max && !wmma ) || bits > 8;

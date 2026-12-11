@@ -398,7 +398,7 @@ int main() {
 	auto make_routes = [&]( int n ) {
 		std::vector<int> hi( SETS * K );
 		for ( int s = 0; s < SETS; ++s ) {
-			bool used[E] = {};
+			std::vector<bool> used( E, false );
 			for ( int k = 0; k < K; ++k ) {
 				int e;
 				if ( k < n ) { do { e = rnd() % E; } while ( used[e] ); used[e] = true; }

@@ -345,6 +345,18 @@ void run_multi_exact( int k_dim, std::initializer_list<int> widths, int K, pod::
 		ENGINE_ASSERT( engine::modules::trellis_forward_multi( xv.data(), T, tr.data(), su.data(), sv.data(), op.data(), K, false, true, stream, volta ),
 			"multi exact: declined" );
 	};
+#ifdef USE_ROCM
+	// the multi-projection launch declines on RDNA (the int8 GEMV's LDS, as in run_multi): nothing to compare
+	{
+		std::vector<pod::TensorView> xv( T ), ov( T );
+		std::vector<pod::TensorView*> op( T );
+		for ( int t = 0; t < T; ++t ) { xv[t] = rows( x[t], 0, 1, k_dim ); ov[t] = rows( o1[t], 0, 1, n[t] ); op[t] = &ov[t]; }
+		if ( !engine::modules::trellis_forward_multi( xv.data(), T, tr.data(), su.data(), sv.data(), op.data(), K, false, true, stream, volta ) ) {
+			std::printf( "  multi exact %d projections: declined on this device (LDS), skipped\n", T );
+			return;
+		}
+	}
+#endif
 	for ( int r = 0; r < R; ++r ) multi( r, 1, o1 );
 	// one by one, for the rounding check
 	std::vector<half> alone( n[0] );

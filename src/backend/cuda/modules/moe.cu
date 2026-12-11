@@ -17,6 +17,9 @@
 #include "exl3_vl.cuh"
 #include "engine/core/batch.h"
 #include <cuda_fp16.h>
+#if defined(USE_ROCM)
+#include "../../../kernels/rocm/mma_emu.h"
+#endif
 #include <cmath>
 #include <vector>
 #include <cstdio>
@@ -377,9 +380,24 @@ __device__ __forceinline__ bool router_mma_logits( const half* __restrict__ x, c
 	#pragma unroll
 	for ( int st = 0; st < 16; ++st ) {
 		const unsigned* au = reinterpret_cast<const unsigned*>( &xa[st >> 1] ) + ( st & 1 ) * 2;
+#if defined(USE_ROCM)
+		// the emulation takes B as row.col (a lane: column e = (lane & 3) + 4 nh, k 0..3); here a lane holds k row lane & 3, columns 4 nh..4 nh + 3:
+		// B[k][e] comes from lane 4 q + k + 16 nh, element lane & 3
+		uint32_t bk[4];
+		#pragma unroll
+		for ( int k = 0; k < 4; ++k ) {
+			const int src = 4 * q + k + 16 * nh;
+			const uint32_t rx = __shfl( wv[st].x, src ), ry = __shfl( wv[st].y, src );
+			const uint32_t r = ( lane & 2 ) ? ry : rx;
+			bk[k] = ( lane & 1 ) ? r >> 16 : r & 0xffffu;
+		}
+		const uint32_t ea[2] = { au[0], au[1] }, eb[2] = { bk[0] | ( bk[1] << 16 ), bk[2] | ( bk[3] << 16 ) };
+		mma_emu_m8n8k4_f32( ea, eb, c, lane, rocm_shfl() );
+#else
 		asm volatile( "mma.sync.aligned.m8n8k4.row.row.f32.f16.f16.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
 			: "+f"( c[0] ), "+f"( c[1] ), "+f"( c[2] ), "+f"( c[3] ), "+f"( c[4] ), "+f"( c[5] ), "+f"( c[6] ), "+f"( c[7] )
 			: "r"( au[0] ), "r"( au[1] ), "r"( wv[st].x ), "r"( wv[st].y ) );
+#endif
 	}
 	#pragma unroll
 	for ( int i = 0; i < 8; ++i ) {

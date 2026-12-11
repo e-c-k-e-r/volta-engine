@@ -66,6 +66,15 @@ __device__ __forceinline__ void ar_publish_wait( uint32_t* const* flags, int ran
 	__syncthreads();
 }
 
+#if defined(USE_ROCM)
+// __ldcv (fetch again, never a cached copy): the peers' staged rows read at system scope
+__device__ __forceinline__ uint4 __ldcv( const uint4* p ) {
+	const uint32_t* s = reinterpret_cast<const uint32_t*>( p );
+	return make_uint4( __hip_atomic_load( s, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM ), __hip_atomic_load( s + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM ),
+		__hip_atomic_load( s + 2, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM ), __hip_atomic_load( s + 3, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM ) );
+}
+#endif
+
 #if !defined(USE_ROCM)
 // LL exchange for decode rows (rows x hidden x 4 bytes within a slot): a sender writes its row straight into slot (stage, sender) of every
 // peer, every 8 data bytes as 16 bytes {d0, seq, d1, seq} (NCCL's LL lines: the all-reduce's sequence number beside every 4 data bytes),
@@ -635,6 +644,8 @@ void rs_finish_kernel( int rank, const void* __restrict__ p0, const void* __rest
 static constexpr size_t kHcxT = size_t( 320 ) << 10, kHcxM = size_t( 384 ) << 10;
 static constexpr int kHcxMaxRank = 320, kHcxPad = 16;   // t and up rows in shared memory: rank_total + kHcxPad wide (no bank conflicts in the up-mix)
 
+#if AR_LL   // LL lines and PTX loads: the fused site is CUDA only (hc_site_fits is false elsewhere)
+
 // Sense barrier over the grid (every block resident): the last block to arrive resets the count and bumps the generation word
 __device__ __forceinline__ void hcx_grid_barrier( uint32_t* local_flags, int word ) {
 	__syncthreads();
@@ -1149,6 +1160,7 @@ void hcx_site_kernel( int rank, const void* __restrict__ p0, const void* __restr
 	ar_retire( my_flags, seq );
 	mark( 10 );
 }
+#endif
 
 #if AR_LL
 constexpr int AR_LL_GROUPS = 4;   // all_reduce_rms_norm_ring_kernel's blocks a row over LL lines
@@ -2406,11 +2418,20 @@ size_t CollectiveRing::hc_site_scratch_floats( int rows, int hidden, int rank_to
 }
 
 bool CollectiveRing::hc_site_fits( int rows, int hidden, int rank_total ) const {
+#if !AR_LL
+	( void )rows;
+	( void )hidden;
+	( void )rank_total;
+	return false;
+#else
 	// a 128-wide slice of the flat streams a block (every block resident), 8 hidden columns of the up-mix a block, the slot regions
 	return nranks == 4 && rows >= 1 && rows <= HCX_MAX_ROWS && hidden % 128 == 0 && hidden / 32 <= 80 && rank_total % 64 == 0 && rank_total <= kHcxMaxRank &&
 		static_cast<size_t>( rows ) * hidden * 4 <= kHcxT && static_cast<size_t>( rows ) * ( rank_total / 8 ) * 16 <= kHcxM - kHcxT &&
 		static_cast<size_t>( rows ) * ( hidden / 16 ) * 16 <= IPC_SLOT_BYTES - kHcxM;
+#endif
 }
+
+#if AR_LL
 
 template <int R>
 static void hcx_launch( int rank, void* const* peer_ptrs, void* const* sync_flags, const half* y, const half* addend, const float* addend_gate, float* streams,
@@ -2444,6 +2465,12 @@ void CollectiveRing::hc_site( const backend::half_t* y, const backend::half_t* a
 		reinterpret_cast<const half*>( norm_w ), reinterpret_cast<const half*>( down ), reinterpret_cast<const half*>( inject ), reinterpret_cast<const half*>( up ),
 		reinterpret_cast<half*>( mixed ), scratch, rows, hidden, rank_total, eps, stream, prof );
 }
+#else
+void CollectiveRing::hc_site( const backend::half_t*, const backend::half_t*, const float*, float*, float*, const backend::half_t*, const backend::half_t*,
+	const backend::half_t*, const backend::half_t*, backend::half_t*, float*, int, int, int, float, cudaStream_t, unsigned long long* ) {
+	ENGINE_ASSERT( false, "CollectiveRing::hc_site: CUDA only" );
+}
+#endif
 
 void CollectiveRing::reduce_scatter_rows( pod::TensorView& x, int per, cudaStream_t stream ) {
 	const int rows = x.shape[0], hidden_size = x.shape[1];
