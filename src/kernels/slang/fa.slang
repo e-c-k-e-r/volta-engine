@@ -43,6 +43,8 @@ struct FaParams {
 	int direct;       // one split: the output itself (normalized, gated when has_gate); else the split's share into part
 	float* part;      // [split][rows][num_q_heads][head_dim] (the output unnormalized), then [split][rows][num_q_heads][2] (the running max and sum)
 	int parts;        // fa_decode: workgroups per row group (grid x = groups * parts), each a run of at most its RM query vectors
+	int fixed_blocks; // fa_decode: > 0, the keys in blocks of this many by absolute position, split s taking blocks s, s + splits, ..: a row's
+	                  // keys, their warps and order then do not depend on the rows beside it (exact_rows); 0, a share of the group's range
 };
 
 static const int FA_THREADS = 128;
@@ -348,6 +350,7 @@ void fa_decode_body<let NV : int, let RM : int>(uint3 gid, int t, FaParams p) {
 		}
 	}
 	GroupMemoryBarrierWithGroupSync();
+	let KB = p.fixed_blocks;
 	if (t == 0) {
 		int lo = s_first[0];
 		int hi = s_end[0];
@@ -355,15 +358,24 @@ void fa_decode_body<let NV : int, let RM : int>(uint3 gid, int t, FaParams p) {
 			lo = min(lo, s_first[i]);
 			hi = max(hi, s_end[i]);
 		}
-		let share = ((hi - lo + p.splits - 1) / p.splits + 4 * DC - 1) / (4 * DC) * (4 * DC);
-		let k_lo = lo + split * share;
-		s_range[0] = k_lo;
-		s_range[1] = min(hi, k_lo + share);
+		if (KB > 0) {
+			// the group's range in blocks; this split's first block at or after lo's, and whether it holds any
+			let b_lo = lo / KB;
+			let b0 = b_lo + ((split - b_lo % p.splits) + p.splits) % p.splits;
+			s_range[0] = lo;
+			s_range[1] = b0 * KB < hi ? hi : lo;
+		}
+		else {
+			let share = ((hi - lo + p.splits - 1) / p.splits + 4 * DC - 1) / (4 * DC) * (4 * DC);
+			let k_lo = lo + split * share;
+			s_range[0] = k_lo;
+			s_range[1] = min(hi, k_lo + share);
+		}
 	}
 	GroupMemoryBarrierWithGroupSync();
-	let k_lo = s_range[0];
-	let k_hi = s_range[1];
-	if (k_lo >= k_hi) {
+	let g_lo = s_range[0];
+	let g_hi = s_range[1];
+	if (g_lo >= g_hi) {
 		// no keys: an empty sum (fa_reduce skips the split)
 		if (p.direct == 0 && t < R) {
 			let qv = v0 + t;
@@ -405,8 +417,15 @@ void fa_decode_body<let NV : int, let RM : int>(uint3 gid, int t, FaParams p) {
 		for (int d = 0; d < 8 * NV; ++d) o[a][d] = 0.0f;
 	}
 
-	// the warp's keys: steps of DC keys, the warps taking turns
-	for (int kc = k_lo + warp * DC; kc < k_hi; kc += 4 * DC) {
+	// the warp's keys: steps of DC keys, the warps taking turns; with fixed blocks each of this split's blocks in turn (a block's steps by absolute
+	// position, so a warp's keys are the same whatever the group's range), else the split's share of the group's range
+	let b_first = KB > 0 ? (g_lo / KB) + ((split - (g_lo / KB) % p.splits) + p.splits) % p.splits : 0;
+	let b_step = KB > 0 ? p.splits : 1;
+	for (int b = b_first; KB > 0 ? b * KB < g_hi : b == 0; b += b_step) {
+	let k_lo = KB > 0 ? max(g_lo, b * KB) : g_lo;
+	let k_hi = KB > 0 ? min(g_hi, (b + 1) * KB) : g_hi;
+	let kc0 = KB > 0 ? b * KB : k_lo;
+	for (int kc = kc0 + warp * DC; kc < k_hi; kc += 4 * DC) {
 		uint4 kr[DC][NV], vr[DC][NV];
 		[ForceUnroll]
 		for (int c = 0; c < DC; ++c) {
@@ -466,6 +485,7 @@ void fa_decode_body<let NV : int, let RM : int>(uint3 gid, int t, FaParams p) {
 				}
 			}
 		}
+	}
 	}
 
 	// the warps merged: their maxima and sums, then each warp's accumulators scaled to the common maximum (as float bits in the pool)
