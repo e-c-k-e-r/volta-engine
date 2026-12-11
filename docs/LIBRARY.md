@@ -67,6 +67,9 @@ On Windows:
 - Weights are mapped with `CreateFileMapping` / `MapViewOfFile` and read with positional `ReadFile`s, and threads pinned with
   `SetThreadAffinityMask` (the CPUs of one processor group, 64 at most), through `engine/core/platform.h`. Paths go to the C runtime as
   narrow strings, in the process's ANSI code page (which a host's manifest can make UTF-8).
+- The driver takes device memory outside the arena for every allocation, the host transfers' staging in system memory included: an
+  arena too close to the free memory fails the load there (`out of memory for a host transfer`). On a 12 GB RTX 4070 Ti, E4B with speech
+  loads at `arena_gib` 6 and not at 8.
 - The CUDA-launch kernels' PTX (NVIDIA GPUs without cooperative matrices) is not built: nvcc on Windows compiles through MSVC's `cl.exe`.
   `-DENGINE_VK_PTX=ON` builds it from a shell that has `cl.exe` on the PATH (the PTX is the same as Linux's); without it those GPUs keep
   the matmuls on the shader cores, and NVIDIA GPUs with cooperative matrices take those.

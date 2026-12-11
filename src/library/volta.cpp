@@ -253,6 +253,7 @@ struct Engine::Impl {
 		if ( gen ) gen->shutdown();
 		gen.reset();
 		engine::server::flush_output();   // the replies' last callbacks reference this
+		engine::server::stop_output();    // and no thread is left for the exit to join
 	}
 };
 

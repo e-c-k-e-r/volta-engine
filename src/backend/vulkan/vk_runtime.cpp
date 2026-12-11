@@ -1069,7 +1069,26 @@ bool memcpy_async_try( void* dst, const void* src, size_t bytes, Copy dir, strea
 				pooled = true;
 			}
 		}
-		if ( !pooled && !create_buffer( cap, true, st_buf.buffer, st_buf.memory, &st_buf.map ) ) return false;
+		if ( !pooled && !create_buffer( cap, true, st_buf.buffer, st_buf.memory, &st_buf.map ) ) {
+			// short of memory: the in-flight transfers finish (their staging goes back to the pool), the pool is let go, and one more try
+			sync( s );
+			std::multimap<size_t, Staging> idle;
+			{
+				std::lock_guard<std::mutex> lk( cur().mu );
+				idle.swap( cur().staging_pool );
+				cur().staging_pool_bytes = 0;
+			}
+			for ( auto& kv : idle ) {
+				vkUnmapMemory( cur().device, kv.second.memory );
+				vkDestroyBuffer( cur().device, kv.second.buffer, nullptr );
+				vkFreeMemory( cur().device, kv.second.memory, nullptr );
+			}
+			if ( !create_buffer( cap, true, st_buf.buffer, st_buf.memory, &st_buf.map ) ) {
+				std::fprintf( stderr, "[-] Vulkan backend: out of memory for a host transfer: the arena (arena_gib) leaves the driver too little of the device "
+					"(it needs some for any allocation, system memory too)\n" );
+				return false;
+			}
+		}
 		st_buf.bytes = bytes;
 		st_buf.capacity = cap;
 		if ( dir == Copy::H2D ) {

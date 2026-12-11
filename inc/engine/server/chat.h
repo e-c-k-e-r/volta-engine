@@ -144,6 +144,9 @@ bool start_chat( engine::runtime::Generator& gen, const ServerConfig& cfg, ChatR
 // reference goes away); on_output_thread: the caller is that thread (a responder callback)
 void flush_output();
 bool on_output_thread();
+// Runs every queued responder call and ends the output thread (the library, as its Engine goes: a thread left for a static destructor to join
+// at process exit would hang a Windows process); the next reply starts it again
+void stop_output();
 
 // Prompt length of a request without generating (count_tokens); with dump_requests its rendered prompt is written as a generation's is
 bool count_chat_tokens( engine::runtime::Generator& gen, const ServerConfig& cfg, const ChatRequest& req, uint64_t request_id, int* tokens,

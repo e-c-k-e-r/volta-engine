@@ -30,7 +30,9 @@ struct ChatState {
 };
 
 // The output of every request (parsing, JSON, socket writes) runs on one thread of its own, in the order the scheduler hands it over: the
-// scheduler's callbacks only queue it, so a decode step does not wait for them (a streamed token costs tens of microseconds there)
+// scheduler's callbacks only queue it, so a decode step does not wait for them (a streamed token costs tens of microseconds there). The thread
+// starts with the first call queued and stops at stop() (the library's Engine going away), so no static destructor has a thread to join at
+// process exit: in a DLL on Windows that join would wait forever on a thread the exit already ended.
 class OutputPump {
 public:
 	static OutputPump& get() {
@@ -41,6 +43,10 @@ public:
 		{
 			std::lock_guard<std::mutex> lock( mtx_ );
 			queue_.push_back( std::move( fn ) );
+			if ( !thread_.joinable() ) {
+				stop_ = false;
+				thread_ = std::thread( [this] { loop(); } );
+			}
 		}
 		cv_.notify_one();
 	}
@@ -50,17 +56,21 @@ public:
 		idle_cv_.wait( lock, [&] { return queue_.empty() && !busy_; } );
 	}
 	bool on_thread() const { return std::this_thread::get_id() == thread_.get_id(); }
-	~OutputPump() {
+	// Runs what is queued, then ends the thread; the next post() starts it again
+	void stop() {
+		if ( on_thread() ) return;
 		{
 			std::lock_guard<std::mutex> lock( mtx_ );
 			stop_ = true;
 		}
 		cv_.notify_one();
 		if ( thread_.joinable() ) thread_.join();
+		thread_ = std::thread();
 	}
+	~OutputPump() { stop(); }
 
 private:
-	OutputPump() : thread_( [this] { loop(); } ) {}
+	OutputPump() = default;
 	void loop() {
 		std::deque<std::function<void()>> run;
 		for ( ;; ) {
@@ -771,6 +781,7 @@ bool render_request_tokens( engine::runtime::Generator& gen, const ServerConfig&
 }
 
 void flush_output() { OutputPump::get().flush(); }
+void stop_output() { OutputPump::get().stop(); }
 bool on_output_thread() { return OutputPump::get().on_thread(); }
 
 bool start_chat( engine::runtime::Generator& gen, const ServerConfig& cfg, ChatRequest req, uint64_t request_id,
