@@ -5,12 +5,15 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#if defined( __linux__ )
 #include <sched.h>
+#endif
 
 // Keep the server and its HTTP threads off the cores that drive the GPUs (rank workers sit on 0-3, the
 // scheduler on 4): a preempted driver thread stalls every rank at the next all-reduce. Threads spawned
-// from here inherit this mask; workers and the scheduler set their own.
+// from here inherit this mask; workers and the scheduler set their own. Linux only (the four-GPU hosts)
 static void isolate_server_threads() {
+#if defined( __linux__ )
 	cpu_set_t allowed;
 	if ( sched_getaffinity( 0, sizeof( allowed ), &allowed ) != 0 ) return;
 	cpu_set_t host;
@@ -19,6 +22,7 @@ static void isolate_server_threads() {
 		if ( CPU_ISSET( c, &allowed ) ) CPU_SET( c, &host );
 	}
 	if ( CPU_COUNT( &host ) > 0 ) sched_setaffinity( 0, sizeof( host ), &host );
+#endif
 }
 
 int main( int argc, char** argv ) {

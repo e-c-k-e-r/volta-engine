@@ -20,7 +20,7 @@ struct HostReading {
 	double cpu_pct = 0.0;        // all cores, since the previous reading
 	uint64_t mem_used = 0, mem_total = 0;
 	uint64_t rss = 0;            // this process
-	double load1 = 0.0;
+	double load1 = 0.0;          // the one-minute load average (Linux; 0 on Windows, which has none)
 };
 
 class SystemStats {

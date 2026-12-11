@@ -1,7 +1,9 @@
 #pragma once
 
 #include <string>
+#if !defined( _WIN32 )
 #include <termios.h>
+#endif
 
 namespace engine::server::tui {
 
@@ -13,6 +15,7 @@ enum : int {
 
 // The controlling terminal in raw mode on the alternate screen. Output goes to a private copy of the standard output
 // descriptor, so redirecting descriptors 1 and 2 afterwards (StdioCapture) does not touch the screen. Ctrl-C still raises SIGINT.
+// Windows: the console with virtual-terminal output (the same escape sequences; Windows 10 and later), keys through conio.
 class Terminal {
 public:
 	Terminal() = default;
@@ -29,7 +32,12 @@ public:
 
 private:
 	int out_fd_ = -1;
+#if defined( _WIN32 )
+	void* out_handle_ = nullptr;           // the console screen buffer behind out_fd_ (its size)
+	unsigned long saved_out_mode_ = 0, saved_in_mode_ = 0;
+#else
 	termios saved_ = {};
+#endif
 };
 
 } // namespace engine::server::tui

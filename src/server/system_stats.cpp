@@ -1,11 +1,22 @@
 #include "engine/server/system_stats.h"
-#include <dlfcn.h>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <sstream>
-#include <unistd.h>
+#if defined( _WIN32 )
+	#ifndef WIN32_LEAN_AND_MEAN
+		#define WIN32_LEAN_AND_MEAN
+	#endif
+	#ifndef NOMINMAX
+		#define NOMINMAX
+	#endif
+	#include <windows.h>
+	#include <psapi.h>
+#else
+	#include <dlfcn.h>
+	#include <unistd.h>
+#endif
 
 namespace engine::server {
 
@@ -18,6 +29,18 @@ struct nvmlUtil { unsigned gpu, memory; };
 double now_s() {
 	return std::chrono::duration<double>( std::chrono::steady_clock::now().time_since_epoch() ).count();
 }
+
+// NVML, loaded at run time: libnvidia-ml.so.1, nvml.dll on Windows (the driver puts it on the system path)
+#if defined( _WIN32 )
+void* open_nvml() { return reinterpret_cast<void*>( LoadLibraryA( "nvml.dll" ) ); }
+void* nvml_sym( void* lib, const char* name ) { return reinterpret_cast<void*>( GetProcAddress( static_cast<HMODULE>( lib ), name ) ); }
+void close_nvml( void* lib ) { FreeLibrary( static_cast<HMODULE>( lib ) ); }
+uint64_t filetime( const FILETIME& f ) { return ( static_cast<uint64_t>( f.dwHighDateTime ) << 32 ) | f.dwLowDateTime; }
+#else
+void* open_nvml() { return dlopen( "libnvidia-ml.so.1", RTLD_LAZY | RTLD_LOCAL ); }
+void* nvml_sym( void* lib, const char* name ) { return dlsym( lib, name ); }
+void close_nvml( void* lib ) { dlclose( lib ); }
+#endif
 
 } // namespace
 
@@ -37,10 +60,10 @@ struct SystemStats::Api {
 };
 
 SystemStats::SystemStats() {
-	lib_ = dlopen( "libnvidia-ml.so.1", RTLD_LAZY | RTLD_LOCAL );
+	lib_ = open_nvml();
 	if ( !lib_ ) return;
 	api_ = new Api();
-#define NVML_SYM( field, sym ) api_->field = reinterpret_cast<decltype( api_->field )>( dlsym( lib_, sym ) )
+#define NVML_SYM( field, sym ) api_->field = reinterpret_cast<decltype( api_->field )>( nvml_sym( lib_, sym ) )
 	NVML_SYM( init, "nvmlInit_v2" ); NVML_SYM( count, "nvmlDeviceGetCount_v2" ); NVML_SYM( handle, "nvmlDeviceGetHandleByIndex_v2" );
 	NVML_SYM( name, "nvmlDeviceGetName" ); NVML_SYM( power, "nvmlDeviceGetPowerUsage" ); NVML_SYM( limit, "nvmlDeviceGetEnforcedPowerLimit" );
 	NVML_SYM( temp, "nvmlDeviceGetTemperature" ); NVML_SYM( util, "nvmlDeviceGetUtilizationRates" ); NVML_SYM( clock, "nvmlDeviceGetClockInfo" );
@@ -49,7 +72,7 @@ SystemStats::SystemStats() {
 #undef NVML_SYM
 	unsigned n = 0;
 	if ( !api_->init || !api_->count || !api_->handle || api_->init() != 0 || api_->count( &n ) != 0 ) {
-		dlclose( lib_ );
+		close_nvml( lib_ );
 		lib_ = nullptr;
 		return;
 	}
@@ -89,6 +112,25 @@ void SystemStats::read( std::vector<GpuReading>* gpus, HostReading* host ) {
 			if ( api_->energy && api_->energy( h, &ll ) == 0 ) g.energy_kj = ll / 1.0e6;
 		}
 		// host: CPU busy since the previous reading, memory, this process
+#if defined( _WIN32 )
+		{
+			FILETIME idle, kernel, user;   // kernel time includes the idle time
+			if ( GetSystemTimes( &idle, &kernel, &user ) ) {
+				const uint64_t idl = filetime( idle ), total = filetime( kernel ) + filetime( user );
+				if ( cpu_total_ > 0 && total > cpu_total_ ) host_.cpu_pct = 100.0 * ( 1.0 - static_cast<double>( idl - cpu_idle_ ) / static_cast<double>( total - cpu_total_ ) );
+				cpu_total_ = total;
+				cpu_idle_ = idl;
+			}
+			MEMORYSTATUSEX ms = {};
+			ms.dwLength = sizeof( ms );
+			if ( GlobalMemoryStatusEx( &ms ) ) {
+				host_.mem_total = ms.ullTotalPhys;
+				host_.mem_used = ms.ullTotalPhys - ms.ullAvailPhys;
+			}
+			PROCESS_MEMORY_COUNTERS pmc = {};
+			if ( GetProcessMemoryInfo( GetCurrentProcess(), &pmc, sizeof( pmc ) ) ) host_.rss = pmc.WorkingSetSize;
+		}
+#else
 		{
 			std::ifstream f( "/proc/stat" );
 			std::string tag;
@@ -120,6 +162,7 @@ void SystemStats::read( std::vector<GpuReading>* gpus, HostReading* host ) {
 			std::ifstream f( "/proc/loadavg" );
 			f >> host_.load1;
 		}
+#endif
 	}
 	*gpus = gpus_;
 	*host = host_;

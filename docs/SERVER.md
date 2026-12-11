@@ -21,7 +21,7 @@ Start it with a launch config or flags, see [GETTING_STARTED.md](GETTING_STARTED
 
 ## `http.cpp`
 
-A small HTTP/1.1 server on one epoll thread.
+A small HTTP/1.1 server on one epoll thread (WSAPoll on Windows).
 * a `Connection` is one client socket
   * writes never block the caller: what the socket does not take is queued and flushed on `EPOLLOUT`, and a peer that lets the queue grow past a limit is dropped
   * this is what lets the output thread (which runs the responders, `chat.cpp`) stream tokens without a slow client stalling it, and so generation
@@ -29,6 +29,15 @@ A small HTTP/1.1 server on one epoll thread.
   * handlers run on the epoll thread, unless the route is added with `blocking = true`, which hands the request to a short-lived thread (decoding a large upload, serving a file)
 * helpers for JSON and SSE responses, error bodies shaped like OpenAI's and Anthropic's, and files with single-range `Range` support (used for the generated videos)
 * a connection that sends nothing for `request_timeout_s` before its request is complete is dropped
+
+## Windows
+
+The Vulkan configuration builds `volta_server` and `volta_top` with MinGW-w64 GCC as well (MSYS2 MINGW64; packages and the cmake line in
+[LIBRARY.md](LIBRARY.md#windows)). `src/server/net.h` carries the socket calls over Winsock: the server polls its sockets with `WSAPoll` where
+Linux has `epoll`, binds its port exclusively (`SO_EXCLUSIVEADDRUSE`), and Ctrl-C, Ctrl-Break and closing the console stop it as SIGINT does. The
+dashboard draws with the console's escape sequences (Windows 10 and later) and reads keys through conio. The monitor's host figures come from
+`GetSystemTimes`, `GlobalMemoryStatusEx` and the process's working set (no load average: 0), NVML from `nvml.dll`; the server's threads are
+not kept off the cores 0 to 4 (a four-GPU Linux host's arrangement).
 
 ## `server.cpp`, `main.cpp`
 

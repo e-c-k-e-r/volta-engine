@@ -55,7 +55,8 @@ AMD RDNA GPUs (RX 7000 / 9000) build with `-DENGINE_BACKEND=ROCM`: see [ROCM.md]
 
 ### CPU and Vulkan
 
-CPU and Vulkan builds are separate build trees (no CUDA toolchain needed):
+CPU and Vulkan builds are separate build trees (no CUDA toolchain needed). The Vulkan configuration also builds on Windows with MSYS2's
+MinGW-w64 GCC (the server, `volta_top` and the library: [LIBRARY.md](LIBRARY.md#windows)):
 
 ```
 cmake -S . -B build_cpu -G Ninja -DENGINE_BACKEND=CPU

@@ -5,6 +5,10 @@
 #include <chrono>
 #include <cstdio>
 #include <unistd.h>
+#if defined( _WIN32 )
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 namespace engine::server::tui {
 
@@ -112,7 +116,11 @@ void run_viewer( Terminal& term, const ViewerOptions& opt, const FetchFn& fetch,
 bool StdioCapture::start() {
 	if ( read_fd_ >= 0 ) return true;
 	int fds[2];
+#if defined( _WIN32 )
+	if ( _pipe( fds, 1 << 16, _O_BINARY ) != 0 ) return false;
+#else
 	if ( pipe( fds ) != 0 ) return false;
+#endif
 	std::fflush( stdout );
 	std::fflush( stderr );
 	saved_out_ = dup( STDOUT_FILENO );

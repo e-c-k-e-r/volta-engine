@@ -1,10 +1,5 @@
-// The POSIX calls of engine/core/platform.h over the Win32 API (Windows builds only)
-
-// PrefetchVirtualMemory is Windows 8's: the target version before any header reads it (MSYS2's MINGW64 headers default below it)
-#if !defined( _WIN32_WINNT ) || _WIN32_WINNT < 0x0602
-#undef _WIN32_WINNT
-#define _WIN32_WINNT 0x0602
-#endif
+// The POSIX calls of engine/core/platform.h over the Win32 API (Windows builds only; CMakeLists.txt sets _WIN32_WINNT to Windows 10, which
+// PrefetchVirtualMemory needs: MSYS2's MINGW64 headers default below it)
 #include "engine/core/platform.h"
 
 #include <cstring>

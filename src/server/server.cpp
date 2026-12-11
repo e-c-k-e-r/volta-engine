@@ -5,13 +5,11 @@
 #define JSON_NOEXCEPTION 1
 #include <nlohmann/json.hpp>
 
+#include "net.h"
+
+#if !defined( _WIN32 )
 #include <sys/epoll.h>
-#include <sys/socket.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <arpa/inet.h>
-#include <fcntl.h>
-#include <unistd.h>
+#endif
 #include <errno.h>
 #include <signal.h>
 #include <cstring>
@@ -19,6 +17,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <algorithm>
+#include <vector>
 
 namespace engine::server {
 
@@ -48,17 +47,26 @@ bool VoltaServer::init( const ServerConfig& config ) {
 	std::setvbuf( stdout, nullptr, _IONBF, 0 );
 	config_ = config;
 
+#if defined( _WIN32 )
+	// the C runtime's console handlers: Ctrl-C, Ctrl-Break and closing the window
+	signal( SIGINT, global_signal_handler );
+	signal( SIGTERM, global_signal_handler );
+	signal( SIGBREAK, global_signal_handler );
+#else
 	struct sigaction sa;
 	std::memset( &sa, 0, sizeof( sa ) );
 	sa.sa_handler = global_signal_handler;
 	sigaction( SIGINT, &sa, nullptr );
 	sigaction( SIGTERM, &sa, nullptr );
 	signal( SIGPIPE, SIG_IGN );
+#endif
 
 	std::printf( "========================================================\n" );
 	std::printf( "   VOLTA ENGINE: UNIFIED PRODUCTION HTTP/1.1 SERVER     \n" );
 #if defined(USE_ROCM)
 	std::printf( "   Target: AMD RDNA (ROCm), tensor parallel              \n" );
+#elif defined(ENGINE_BACKEND_VULKAN)
+	std::printf( "   Target: Vulkan                                        \n" );
 #else
 	std::printf( "   Target: NVIDIA SM70 / SM86 / SM89, tensor parallel    \n" );
 #endif
@@ -124,15 +132,24 @@ bool VoltaServer::init_tts() {
 }
 
 bool VoltaServer::setup_socket() {
+	if ( !net::startup() ) {
+		LOG_ERROR( "WSAStartup failed\n" );
+		return false;
+	}
 	listen_fd_ = socket( AF_INET, SOCK_STREAM, 0 );
-	if ( listen_fd_ < 0 ) {
-		LOG_ERROR( "socket() failed: %s\n", std::strerror( errno ) );
+	if ( listen_fd_ == kNoSocket ) {
+		LOG_ERROR( "socket() failed: %s\n", net::error_text( net::last_error() ).c_str() );
 		return false;
 	}
 
 	int opt = 1;
+#if defined( _WIN32 )
+	// Windows' SO_REUSEADDR lets another process take the port while it is bound: this one owns it alone
+	setsockopt( listen_fd_, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>( &opt ), sizeof( opt ) );
+#else
 	setsockopt( listen_fd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof( opt ) );
 	setsockopt( listen_fd_, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof( opt ) );
+#endif
 
 	sockaddr_in addr;
 	std::memset( &addr, 0, sizeof( addr ) );
@@ -141,19 +158,22 @@ bool VoltaServer::setup_socket() {
 	inet_pton( AF_INET, config_.host.c_str(), &addr.sin_addr );
 
 	if ( bind( listen_fd_, reinterpret_cast<sockaddr*>( &addr ), sizeof( addr ) ) < 0 ) {
-		LOG_ERROR( "bind() failed on %s:%d: %s\n", config_.host.c_str(), config_.port, std::strerror( errno ) );
-		close( listen_fd_ );
-		listen_fd_ = -1;
+		LOG_ERROR( "bind() failed on %s:%d: %s\n", config_.host.c_str(), config_.port, net::error_text( net::last_error() ).c_str() );
+		net::close_socket( listen_fd_ );
+		listen_fd_ = kNoSocket;
 		return false;
 	}
 	if ( listen( listen_fd_, 128 ) < 0 ) {
-		LOG_ERROR( "listen() failed: %s\n", std::strerror( errno ) );
-		close( listen_fd_ );
-		listen_fd_ = -1;
+		LOG_ERROR( "listen() failed: %s\n", net::error_text( net::last_error() ).c_str() );
+		net::close_socket( listen_fd_ );
+		listen_fd_ = kNoSocket;
 		return false;
 	}
-	fcntl( listen_fd_, F_SETFL, fcntl( listen_fd_, F_GETFL, 0 ) | O_NONBLOCK );
+	net::set_nonblocking( listen_fd_, true );
 
+#if defined( _WIN32 )
+	return true;   // run() polls the sockets with WSAPoll
+#else
 	epoll_fd_ = epoll_create1( 0 );
 	if ( epoll_fd_ < 0 ) {
 		LOG_ERROR( "epoll_create1() failed: %s\n", std::strerror( errno ) );
@@ -169,19 +189,21 @@ bool VoltaServer::setup_socket() {
 		close( epoll_fd_ );
 		close( listen_fd_ );
 		epoll_fd_ = -1;
-		listen_fd_ = -1;
+		listen_fd_ = kNoSocket;
 		return false;
 	}
 	return true;
+#endif
 }
 
 void VoltaServer::handle_new_connection() {
 	for ( ;; ) {
-		const int fd = accept( listen_fd_, nullptr, nullptr );
-		if ( fd < 0 ) break;
+		const socket_t fd = accept( listen_fd_, nullptr, nullptr );
+		if ( fd == kNoSocket ) break;
 		int opt = 1;
-		setsockopt( fd, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof( opt ) );
-		fcntl( fd, F_SETFL, fcntl( fd, F_GETFL, 0 ) | O_NONBLOCK );
+		setsockopt( fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>( &opt ), sizeof( opt ) );
+		net::set_nonblocking( fd, true );
+#if !defined( _WIN32 )
 		epoll_event ev = {};
 		ev.events = EPOLLIN | EPOLLRDHUP;
 		ev.data.fd = fd;
@@ -189,6 +211,7 @@ void VoltaServer::handle_new_connection() {
 			close( fd );
 			continue;
 		}
+#endif
 		conns_[fd] = std::make_shared<Connection>( fd, epoll_fd_ );
 	}
 }
@@ -205,7 +228,7 @@ void VoltaServer::sweep_closed() {
 	}
 }
 
-void VoltaServer::handle_readable( int fd ) {
+void VoltaServer::handle_readable( socket_t fd ) {
 	auto it = conns_.find( fd );
 	if ( it == conns_.end() ) return;
 	ConnPtr conn = it->second;
@@ -434,6 +457,35 @@ void VoltaServer::handle_count_tokens( const ConnPtr& conn, const HttpRequest& r
 
 void VoltaServer::run() {
 	running_.store( true );
+#if defined( _WIN32 )
+	// WSAPoll over the listening socket and every open connection, writability where a connection's queue waits
+	std::vector<net::pollfd_t> fds;
+	while ( !g_stop_flag && running_.load() ) {
+		fds.clear();
+		fds.push_back( { static_cast<SOCKET>( listen_fd_ ), POLLRDNORM, 0 } );
+		for ( auto& kv : conns_ ) {
+			if ( kv.second->closed() ) continue;
+			fds.push_back( { static_cast<SOCKET>( kv.first ), static_cast<SHORT>( POLLRDNORM | ( kv.second->wants_write() ? POLLWRNORM : 0 ) ), 0 } );
+		}
+		const int n = net::poll_sockets( fds.data(), fds.size(), 5 );
+		for ( size_t i = 0; n > 0 && i < fds.size(); ++i ) {
+			const short ev = fds[i].revents;
+			if ( ev == 0 ) continue;
+			const socket_t fd = static_cast<socket_t>( fds[i].fd );
+			if ( fd == listen_fd_ ) {
+				handle_new_connection();
+				continue;
+			}
+			auto it = conns_.find( fd );
+			if ( it == conns_.end() ) continue;
+			ConnPtr conn = it->second;
+			if ( ev & POLLWRNORM ) conn->on_writable();
+			if ( ev & POLLRDNORM ) handle_readable( fd );   // the data a closing peer sent before it hung up comes first
+			if ( ev & ( POLLHUP | POLLERR | POLLNVAL ) ) conn->close_now();
+		}
+		sweep_closed();
+	}
+#else
 	while ( !g_stop_flag && running_.load() ) {
 		epoll_event events[64];
 		const int nfds = epoll_wait( epoll_fd_, events, 64, 5 );
@@ -456,6 +508,7 @@ void VoltaServer::run() {
 		}
 		sweep_closed();
 	}
+#endif
 	stop();
 }
 
@@ -474,13 +527,15 @@ void VoltaServer::stop() {
 
 	for ( auto& kv : conns_ ) kv.second->close_now();
 	conns_.clear();
+#if !defined( _WIN32 )
 	if ( epoll_fd_ >= 0 ) {
 		close( epoll_fd_ );
 		epoll_fd_ = -1;
 	}
-	if ( listen_fd_ >= 0 ) {
-		close( listen_fd_ );
-		listen_fd_ = -1;
+#endif
+	if ( listen_fd_ != kNoSocket ) {
+		net::close_socket( listen_fd_ );
+		listen_fd_ = kNoSocket;
 	}
 
 #ifdef ENGINE_BACKEND_CUDA

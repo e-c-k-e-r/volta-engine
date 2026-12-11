@@ -45,7 +45,7 @@ private:
 	bool init_tts();
 	bool setup_socket();
 	void handle_new_connection();
-	void handle_readable( int fd );
+	void handle_readable( socket_t fd );
 	void sweep_closed();
 	// Returns true when a complete request was parsed out of conn->in; false when more input is needed or the request was rejected.
 	bool parse_request( const ConnPtr& conn, HttpRequest* req );
@@ -64,7 +64,7 @@ private:
 	void dump_body( const HttpRequest& req );
 
 	ServerConfig config_;
-	int listen_fd_ = -1;
+	socket_t listen_fd_ = kNoSocket;
 	int epoll_fd_ = -1;
 	std::atomic<bool> running_{ false };
 
@@ -75,7 +75,7 @@ private:
 #ifdef ENGINE_TTS
 	std::unique_ptr<TtsService> tts_; // the "tts" section: speech beside the language model, or alone (model_type vall_e)
 #endif
-	std::map<int, ConnPtr> conns_; // epoll thread only
+	std::map<socket_t, ConnPtr> conns_; // epoll thread only
 	Router router_;
 	std::unique_ptr<ChatProtocol> openai_;
 	std::unique_ptr<ChatProtocol> completions_;   // /v1/completions

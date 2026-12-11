@@ -195,6 +195,7 @@ set(ENGINE_HOST_SOURCES
 	src/server/config.cpp
 	src/server/output_parser.cpp
 	src/server/http.cpp
+	src/server/net.cpp
 	src/server/chat.cpp
 	src/server/openai.cpp
 	src/server/anthropic.cpp
@@ -205,15 +206,16 @@ set(ENGINE_HOST_SOURCES
 	${ENGINE_TUI_SOURCES}
 )
 
-# Windows (MinGW-w64 GCC, docs/LIBRARY.md): the Vulkan library alone. Its host sources leave out the HTTP server, the monitor and the dashboard
-# (sockets, /proc, the terminal) and add the Win32 side of engine/core/platform.h; file offsets are 64-bit
+# Windows (MinGW-w64 GCC, docs/LIBRARY.md, docs/GETTING_STARTED.md): the Vulkan configuration (volta_server, volta_top and with ENGINE_LIBRARY
+# the library). The host sources take the Win32 side of engine/core/platform.h and Winsock (ws2_32); Windows 10 is the target (_WIN32_WINNT:
+# WSAPoll, the console's escape sequences); file offsets are 64-bit
 if(WIN32)
-	if(NOT ENGINE_BACKEND STREQUAL "VULKAN" OR NOT ENGINE_LIBRARY)
-		message(FATAL_ERROR "Windows builds the library alone: -DENGINE_BACKEND=VULKAN -DENGINE_LIBRARY=ON")
+	if(NOT ENGINE_BACKEND STREQUAL "VULKAN")
+		message(FATAL_ERROR "Windows builds the Vulkan configuration: -DENGINE_BACKEND=VULKAN")
 	endif()
-	list(REMOVE_ITEM ENGINE_HOST_SOURCES src/server/server.cpp src/server/monitor.cpp src/server/monitor_page.cpp src/server/system_stats.cpp ${ENGINE_TUI_SOURCES})
 	list(APPEND ENGINE_HOST_SOURCES src/core/platform_win32.cpp)
-	add_compile_definitions(_FILE_OFFSET_BITS=64)
+	add_compile_definitions(_FILE_OFFSET_BITS=64 _WIN32_WINNT=0x0A00)
+	link_libraries(ws2_32 psapi)
 endif()
 
 # vall-e TTS: the model and codec (host code over engine/modules/tts.h, built with the CUDA, ROCm and Vulkan backends); the text front-end,
@@ -1117,7 +1119,7 @@ endif()
 
 # Per-lane build fragments (each owned by one Wave 2 lane; empty until the lane fills it in)
 # volta_top: the dashboard as a stand-alone client of a running server's /api/stats (the same on every backend)
-add_executable(volta_top src/server/tui/top_main.cpp src/server/tui/http_get.cpp ${ENGINE_TUI_SOURCES})
+add_executable(volta_top src/server/tui/top_main.cpp src/server/tui/http_get.cpp src/server/net.cpp ${ENGINE_TUI_SOURCES})
 set_target_properties(volta_top PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
 
 include(${PROJECT_SOURCE_DIR}/cmake/cpu_backend.cmake OPTIONAL)
@@ -1128,11 +1130,11 @@ if(NOT ENGINE_BACKEND STREQUAL "CPU")
 endif()
 include(${PROJECT_SOURCE_DIR}/cmake/ops_tests_linear.cmake OPTIONAL)
 include(${PROJECT_SOURCE_DIR}/cmake/ops_tests_attention.cmake OPTIONAL)
-# Windows: the library and test_library are what a plain build makes (the server, the tools and the other tests are POSIX programs)
+# Windows: the server, volta_top, the library and test_library are what a plain build makes (the tools and the other tests are POSIX programs)
 if(WIN32)
 	get_property(ENGINE_TARGETS DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
 	foreach(t ${ENGINE_TARGETS})
-		if(NOT t STREQUAL "volta" AND NOT t STREQUAL "test_library")
+		if(NOT t STREQUAL "volta" AND NOT t STREQUAL "test_library" AND NOT t STREQUAL "volta_server" AND NOT t STREQUAL "volta_top")
 			set_target_properties(${t} PROPERTIES EXCLUDE_FROM_ALL ON)
 		endif()
 	endforeach()

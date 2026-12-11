@@ -35,12 +35,12 @@ In a MINGW64 shell:
 pacman -S --needed mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja mingw-w64-x86_64-vulkan-headers \
 	mingw-w64-x86_64-vulkan-loader mingw-w64-x86_64-shaderc
 cmake -S . -B build_vklib -G Ninja -DENGINE_BACKEND=VULKAN -DENGINE_LIBRARY=ON -DSLANGC=<slang>/bin/slangc.exe
-ninja -C build_vklib volta test_library
+ninja -C build_vklib            # volta_server, volta_top, volta.dll and test_library
 ```
 
-`slangc` is Slang's Windows release, the version the Linux builds use; `glslc` comes with shaderc. A Windows configuration is the library
-alone: other backends or `ENGINE_LIBRARY=OFF` are refused, and a plain `ninja` builds `volta` and `test_library` (the server, the tools and
-the other tests are POSIX programs).
+`slangc` is Slang's Windows release, the version the Linux builds use; `glslc` comes with shaderc. A Windows configuration is the Vulkan
+one (other backends are refused): a plain `ninja` builds `volta_server` and `volta_top`, and with `ENGINE_LIBRARY=ON` `volta` and
+`test_library` (the other tools and tests are POSIX programs). The server works as on Linux ([SERVER.md](SERVER.md#windows)).
 
 From Linux, with MinGW-w64's cross compiler (`x86_64-w64-mingw32-g++`) and the toolchain file `cmake/mingw-w64-x86_64.cmake`; `slangc` and
 `glslc` run on the build host (the SPIR-V is the same). The DLL takes the cross toolchain's C runtime and libstdc++ (UCRT where its

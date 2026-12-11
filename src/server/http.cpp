@@ -3,11 +3,10 @@
 #define JSON_NOEXCEPTION 1
 #include <nlohmann/json.hpp>
 
-#include <errno.h>
+#include "net.h"
+
 #if !defined( _WIN32 )
 #include <sys/epoll.h>
-#include <sys/socket.h>
-#include <unistd.h>
 #endif
 
 #include <algorithm>
@@ -18,49 +17,31 @@
 
 namespace engine::server {
 
-#if defined( _WIN32 )
-
-// Windows builds have no HTTP server (the library alone, which answers through its own responders): no Connection is ever made, these keep
-// the class whole for the code that answers through one
-void Connection::close_locked() {
-	closed_.store( true );
-	out_.clear();
-}
-
-void Connection::set_epollout_locked( bool on ) { epollout_ = on; }
-
-bool Connection::read_some( std::string& buf ) {
-	( void ) buf;
-	close_now();
-	return false;
-}
-
-bool Connection::write_all( const char* data, size_t len ) {
-	( void ) data;
-	( void ) len;
-	close_now();
-	return false;
-}
-
-void Connection::on_writable() {}
-
-#else
-
 void Connection::close_locked() {
 	if ( closed_.exchange( true ) ) return;
+#if !defined( _WIN32 )
 	epoll_ctl( epoll_fd_, EPOLL_CTL_DEL, fd_, nullptr );
-	::shutdown( fd_, SHUT_WR );
-	::close( fd_ );
+#endif
+	::shutdown( fd_, net::kShutWrite );
+	net::close_socket( fd_ );
 	out_.clear();
 }
 
+// The writability interest: epoll's EPOLLOUT; on Windows the flag the poll loop reads (wants_write)
 void Connection::set_epollout_locked( bool on ) {
 	if ( epollout_ == on ) return;
 	epollout_ = on;
+#if !defined( _WIN32 )
 	epoll_event ev = {};
 	ev.events = EPOLLIN | EPOLLRDHUP | ( on ? EPOLLOUT : 0u );
 	ev.data.fd = fd_;
 	epoll_ctl( epoll_fd_, EPOLL_CTL_MOD, fd_, &ev );
+#endif
+}
+
+bool Connection::wants_write() {
+	std::lock_guard<std::mutex> lock( mtx_ );
+	return !closed_.load() && epollout_;
 }
 
 bool Connection::read_some( std::string& buf ) {
@@ -68,15 +49,18 @@ bool Connection::read_some( std::string& buf ) {
 	if ( closed_.load() ) return false;
 	char tmp[16384];
 	for ( ;; ) {
-		const ssize_t n = ::read( fd_, tmp, sizeof( tmp ) );
+		const auto n = ::recv( fd_, tmp, sizeof( tmp ), 0 );
 		if ( n > 0 ) {
 			buf.append( tmp, static_cast<size_t>( n ) );
 			last_activity = std::chrono::steady_clock::now();
 			if ( buf.size() > ( size_t( 64 ) << 20 ) ) break;
 			continue;
 		}
-		if ( n < 0 && ( errno == EAGAIN || errno == EWOULDBLOCK ) ) return true;
-		if ( n < 0 && errno == EINTR ) continue;
+		if ( n < 0 ) {
+			const int e = net::last_error();
+			if ( net::would_block( e ) ) return true;
+			if ( net::interrupted( e ) ) continue;
+		}
 		close_locked(); // EOF or error
 		return false;
 	}
@@ -89,13 +73,14 @@ bool Connection::write_all( const char* data, size_t len ) {
 	size_t off = 0;
 	if ( out_.empty() ) {
 		while ( off < len ) {
-			const ssize_t n = ::send( fd_, data + off, len - off, MSG_NOSIGNAL | MSG_DONTWAIT );
+			const auto n = ::send( fd_, data + off, static_cast<int>( std::min<size_t>( len - off, 1u << 30 ) ), net::kSendFlags );
 			if ( n > 0 ) {
 				off += static_cast<size_t>( n );
 				continue;
 			}
-			if ( n < 0 && errno == EINTR ) continue;
-			if ( n < 0 && ( errno == EAGAIN || errno == EWOULDBLOCK ) ) break;
+			const int e = n < 0 ? net::last_error() : 0;
+			if ( n < 0 && net::interrupted( e ) ) continue;
+			if ( n < 0 && net::would_block( e ) ) break;
 			close_locked();
 			return false;
 		}
@@ -116,13 +101,14 @@ void Connection::on_writable() {
 	if ( closed_.load() ) return;
 	size_t off = 0;
 	while ( off < out_.size() ) {
-		const ssize_t n = ::send( fd_, out_.data() + off, out_.size() - off, MSG_NOSIGNAL | MSG_DONTWAIT );
+		const auto n = ::send( fd_, out_.data() + off, static_cast<int>( std::min<size_t>( out_.size() - off, 1u << 30 ) ), net::kSendFlags );
 		if ( n > 0 ) {
 			off += static_cast<size_t>( n );
 			continue;
 		}
-		if ( n < 0 && errno == EINTR ) continue;
-		if ( n < 0 && ( errno == EAGAIN || errno == EWOULDBLOCK ) ) break;
+		const int e = n < 0 ? net::last_error() : 0;
+		if ( n < 0 && net::interrupted( e ) ) continue;
+		if ( n < 0 && net::would_block( e ) ) break;
 		close_locked();
 		return;
 	}
@@ -132,8 +118,6 @@ void Connection::on_writable() {
 		if ( want_close_ ) close_locked();
 	}
 }
-
-#endif
 
 size_t Connection::queued() {
 	std::lock_guard<std::mutex> lock( mtx_ );

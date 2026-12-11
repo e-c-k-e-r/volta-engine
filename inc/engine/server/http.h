@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
@@ -11,16 +12,25 @@
 
 namespace engine::server {
 
+// A socket: a descriptor on POSIX, Winsock's SOCKET (a handle-sized integer) on Windows; kNoSocket is neither (-1 / INVALID_SOCKET)
+#if defined( _WIN32 )
+using socket_t = std::uintptr_t;
+#else
+using socket_t = int;
+#endif
+constexpr socket_t kNoSocket = static_cast<socket_t>( -1 );
+
 // One client socket. Every fd operation (read, write, close) happens under mtx and checks closed, so the scheduler
 // thread (streaming responses) and the epoll thread (reads, writes, disconnects) can both use it, and a closed fd number
 // reused by a later accept() can never be touched through a stale Connection. Writes never block the caller: what the
 // socket does not take is queued and flushed by the epoll thread on EPOLLOUT; a peer that lets the queue grow past
-// kMaxQueued bytes is dropped.
+// kMaxQueued bytes is dropped. On Windows the server polls its sockets with WSAPoll instead (epoll_fd is -1 there):
+// it asks wants_write() for the sockets whose queue waits.
 class Connection {
 public:
 	static constexpr size_t kMaxQueued = size_t( 32 ) << 20;
 
-	Connection( int fd, int epoll_fd ) : fd_( fd ), epoll_fd_( epoll_fd ), last_activity( std::chrono::steady_clock::now() ) {}
+	Connection( socket_t fd, int epoll_fd ) : fd_( fd ), epoll_fd_( epoll_fd ), last_activity( std::chrono::steady_clock::now() ) {}
 	~Connection() { close_now(); }
 
 	bool closed() const { return closed_.load(); }
@@ -34,6 +44,8 @@ public:
 	bool write_all( const std::string& s ) { return write_all( s.data(), s.size() ); }
 	// Epoll thread: the socket became writable.
 	void on_writable();
+	// Something queued waits for the socket to take it (the poll loop's interest in writability)
+	bool wants_write();
 	// Close once everything queued has been sent / close right away.
 	void finish();
 	void close_now();
@@ -47,7 +59,7 @@ private:
 	void close_locked();
 	void set_epollout_locked( bool on );
 
-	int fd_;
+	socket_t fd_;
 	int epoll_fd_;
 	std::atomic<bool> closed_{ false };
 	std::mutex mtx_;
