@@ -1,9 +1,9 @@
 # Performance
 
 Serving speed, step latency and prefill for each model and weight format on the target machine, and how they were measured. The tables come
-from one session on 2026-12-09 (master c2d6384) for the checkpoints on the machine then. The configurations whose checkpoints are no longer
-on it are under [Earlier session](#earlier-session-2026-11-12-to-14) with their dates; that session's chat, GSM8K and MBPP sets were different
-ones, so compare its numbers on those sets only among themselves. Speed depends on the power cap and clocks, so rerun the whole set rather than
+from one session on 2026-12-10 for the checkpoints on the machine then, except Gemma 4 31B's rows, which are from 2026-12-09 (master c2d6384).
+The configurations whose checkpoints are no longer on it are under [Earlier session](#earlier-session-2026-11-12-to-14) with their dates; that
+session's chat, GSM8K and MBPP sets were different ones, so compare its numbers on those sets only among themselves. Speed depends on the power cap and clocks, so rerun the whole set rather than
 one table when either changes.
 
 ## Setup
@@ -16,6 +16,9 @@ one table when either changes.
   (27.44 GiB of them a GPU, 0.04 GiB of the arena left); DeepSeek-V4.1-Flash with `vram_reserve_mib=224` (26.10 GiB of expert codes a GPU);
   Qwen4-35B-A3B with `vram_reserve_mib=1536`
 * one request at a time (`max_slots=1`), `max_seq=32768`, greedy decoding, thinking off
+* `exact_rows` at its default (`auto`): a verify block's rows compute as single rows do where that costs little, so the speculative rows
+  below produce plain greedy decoding's text, but for Gemma 4 31B (its stock tile order's one-row GEMV) and the Vulkan build's verify blocks
+  of more than two rows ([CONFIG.md](CONFIG.md) lists what each level covers)
 * weights:
 
 | Model | Weights | Checkpoint |
@@ -62,7 +65,7 @@ through the streaming chat API with `temperature` 0 and `enable_thinking` false.
 * every configuration starts only when each GPU is at or below 55 C
 
 Step latency: `build/bench_decode` replays the graph-captured decode body on the real weights: one row (a plain token) and blocks of 2 to 16
-rows (`BENCH_VL=2,4,8,12,16`, what a speculative round verifies), the median of two runs.
+rows (`BENCH_VL=2,4,8,12,16`, what a speculative round verifies), the median of three runs.
 
 Prefill: the three cold requests of the agent replay (11-13K new tokens, nothing from the prefix cache), as the servers log them.
 
@@ -72,27 +75,27 @@ Decode tok/s, tokens per round in parentheses.
 
 | Model | Weights | Speculator | Agent replay | Chat | GSM8K | MBPP |
 |---|---|---|---|---|---|---|
-| Qwen3.8-27B | NVFP4 | DFlash2 | 183 (4.07) | 189 (3.28) | 368 (6.36) | 346 (6.04) |
-| Flash-Next | NVFP4 | MTP | 278 (4.38) | 259 (3.04) | 406 (5.93) | 375 (5.38) |
-| | NVFP4 | DFlash2 | 200 (3.59) | 234 (3.01) | 444 (5.81) | 415 (5.42) |
-| Qwen4-35B-A3B | NVFP4 | MTP | 249 (2.37) | 302 (2.09) | 375 (2.79) | 359 (2.66) |
-| | NVFP4 | DFlash2 | 279 (2.82) | 326 (2.58) | 680 (5.53) | 603 (4.89) |
-| | EXL3 5.06 bpw, Volta order | MTP | 162 (2.50) | 171 (2.14) | 214 (2.87) | 202 (2.67) |
-| | EXL3 5.06 bpw, Volta order | DFlash2 | 169 (2.94) | 172 (2.51) | 381 (5.67) | 336 (4.98) |
-| GLM-5.3-Flash | EXL3 3.05 bpw, Volta order | DFlash2 | 116 (4.00) | 95 (2.84) | 174 (5.28) | 173 (5.38) |
-| DeepSeek-V4.1-Flash | EXL3 1.68 bpw, Volta order | none | 59 | 61 | 62 | 62 |
-| | | DFly2 | 112 (3.36) | 89 (2.51) | 142 (4.43) | 135 (4.26) |
-| Gemma 4 31B | EXL3 4.0 bpw, stock order | DFlash | 72 (2.87) | 82 (2.87) | 163 (5.64) | 147 (5.16) |
+| Qwen3.8-27B | NVFP4 | DFlash2 | 197 (4.07) | 188 (3.28) | 368 (6.36) | 347 (6.04) |
+| Flash-Next | NVFP4 | MTP | 277 (4.49) | 250 (3.01) | 398 (5.94) | 357 (5.17) |
+| | NVFP4 | DFlash2 | 225 (3.69) | 233 (3.04) | 442 (5.85) | 414 (5.49) |
+| Qwen4-35B-A3B | NVFP4 | MTP | 280 (2.36) | 299 (2.12) | 368 (2.78) | 351 (2.65) |
+| | NVFP4 | DFlash2 | 284 (2.88) | 319 (2.54) | 676 (5.49) | 603 (4.89) |
+| | EXL3 5.06 bpw, Volta order | MTP | 171 (2.52) | 173 (2.11) | 219 (2.85) | 208 (2.70) |
+| | EXL3 5.06 bpw, Volta order | DFlash2 | 176 (2.96) | 178 (2.53) | 387 (5.66) | 345 (5.02) |
+| GLM-5.3-Flash | EXL3 3.05 bpw, Volta order | DFlash2 | 127 (4.02) | 99 (2.79) | 182 (5.15) | 192 (5.53) |
+| DeepSeek-V4.1-Flash | EXL3 1.68 bpw, Volta order | none | 57 | 59 | 60 | 59 |
+| | | DFly2 | 121 (3.45) | 93 (2.48) | 149 (4.41) | 139 (4.14) |
+| Gemma 4 31B (2026-12-09) | EXL3 4.0 bpw, stock order | DFlash | 72 (2.87) | 82 (2.87) | 163 (5.64) | 147 (5.16) |
 | Gemma 4 E4B | GGUF Q4_0, one GPU | none | 101 | 122 | 119 | 117 |
-| | | MTP | 164 (2.68) | 171 (2.06) | 268 (4.72) | 239 (4.04) |
-| | GGUF Q4_0, one GPU, Vulkan build | none | 101 | 112 | 112 | 111 |
-| | | MTP | 130 (2.55) | 129 (2.05) | 194 (4.73) | 177 (4.02) |
+| | | MTP | 165 (2.68) | 172 (2.07) | 268 (4.73) | 239 (4.04) |
+| | GGUF Q4_0, one GPU, Vulkan build | none | 101 | 111 | 111 | 111 |
+| | | MTP | 129 (2.55) | 129 (2.07) | 194 (4.73) | 178 (4.06) |
 
 * which speculator wins depends on the text: on Flash-Next, MTP is ahead on agent turns, which copy much of their input (file contents, tool
   arguments), and on chat; DFlash2 on math and code. On Qwen4-35B-A3B DFlash2 is ahead on every set: its MTP head writes 2.1 to 2.9 tokens a
   round.
-* Qwen4-35B-A3B's NVFP4 checkpoint serves 1.5 to 1.9 times as fast as its EXL3 one at about the same tokens per round: its verify blocks of
-  2 to 16 rows take 45-55% of the EXL3 checkpoint's time (step latency below).
+* Qwen4-35B-A3B's NVFP4 checkpoint serves 1.6 to 1.8 times as fast as its EXL3 one at about the same tokens per round: its verify blocks of
+  2 to 16 rows take 47-52% of the EXL3 checkpoint's time (step latency below).
 * Gemma 4 31B is the slowest per round of the dense models: its 8-row verify block takes 29.8 ms against the Qwen3.8-27B NVFP4's 13.2 (step
   latency below), and its first-generation drafter writes 2.87 tokens a round on agent turns and chat against 3.3-4.1 for the 27B's DFlash2
   (on GSM8K the two are close, 5.64 against 6.36). Two things make its verify blocks slow:
@@ -109,17 +112,21 @@ Decode tok/s, tokens per round in parentheses.
 
 | Model | Weights | 1 row | 2 | 4 | 8 | 12 | 16 |
 |---|---|---|---|---|---|---|---|
-| Qwen3.8-27B | NVFP4 | 10.9 | 11.3 | 11.8 | 13.2 | 17.1 | 19.2 |
-| Flash-Next | NVFP4, every dense group in NVFP4 | 6.9 | 7.6 | 8.7 | 10.6 | 13.6 | 14.7 |
-| Qwen4-35B-A3B | BF16 original (FP16 dense experts) | 7.6 | 7.7 | 8.7 | 10.2 | 12.6 | 13.1 |
-| | NVFP4, dense groups rounded to nearest | 4.6 | 5.1 | 5.6 | 6.3 | 8.5 | 9.2 |
-| | EXL3 5.06 bpw, Volta order | 10.1 | 11.2 | 12.0 | 14.1 | 16.4 | 17.4 |
-| GLM-5.3-Flash | EXL3 3.05 bpw, Volta order | 13.4 | 16.1 | 20.4 | 25.1 | 31.1 | 33.7 |
-| Gemma 4 31B | EXL3 4.0 bpw, stock order | 13.8 | 20.3 | 26.3 | 29.8 | 34.7 | 36.6 |
-| Gemma 4 E4B | GGUF Q4_0, one GPU | 7.9 | 8.6 | 10.9 | 15.9 | 17.1 | 18.0 |
+| Qwen3.8-27B | NVFP4 | 10.8 | 11.3 | 11.8 | 13.2 | 17.5 | 19.8 |
+| Flash-Next | NVFP4, every dense group in NVFP4 | 7.2 | 7.8 | 8.9 | 10.7 | 13.7 | 15.0 |
+| Qwen4-35B-A3B | BF16 original (FP16 dense experts) | 7.6 | 7.7 | 8.6 | 10.1 | 11.9 | 12.6 |
+| | NVFP4, dense groups rounded to nearest | 4.8 | 5.2 | 5.7 | 6.4 | 8.4 | 9.2 |
+| | EXL3 5.06 bpw, Volta order | 10.0 | 10.6 | 11.8 | 13.6 | 16.3 | 17.6 |
+| GLM-5.3-Flash | EXL3 3.05 bpw, Volta order | 13.7 | 16.4 | 18.7 | 23.1 | 30.4 | 33.7 |
+| DeepSeek-V4.1-Flash | EXL3 1.68 bpw, Volta order | 18.3 | 18.1 | 21.6 | 25.8 | 31.3 | 34.5 |
+| Gemma 4 31B (2026-12-09) | EXL3 4.0 bpw, stock order | 13.8 | 20.3 | 26.3 | 29.8 | 34.7 | 36.6 |
+| Gemma 4 E4B | GGUF Q4_0, one GPU | 7.9 | 8.5 | 10.9 | 15.7 | 17.1 | 18.0 |
 
 Flash-Next's one-row time includes the n-gram embedding lookups on the host, which vary from run to run by up to 2 ms; its run and
-Qwen4-35B-A3B's need `vram_reserve_mib=1536` for the verify graphs of up to 16 rows (and `max_image_tokens=0`).
+Qwen4-35B-A3B's need `vram_reserve_mib=1536` for the verify graphs of up to 16 rows (and `max_image_tokens=0`). DeepSeek-V4.1-Flash's one row
+includes its Engram lookups on the host: with the process's memory bound to node 0 (`numactl -m 0`, as for these runs and the servers) it takes
+18.3 ms, and up to 33 ms in a run where node 0's page cache ran short; unbound 17.0-17.1 ms. The runs read these host tables through the page cache, so a run straight after another model loads is slower by a few
+milliseconds; the median of three takes that out.
 
 ## Prefill
 
@@ -127,21 +134,21 @@ Cold prompts of 11-13K new tokens, tok/s:
 
 | Model | Weights | Speculator | Prefill |
 |---|---|---|---|
-| Qwen3.8-27B | NVFP4 | DFlash2 | 2400-2520 |
-| Flash-Next | NVFP4 | MTP | 4920-5010 |
-| | | DFlash2 | 5060-5370 |
-| Qwen4-35B-A3B | NVFP4 | MTP | 7110-7630 |
-| | | DFlash2 | 9210-10240 |
-| | EXL3 5.06 bpw, Volta order | MTP | 4470-5110 |
-| | | DFlash2 | 5540-6110 |
-| GLM-5.3-Flash | EXL3 3.05 bpw, Volta order | DFlash2 | 1370-1400 |
-| DeepSeek-V4.1-Flash | EXL3 1.68 bpw, Volta order | none | 1260-1300 |
-| | | DFly2 | 1250-1280 |
-| Gemma 4 31B | EXL3 4.0 bpw, stock order | DFlash | 1510-1830 |
-| Gemma 4 E4B | GGUF Q4_0, one GPU | none | 4960-6070 |
-| | | MTP | 6100-6290 |
-| | GGUF Q4_0, one GPU, Vulkan build | none | 5550-5950 |
-| | | MTP | 5440-5950 |
+| Qwen3.8-27B | NVFP4 | DFlash2 | 2660-2710 |
+| Flash-Next | NVFP4 | MTP | 4610-4990 |
+| | | DFlash2 | 4810-4990 |
+| Qwen4-35B-A3B | NVFP4 | MTP | 7910-8300 |
+| | | DFlash2 | 8690-9890 |
+| | EXL3 5.06 bpw, Volta order | MTP | 4280-5420 |
+| | | DFlash2 | 5590-6110 |
+| GLM-5.3-Flash | EXL3 3.05 bpw, Volta order | DFlash2 | 1410-1420 |
+| DeepSeek-V4.1-Flash | EXL3 1.68 bpw, Volta order | none | 1270-1310 |
+| | | DFly2 | 1270-1300 |
+| Gemma 4 31B (2026-12-09) | EXL3 4.0 bpw, stock order | DFlash | 1510-1830 |
+| Gemma 4 E4B | GGUF Q4_0, one GPU | none | 5020-6350 |
+| | | MTP | 6280-6460 |
+| | GGUF Q4_0, one GPU, Vulkan build | none | 5820-6070 |
+| | | MTP | 5770-6050 |
 
 An MTP speculator prefills its head over every prompt chunk (its own KV for the prompt): one more block for each token. On Qwen4-35B-A3B that
 block's routed experts are the checkpoint's stacked BF16 ones, run as dense FP16.

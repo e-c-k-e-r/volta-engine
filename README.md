@@ -57,13 +57,13 @@ Decode speed of one request through the streaming API on 4x V100-SXM2-32GB at 25
 
 | Model | Weights | Agent turns, tok/s | Math / code, tok/s |
 |---|---|---|---|
-| Qwen3.8-27B | NVFP4 | 183 (DFlash2) | 368 / 346 (DFlash2) |
-| Qwen3.8-Flash-Next | NVFP4 | 278 (MTP) | 444 / 415 (DFlash2) |
-| Qwen4-35B-A3B | NVFP4 | 279 (DFlash2) | 680 / 603 (DFlash2) |
-| GLM-5.3-Flash | EXL3 3.05 bpw, Volta order | 116 (DFlash2) | 174 / 173 (DFlash2) |
-| DeepSeek-V4.1-Flash | EXL3 1.68 bpw, Volta order | 112 (DFly2) | 142 / 135 (DFly2) |
+| Qwen3.8-27B | NVFP4 | 197 (DFlash2) | 368 / 347 (DFlash2) |
+| Qwen3.8-Flash-Next | NVFP4 | 277 (MTP) | 442 / 414 (DFlash2) |
+| Qwen4-35B-A3B | NVFP4 | 284 (DFlash2) | 676 / 603 (DFlash2) |
+| GLM-5.3-Flash | EXL3 3.05 bpw, Volta order | 127 (DFlash2) | 182 / 192 (DFlash2) |
+| DeepSeek-V4.1-Flash | EXL3 1.68 bpw, Volta order | 121 (DFly2) | 149 / 139 (DFly2) |
 | Gemma 4 31B | EXL3 4.0 bpw | 72 (DFlash) | 163 / 147 (DFlash) |
-| Gemma 4 E4B (one GPU) | GGUF Q4_0 | 164 (MTP) | 268 / 239 (MTP) |
+| Gemma 4 E4B (one GPU) | GGUF Q4_0 | 165 (MTP) | 268 / 239 (MTP) |
 
 Which speculator wins depends on the text: on Flash-Next the checkpoint's MTP head on agent turns, which copy much of their input, and the DFlash2 drafter on math and code; on Qwen4-35B-A3B the DFlash2 drafter on all of them. Step latency, prefill, the method, and an earlier session's configurations (EXL3 and GGUF builds of the Qwen models, both GLM tile orders, DeepSeek-V4.1-Flash's earlier checkpoints, MTP depths) are in [docs/PERFORMANCE.md](/docs/PERFORMANCE.md); perplexity per configuration and the EXL3 bit widths are in [docs/QUANTIZATION.md](/docs/QUANTIZATION.md).
 

@@ -178,9 +178,10 @@ int main( int argc, char** argv ) {
 			while ( d < plain.tokens.size() && d < spec.tokens.size() && plain.tokens[d] == spec.tokens[d] ) ++d;
 			bool same = plain.tokens == spec.tokens;
 			// a joint block's rows (up to 16) compute as single rows do under exact_rows=all, and under auto unless the dense trunk is FP16 (its
-			// 12-16-row projections then take the GEMM), so the rounds match plain decoding token for token; otherwise a near-tie flip passes
+			// 12-16-row projections then take the GEMM) or the model is DeepSeek-V4.1 or a Gemma 4 GGUF (their 9-16-row attention split and GGUF
+			// rows need all), so the rounds match plain decoding token for token; otherwise a near-tie flip passes
 			const int lvl = engine::runtime::exact_rows_level();
-			const bool joint_exact = lvl >= 2 || ( lvl == 1 && !engine::modules::LinearPlainGEMV::fp16_trunk );
+			const bool joint_exact = lvl >= 2 || ( lvl == 1 && !engine::modules::LinearPlainGEMV::fp16_trunk && !ds && !gemma );
 			if ( !same && d < spec.tokens.size() && !joint_exact ) same = one_ulp_tie( mc, jp[i], plain.tokens, d, spec.tokens[d], std::max( 0.25f, max_gap ) );
 			std::printf( "[%s] joint slot %zu (%zu tokens): %d rounds, accepted %d / %d, first difference at %zu of %zu\n", same ? "ok" : "FAIL", i, jp[i].size(), spec.rounds,
 				spec.accepted, spec.proposed, d, plain.tokens.size() );
