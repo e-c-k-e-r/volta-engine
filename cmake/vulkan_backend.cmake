@@ -386,9 +386,19 @@ if(ENGINE_BACKEND STREQUAL "VULKAN")
 	endif()
 	# The CUDA backend's FP16 tensor-core GEMM and NVFP4 linear kernels, a tensor-core prefill attention and the vision towers' attention as PTX
 	# for the launches through
-	# VK_NV_cuda_kernel_launch (NVIDIA GPUs without cooperative matrices: Volta; src/backend/vulkan/mod_cuda.cpp), where nvcc is found
-	find_program(ENGINE_NVCC nvcc HINTS /opt/cuda/bin /usr/local/cuda/bin ENV CUDA_PATH PATH_SUFFIXES bin)
-	if(ENGINE_NVCC)
+	# VK_NV_cuda_kernel_launch (NVIDIA GPUs without cooperative matrices: Volta; src/backend/vulkan/mod_cuda.cpp), where nvcc is found.
+	# On Windows nvcc compiles through MSVC's cl.exe, which a MinGW build does not have on its PATH: there ENGINE_VK_PTX is off unless asked
+	# for (from a shell that has cl.exe; the PTX is the same text as Linux's)
+	if(WIN32 AND NOT MSVC)
+		set(ENGINE_VK_PTX_DEFAULT OFF)
+	else()
+		set(ENGINE_VK_PTX_DEFAULT ON)
+	endif()
+	option(ENGINE_VK_PTX "Vulkan: build the CUDA-launch kernels' PTX with nvcc where it is found (NVIDIA GPUs without cooperative matrices)" ${ENGINE_VK_PTX_DEFAULT})
+	if(ENGINE_VK_PTX)
+		find_program(ENGINE_NVCC nvcc HINTS /opt/cuda/bin /usr/local/cuda/bin ENV CUDA_PATH PATH_SUFFIXES bin)
+	endif()
+	if(ENGINE_VK_PTX AND ENGINE_NVCC)
 		set(KDIR ${PROJECT_SOURCE_DIR}/src/kernels/cuda)
 		foreach(ptx "cuda_gemm|gemm/gemm_f16_vk.cu|gemm/gemm_f16_kernel.cuh" "cuda_nvfp4|nvfp4/nvfp4_vk.cu|nvfp4/nvfp4_linear_kernels.cuh;nvfp4/nvfp4_common.cuh;nvfp4/nvfp4_frag.h;mma_sm80.cuh;mma_frag.h"
 			"cuda_attn|attention/attn_prefill_vk.cu|mma_sm80.cuh;mma_frag.h;../../backend/cuda/modules/kv_quant.cuh"
@@ -406,6 +416,8 @@ if(ENGINE_BACKEND STREQUAL "VULKAN")
 				COMMENT "nvcc ${src} -> ptx")
 			list(APPEND VK_FLASH_SPV ${sout})
 		endforeach()
+	elseif(NOT ENGINE_VK_PTX)
+		message(STATUS "ENGINE_VK_PTX off: on NVIDIA GPUs without cooperative matrices the Vulkan GEMMs and NVFP4 linears stay on the shader cores")
 	else()
 		message(STATUS "nvcc not found: on NVIDIA GPUs without cooperative matrices the Vulkan GEMMs and NVFP4 linears stay on the shader cores")
 	endif()

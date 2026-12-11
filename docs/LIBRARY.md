@@ -67,6 +67,9 @@ On Windows:
 - Weights are mapped with `CreateFileMapping` / `MapViewOfFile` and read with positional `ReadFile`s, and threads pinned with
   `SetThreadAffinityMask` (the CPUs of one processor group, 64 at most), through `engine/core/platform.h`. Paths go to the C runtime as
   narrow strings, in the process's ANSI code page (which a host's manifest can make UTF-8).
+- The CUDA-launch kernels' PTX (NVIDIA GPUs without cooperative matrices) is not built: nvcc on Windows compiles through MSVC's `cl.exe`.
+  `-DENGINE_VK_PTX=ON` builds it from a shell that has `cl.exe` on the PATH (the PTX is the same as Linux's); without it those GPUs keep
+  the matmuls on the shader cores, and NVIDIA GPUs with cooperative matrices take those.
 - FFmpeg's libraries are taken where pkg-config finds them, as on Linux; without them (`-DENGINE_FFMPEG=OFF`) video files and audio other
   than WAV return an error, and the host's frames and samples work.
 - Several devices (`tp_size` > 1) sum in host memory: sharing semaphores between devices takes `VK_KHR_external_semaphore_fd`, which

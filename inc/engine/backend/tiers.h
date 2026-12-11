@@ -44,6 +44,15 @@ inline const TierEntry* tier_entries( int* count ) {
 
 } // namespace engine::backend
 
+// A shared stub of src/backend/stubs. The CPU build keeps them weak, so a definition of its own overrides one. The Vulkan configuration,
+// which also builds for Windows, defines them strongly and leaves out the ones it implements (#if !defined( ENGINE_BACKEND_VULKAN ) around
+// them): PE links resolve a weak definition in one object for a reference in another only with some binutils versions
+#if defined( ENGINE_BACKEND_VULKAN )
+	#define ENGINE_STUB
+#else
+	#define ENGINE_STUB __attribute__(( weak ))
+#endif
+
 // Body of a stub for an entry point this backend does not implement
 #define ENGINE_UNSUPPORTED( what ) \
 	ENGINE_ASSERT( false, ENGINE_BACKEND_NAME " backend: " what " is not implemented (CUDA/SM70 only or not yet ported)" )

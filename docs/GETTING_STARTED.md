@@ -71,8 +71,9 @@ They run the portable parts on reference kernels (GGUF projections on llama.cpp'
   that MoE reads its routes back on the host; resident GGUF experts stay on the device; with `tp` above 1 graphs are off anyway)
 * on NVIDIA GPUs whose Vulkan driver launches CUDA kernels (`VK_NV_cuda_kernel_launch`) but has no cooperative matrices (Volta), the Vulkan
   build runs its FP16 matmuls (GGUF prefill chunks among them, the weight dequantized in slices), its NVFP4 linears and its attention
-  (prefill chunks, and decode rows on quantized caches) on tensor-core CUDA kernels, built as PTX where nvcc is found at configure time (the driver loads it; no CUDA library is linked);
-  `--set vk_cuda_launch=false` keeps them on the shader cores
+  (prefill chunks, and decode rows on quantized caches) on tensor-core CUDA kernels, built as PTX where nvcc is found at configure time (the driver loads it; no CUDA library is linked;
+  `-DENGINE_VK_PTX=OFF` leaves it out, the default of MinGW builds on Windows, where nvcc would need MSVC's `cl.exe`); without the PTX, a
+  device with cooperative matrices as well takes the path below; `--set vk_cuda_launch=false` keeps them on the shader cores
 * on a device with cooperative matrices and no CUDA launches (RDNA3: `VK_KHR_cooperative_matrix`, a 16 x 16 x 16 FP16 shape), the FP16 matmuls (dense FP16,
   NVFP4 and trellis dequantize-then-matmul) run llama.cpp's cooperative-matrix `mul_mm`, and GGUF prefill chunks of every type run its quantized
   form (the weight dequantized in shared memory as the tiles load). `--set vk_coopmat=false` keeps all of it on the shader cores

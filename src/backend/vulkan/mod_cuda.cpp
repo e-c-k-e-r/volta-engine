@@ -7,6 +7,7 @@
 // Devices with cooperative matrices would take shaders of their own beside this (tensor_path); the others keep the shader-core kernels.
 #include "mod_common.h"
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <string>
 
@@ -16,8 +17,19 @@
 
 namespace engine::backend::impl {
 
+namespace {
+vk::CudaFunction* function( const char* name, const char* module = "cuda_gemm" );
+}
+
 TensorPath tensor_path() {
-	if ( vk::cuda_launch_available() ) return TensorPath::CudaLaunch;
+	// CUDA launches where the device takes them and the GEMM's PTX loads (a build without it, MinGW's or one without nvcc, has none: then
+	// the cooperative matrices where the device has them), checked once a device
+	static std::atomic<int> ptx[64] = {};   // 0 not checked, 1 loads, 2 does not
+	if ( vk::cuda_launch_available() ) {
+		std::atomic<int>& p = ptx[engine::backend::get_device() & 63];
+		if ( p.load() == 0 ) p.store( function( "vk_gemm_tn_64x64x64_h" ) != nullptr ? 1 : 2 );
+		if ( p.load() == 1 ) return TensorPath::CudaLaunch;
+	}
 	return vk::coopmat() ? TensorPath::Coopmat : TensorPath::None;
 }
 
@@ -36,7 +48,7 @@ constexpr TileCfg kTileCfg[4] = {
 constexpr double kSmRate = 70.0, kLone = 1.17, kShared = 1.56, kPartBandwidth = 700.0;
 constexpr size_t kSplitFloats = size_t( 16 ) << 20;
 
-vk::CudaFunction* function( const char* name, const char* module = "cuda_gemm" ) {
+vk::CudaFunction* function( const char* name, const char* module ) {
 	const char* dir = std::getenv( "ENGINE_SPV_DIR" );
 	const std::string path = std::string( dir ? dir : SLANG_SPV_DIR ) + "/" + module + ".ptx";
 	return vk::cuda_function( path.c_str(), name );
