@@ -9,7 +9,12 @@ FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 
 // invocations per superblock. with many columns, 8 invocations need too many
 // registers and spill, so use 16 to halve the per-invocation B working set
+// (volta-engine: MMV_TPB fixes it, so a column sums in the same order at every NUM_COLS)
+#ifdef MMV_TPB
+const uint TPB = MMV_TPB;
+#else
 const uint TPB = NUM_COLS <= 4 ? 8 : 16;
+#endif
 const uint NL  = 32 / TPB; // l steps per invocation
 
 void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {

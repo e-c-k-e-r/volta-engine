@@ -131,7 +131,10 @@ backend::vk::Pipeline* mmv_pipeline( GgmlType type, int m ) {
 	backend::vk::Pipeline* p = nullptr;
 	if ( backend::vk::bound_pipelines() ) {
 		const char* dir = std::getenv( "ENGINE_SPV_DIR" );
-		const std::string path = std::string( dir ? dir : SLANG_SPV_DIR ) + "/ggml_mmv_" + std::to_string( static_cast<int>( type ) ) + ".spv";
+		// IQ3_S above 4 rows: llama.cpp's shader takes 16 invocations a superblock there (8 up to 4 rows), a row's sum in another order; under
+		// exact_rows auto / all the build that keeps 8 (a verify block's rows as single rows)
+		const bool t8 = type == GgmlType::IQ3_S && m > 4 && vki::exact_level() >= 1;
+		const std::string path = std::string( dir ? dir : SLANG_SPV_DIR ) + "/ggml_mmv_" + std::to_string( static_cast<int>( type ) ) + ( t8 ? "_t8" : "" ) + ".spv";
 		const uint32_t spec[3] = { 32u, static_cast<uint32_t>( mmv_rows( type ) ), static_cast<uint32_t>( m ) };
 		p = backend::vk::pipeline_create_bound( path.c_str(), sizeof( MmvParams ), 5, spec, 3 );   // A, B, D and the two (unused) fusion inputs
 	}
@@ -431,12 +434,22 @@ void LinearGguf::forward( const pod::TensorView& x, const void* w, GgmlType type
 	ENGINE_ASSERT( gguf_linear_supported( type ), "LinearGguf::forward (Vulkan): unsupported block type" );
 	int m = 1;
 	for ( int d = 0; d < x.ndim - 1; ++d ) m *= x.shape[d];
-	// exact_rows=all: 9 to 16 rows as calls of up to 8 (the block mat-vec, whose rows compute as one row does)
-	if ( vki::split_rows( m, [&]( int r0, int rn ) {
+	auto rows = [&]( int r0, int rn ) {
 		const pod::TensorView xs = pod::make_tensor_2d( static_cast<char*>( x.data ) + static_cast<size_t>( r0 ) * k * pod::dtype_bytes( x.dtype ), x.dtype, rn, k );
 		pod::TensorView os = pod::make_tensor_2d( static_cast<char*>( out.data ) + static_cast<size_t>( r0 ) * n * pod::dtype_bytes( out.dtype ), out.dtype, rn, n );
 		forward( xs, w, type, n, k, os, stream, tiling );
-	} ) ) return;
+	};
+	// 9 to 16 rows of a type llama.cpp's mat-vec takes, on a device without CUDA launches: two calls of up to 8 on that mat-vec, 2 to 4 times
+	// faster than one pass of the integer GEMV below on the 7900 XTX (bench_gguf_shapes at the 27B's shapes, K-quants and IQ types), and every
+	// row computes as it does alone
+	if ( m > kMmvMaxRows && m <= 2 * kMmvMaxRows && vki::tensor_path() != vki::TensorPath::CudaLaunch && !block_type( type ) &&
+	     mmv_pipeline( type, kMmvMaxRows ) != nullptr ) {
+		rows( 0, kMmvMaxRows );
+		rows( kMmvMaxRows, m - kMmvMaxRows );
+		return;
+	}
+	// exact_rows=all: 9 to 16 rows as calls of up to 8 (the block mat-vec, whose rows compute as one row does)
+	if ( vki::split_rows( m, rows ) ) return;
 	GgufParams p{ vki::dp( w ), vki::dp( tables() ), vki::dp( x.data ), vki::dp( out.data ), row_bytes( type, k ), static_cast<int>( type ), m, k, n,
 		tiling.heads, tiling.dim };
 	ENGINE_ASSERT( k % 8 == 0 && ( tiling.heads == 0 || tiling.dim % 8 == 0 ) && reinterpret_cast<uintptr_t>( x.data ) % 16 == 0,

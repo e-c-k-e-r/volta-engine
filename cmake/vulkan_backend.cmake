@@ -252,6 +252,15 @@ if(ENGINE_BACKEND STREQUAL "VULKAN")
 				COMMENT "glslc ggml mul_mat_vec_id ${tname} -> spirv")
 			list(APPEND VK_FLASH_SPV ${sout})
 		endforeach()
+		# IQ3_S's mat-vec with 8 invocations a superblock at every row count (llama.cpp's takes 16 above 4 rows, which sums a row in another order):
+		# the rows of 5 to 8 under exact_rows auto / all
+		set(sout ${SLANG_OUT}/ggml_mmv_21_t8.spv)
+		add_custom_command(OUTPUT ${sout}
+			COMMAND ${GLSLC} -fshader-stage=compute --target-env=vulkan1.2 -O -DDATA_A_IQ3_S=1 -DMMV_TPB=8 -DB_TYPE=float16_t -DB_TYPEV2=f16vec2 -DB_TYPEV4=f16vec4
+				-DD_TYPE=float16_t -DFLOAT_TYPE=float -DFLOAT_TYPEV2=vec2 -DUSE_SUBGROUP_ADD_NO_SHMEM=1 ${GGML_VK_DIR}/mul_mat_vec_iq3_s.comp -o ${sout}
+			DEPENDS ${GGML_VK_DEPS}
+			COMMENT "glslc ggml mul_mat_vec iq3_s (8 invocations a superblock) -> spirv")
+		list(APPEND VK_FLASH_SPV ${sout})
 		# the block mat-vec (src/kernels/vulkan/gguf_mmv_block.comp, on llama.cpp's mat-vec headers): Q4_0, Q8_0 and Q8_0R (repacked) weights, q8_1 x4 activations
 		foreach(pair 2:q4_0:0 8:q8_0:0 1008:q8_0:1)
 			string(REPLACE ":" ";" pl ${pair})

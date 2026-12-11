@@ -3,6 +3,7 @@
 // For a = 0..7 accepted tokens, runs both on identical prompts and compares the logits of the next anchor row.
 //   pass: max |dlogit| <= 2 FP16 ULP of the row's largest logit on every case and the argmax agrees.
 #include "engine/runtime/test_driver.h"
+#include "engine/runtime/options.h"
 #include "engine/loader/tokenizer.h"
 #include <cstdlib>
 #include <cstring>
@@ -25,6 +26,10 @@ float ulp_of( float v ) {
 
 int main() {
 	setvbuf( stdout, nullptr, _IOLBF, 0 );
+	// The two state paths run the anchor row in blocks of different shapes: rows compute as single rows do (exact_rows=all, unless the
+	// environment says otherwise), so the logits differ only where the states do (ROCm's default keeps a slot's verify rows on its WMMA
+	// attention, which sums them in another order)
+	if ( std::getenv( "ENGINE_EXACT_ROWS" ) == nullptr ) engine::runtime::set_option( "exact_rows", "all" );
 	ModelCluster mc;
 	ClusterConfig cfg;
 	const bool glm = std::getenv( "SPEC_STATE_MODEL" ) && !std::strcmp( std::getenv( "SPEC_STATE_MODEL" ), "glm" );

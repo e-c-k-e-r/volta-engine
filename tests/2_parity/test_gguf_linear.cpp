@@ -103,7 +103,17 @@ int main( int argc, char** argv ) {
 		}
 		const pod::LinearWeight lw = pod::LinearWeight::make_gguf( w, static_cast<uint32_t>( held ), f.k, f.n );
 		double worst_gemv = 0.0, worst_tile = 0.0, worst_gemm = 0.0;
-		std::vector<half_t> one_row;   // the 1-row product, which the first row of 2 to 8 rows must equal bit for bit on CPU and Vulkan
+		// each row's 1-row product, which that row of 2 to 8 rows must equal bit for bit on CPU and Vulkan
+		std::vector<half_t> one_row( static_cast<size_t>( std::min( f.m, 16 ) ) * f.n );
+		for ( int r = 0; r < std::min( f.m, 16 ); ++r ) {
+			int xdims[2] = { 1, f.k }, odims[2] = { 1, f.n };
+			pod::TensorView x = core::arena_alloc_tensor( arena, pod::DType::FP16, xdims, 2 );
+			pod::TensorView out = core::arena_alloc_tensor( arena, pod::DType::FP16, odims, 2 );
+			backend::memcpy_sync( x.data, f.x.data() + static_cast<size_t>( r ) * f.k, static_cast<size_t>( f.k ) * sizeof( half_t ), backend::Copy::H2D );
+			modules::Linear::forward( x, lw, out );
+			backend::device_sync();
+			backend::memcpy_sync( one_row.data() + static_cast<size_t>( r ) * f.n, out.data, static_cast<size_t>( f.n ) * sizeof( half_t ), backend::Copy::D2H );
+		}
 		int row_mismatch = 0;
 		for ( int rows : { 1, 2, 3, 5, 8, 9, 13, 16, 20, 64 } ) {
 			if ( rows > f.m ) continue;
@@ -118,8 +128,7 @@ int main( int argc, char** argv ) {
 			std::vector<float> o( oh.size() );
 			for ( size_t i = 0; i < o.size(); ++i ) o[i] = backend::to_float( oh[i] );
 			const int gemv_rows = layout ? 16 : 8;   // the repacked layout's GEMV takes up to 16 rows (q8 activations)
-			if ( rows == 1 ) one_row = oh;
-			else if ( rows <= gemv_rows ) row_mismatch += std::memcmp( one_row.data(), oh.data(), one_row.size() * sizeof( half_t ) ) != 0;
+			if ( rows > 1 && rows <= gemv_rows ) row_mismatch += std::memcmp( one_row.data(), oh.data(), oh.size() * sizeof( half_t ) ) != 0;
 			if ( rows <= gemv_rows ) worst_gemv = std::max( worst_gemv, rel_rms( o, f.ref_q, rows, f.n ) );
 			else if ( rows <= 16 ) worst_tile = std::max( worst_tile, rel_rms( o, f.exact, rows, f.n ) );
 			else worst_gemm = std::max( worst_gemm, rel_rms( o, f.exact, rows, f.n ) );
@@ -154,7 +163,7 @@ int main( int argc, char** argv ) {
 #else
 		const bool rows_agree = layout == 0 || row_mismatch == 0;   // the repacked GEMV takes every row the same way at 1 to 16 rows
 #endif
-		if ( !rows_agree ) std::printf( "  %-8s row 0 of %d of the 2-8 row products differs from the 1-row product\n", modules::ggml_type_name( held ), row_mismatch );
+		if ( !rows_agree ) std::printf( "  %-8s %d of the 2-8 row products have a row unlike its 1-row product\n", modules::ggml_type_name( held ), row_mismatch );
 		// the repacked layout's kernels for wide weights (from 2048 rows; the fixtures' are narrow): the fixture's rows repeated 6 times against the
 		// repeated reference, 1 to 16 rows, every row the 1-row product's
 		double worst_wide = 0.0;

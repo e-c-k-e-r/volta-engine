@@ -1429,9 +1429,14 @@ void Attention::forward_prefill(
 		const int Gw = num_q_heads / num_kv_heads;
 		// Decode rows of distinct slots, or one row: the decode kernel reads each key once for the kv head's query heads. Rows of one slot
 		// (a verify block) stay on the WMMA kernel, which shares the K/V tiles across them. 32 splits for one row; rows of distinct slots
-		// split until about 384 blocks (attention test on a 7900 XTX)
-		if ( ( per_row || count == 1 ) && Gw <= AD_GMAX ) {
-			const int nsplit = count == 1 ? 32 : MIN( ATTN_MAX_CHUNKS, MAX( 8, ( 384 + num_kv_heads * count - 1 ) / ( num_kv_heads * count ) ) );
+		// split until about 384 blocks (attention test on a 7900 XTX). exact_rows: up to 16 decode rows of several slots (auto) and a slot's
+		// verify rows (all) on the decode kernel with one row's 32 splits, so each row sums its keys as it does alone. The rows of distinct
+		// slots cost nothing more (27B NVFP4, two slots: +0.7%); a verify block gives up the WMMA kernel's shared K / V reads (27B MTP at a
+		// 15K-token context 82.7 -> 76.2 tok/s, level at short ones)
+		static const int exact = engine::runtime::exact_rows_level();
+		const bool exact_rows = count <= 16 && key_hint == 0 && exact >= ( per_row ? 1 : 2 );
+		if ( ( per_row || count == 1 || exact_rows ) && Gw <= AD_GMAX ) {
+			const int nsplit = count == 1 || exact_rows ? 32 : MIN( ATTN_MAX_CHUNKS, MAX( 8, ( 384 + num_kv_heads * count - 1 ) / ( num_kv_heads * count ) ) );
 			ENGINE_ASSERT( static_cast<size_t>( count ) * num_q_heads * nsplit <= static_cast<size_t>( ATTN_MAX_ROW_HEADS ) * ATTN_MAX_CHUNKS, "Attention::forward_prefill: workspace" );
 			float* ws_d = attn_workspace_ptr();
 			#define LAUNCH_AD() attn_decode_rdna_kernel<KQ_, VQ_><<<dim3( num_kv_heads, count, nsplit ), 32 * AD_W, 0, stream>>>( q.ptr<const half>(), kv, \
