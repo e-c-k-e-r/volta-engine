@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <filesystem>
 #include <numeric>
 #include <string>
 
@@ -107,7 +108,9 @@ bool SparseHeadPolicy::save( const char* path ) const {
 	bool ok = std::fwrite( head, sizeof( head ), 1, f ) == 1 && std::fwrite( &evidence_, sizeof( evidence_ ), 1, f ) == 1 &&
 		std::fwrite( counts_.data(), sizeof( float ), counts_.size(), f ) == counts_.size();
 	ok = std::fclose( f ) == 0 && ok;
-	return ok && std::rename( tmp.c_str(), path ) == 0;
+	std::error_code ec;
+	if ( ok ) std::filesystem::rename( tmp, path, ec );   // over the previous file, on Windows too
+	return ok && !ec;
 }
 
 bool SparseHeadPolicy::save_due() {

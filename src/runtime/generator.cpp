@@ -3,6 +3,7 @@
 #include "engine/runtime/cand_log.h"
 #include "engine/runtime/target_spool.h"
 #include "engine/core/log.h"
+#include "engine/core/platform.h"
 #include "engine/runtime/options.h"
 #include <cctype>
 #include <climits>

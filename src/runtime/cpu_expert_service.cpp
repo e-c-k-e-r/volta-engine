@@ -2,6 +2,7 @@
 #include "engine/runtime/cpu_expert_service.h"
 #include "engine/backend/runtime.h"
 #include "engine/core/log.h"
+#include "engine/core/platform.h"
 #include "engine/kernels/cpu/cpu_util.h"
 #include <algorithm>
 #include <chrono>
@@ -9,11 +10,7 @@
 #include <sstream>
 #include <thread>
 #if defined( __linux__ )
-#include <sys/mman.h>
 #include <sys/syscall.h>
-#include <unistd.h>
-#include <pthread.h>
-#include <sched.h>
 #endif
 #if defined( __x86_64__ )
 #include <immintrin.h>
@@ -63,9 +60,7 @@ void Service::start( const std::vector<int>& cpus, int spin_us, const std::vecto
 		pool2_.reset( new kernels::cpu::Pool( static_cast<int>( cpus2.size() ), rest2, spin_us ) );
 		const int lead = cpus2[0];
 		th2_ = std::thread( [this, lead] {
-#if defined( __linux__ )
 			cpu_set_t cs; CPU_ZERO( &cs ); CPU_SET( lead, &cs ); pthread_setaffinity_np( pthread_self(), sizeof cs, &cs );
-#endif
 			loop2();
 		} );
 	}
@@ -75,11 +70,7 @@ void Service::start( const std::vector<int>& cpus, int spin_us, const std::vecto
 	pool_.reset( new kernels::cpu::Pool( n, rest, spin_us ) );
 	const int first = cpus.empty() ? -1 : cpus[0];
 	th_ = std::thread( [this, first] {
-#if defined( __linux__ )
 		if ( first >= 0 ) { cpu_set_t cs; CPU_ZERO( &cs ); CPU_SET( first, &cs ); pthread_setaffinity_np( pthread_self(), sizeof cs, &cs ); }
-#else
-		(void) first;
-#endif
 		loop();
 	} );
 	if ( pool2_ ) LOG_INFO( "[cpu-experts] service started: %d + %d threads pinned (two pools)\n", n, static_cast<int>( cpus2.size() ) );

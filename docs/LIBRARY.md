@@ -19,9 +19,60 @@ ninja -C build_vklib volta test_library
   `ENGINE_SPV_DIR` still makes the loader read a directory instead.
 - With propan2ol (the deps/propan2ol submodule, or an installed one) the library has speech, the same condition as volta_server; propan2ol's
   data is built in, so speech needs no files beyond the models. Without it `speak` returns an error.
-- The host builds with the same C++ standard library (std::string, std::vector and std::function cross the boundary). Linux only.
+- The host builds with the same C++ standard library (std::string, std::vector and std::function cross the boundary): GCC's libstdc++ on
+  Linux and on Windows.
 - A fresh checkout needs its submodules (`git submodule update --init`: deps/json, and deps/propan2ol for speech). slangc is looked for on the
   PATH, in /opt/shader-slang/bin, ~/.local/shader-slang/bin, ~/.local/opt/slang-*/bin and ~/.local/bin; `-DSLANGC=` names another.
+
+### Windows
+
+MinGW-w64 GCC builds `volta.dll` and its import library `libvolta.dll.a` (an MSVC host cannot use it: the API passes libstdc++ types). The
+library is built in the host's MSYS2 environment, MINGW64 for a MINGW64 host (GCC, libstdc++ and the C runtime are the environment's), and
+the host ships that environment's `libstdc++-6.dll`, `libgcc_s_seh-1.dll` and `libwinpthread-1.dll`; Vulkan is the loader's `vulkan-1.dll`.
+In a MINGW64 shell:
+
+```
+pacman -S --needed mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja mingw-w64-x86_64-vulkan-headers \
+	mingw-w64-x86_64-vulkan-loader mingw-w64-x86_64-shaderc
+cmake -S . -B build_vklib -G Ninja -DENGINE_BACKEND=VULKAN -DENGINE_LIBRARY=ON -DSLANGC=<slang>/bin/slangc.exe
+ninja -C build_vklib volta test_library
+```
+
+`slangc` is Slang's Windows release, the version the Linux builds use; `glslc` comes with shaderc. A Windows configuration is the library
+alone: other backends or `ENGINE_LIBRARY=OFF` are refused, and a plain `ninja` builds `volta` and `test_library` (the server, the tools and
+the other tests are POSIX programs).
+
+From Linux, with MinGW-w64's cross compiler (`x86_64-w64-mingw32-g++`) and the toolchain file `cmake/mingw-w64-x86_64.cmake`; `slangc` and
+`glslc` run on the build host (the SPIR-V is the same). The DLL takes the cross toolchain's C runtime and libstdc++ (UCRT where its
+MinGW-w64 is built for UCRT, as UCRT64 is), so a MINGW64 host loads one built in MINGW64. The MinGW sysroot has neither Vulkan's headers nor
+an import library for `vulkan-1.dll`: the headers come from a directory of links into the host's (not the whole of `/usr/include`, which
+would bring in glibc's), the import library from the core entry points `vulkan_core.h` declares:
+
+```
+mkdir -p build_mingw/vkinc
+ln -s /usr/include/vulkan /usr/include/vk_video build_mingw/vkinc/
+awk 'BEGIN { print "LIBRARY vulkan-1.dll"; print "EXPORTS" } /^#define VK_[A-Za-z0-9_]+ 1$/ { core = ( $2 ~ /^VK_VERSION_1_/ ) }
+	core && /VKAPI_CALL vk[A-Za-z0-9]+\(/ { match( $0, /vk[A-Za-z0-9]+\(/ ); print "\t" substr( $0, RSTART, RLENGTH - 1 ) }' \
+	/usr/include/vulkan/vulkan_core.h > build_mingw/vulkan-1.def
+x86_64-w64-mingw32-dlltool -d build_mingw/vulkan-1.def -l build_mingw/libvulkan-1.dll.a
+cmake -S . -B build_mingw -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64-x86_64.cmake -DENGINE_BACKEND=VULKAN -DENGINE_LIBRARY=ON \
+	-DENGINE_FFMPEG=OFF -DVulkan_INCLUDE_DIR=$PWD/build_mingw/vkinc -DVulkan_LIBRARY=$PWD/build_mingw/libvulkan-1.dll.a
+ninja -C build_mingw volta test_library
+```
+
+On Windows:
+
+- `VOLTA_API`'s dllexport is the export list (namespace `volta`); propan2ol's objects are built without the dllexport of its C API.
+- Weights are mapped with `CreateFileMapping` / `MapViewOfFile` and read with positional `ReadFile`s, and threads pinned with
+  `SetThreadAffinityMask` (the CPUs of one processor group, 64 at most), through `engine/core/platform.h`. Paths go to the C runtime as
+  narrow strings, in the process's ANSI code page (which a host's manifest can make UTF-8).
+- vall-e's text front-end classifies characters with propan2ol's tables of the C.UTF-8 classes, which Linux takes from glibc's locale.
+- FFmpeg's libraries are taken where pkg-config finds them, as on Linux; without them (`-DENGINE_FFMPEG=OFF`) video files and audio other
+  than WAV return an error, and the host's frames and samples work.
+- Several devices (`tp_size` > 1) sum in host memory: sharing semaphores between devices takes `VK_KHR_external_semaphore_fd`, which
+  Windows drivers do not offer.
+- `vision_cpu`'s threads are the CPUs `vision_cpus` names: the default, the cores of the last NUMA node, reads Linux's `/sys`, and without it
+  the encoder runs on the request's thread alone.
 
 ## The API
 

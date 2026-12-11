@@ -6,10 +6,7 @@
 #include "engine/backend/runtime.h"
 #include "engine/backend/numeric.h"
 #include "gguf_arch.h"
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#include "engine/core/platform.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -123,7 +120,7 @@ void untile_rows( std::vector<uint8_t>& data, size_t row_bytes, int first, const
 
 bool gguf_open( pod::SafeTensorsFile& st, const char* path, const pod::SafeTensorsFile* first ) {
 	st = pod::SafeTensorsFile{};
-	st.fd = ::open( path, O_RDONLY );
+	st.fd = ::open( path, O_RDONLY | O_BINARY );
 	if ( st.fd < 0 ) return false;
 	struct stat sb{};
 	if ( fstat( st.fd, &sb ) != 0 || sb.st_size < 32 ) { ::close( st.fd ); st.fd = -1; return false; }

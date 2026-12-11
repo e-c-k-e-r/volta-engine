@@ -461,7 +461,12 @@ int main( int argc, char** argv ) {
 	engine.reset();
 	if ( !context_file.empty() ) {
 		// the second process, once this one has let the device go
+#if defined( _WIN32 )
+		// cmd.exe: double quotes, and the whole line in one more pair, which it removes
+		const std::string cmd = std::string( "\"\"" ) + argv[0] + "\" \"" + argv[1] + "\" --context-check \"" + context_file + "\"\"";
+#else
 		const std::string cmd = std::string( "'" ) + argv[0] + "' '" + argv[1] + "' --context-check '" + context_file + "'";
+#endif
 		check( std::system( cmd.c_str() ) == 0, "a second process imports the context" );
 	}
 	std::printf( "%s (%d failures)\n", g_fail ? "FAIL" : "PASS", g_fail );

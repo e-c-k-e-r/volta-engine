@@ -4,9 +4,11 @@
 #include <nlohmann/json.hpp>
 
 #include <errno.h>
+#if !defined( _WIN32 )
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -15,6 +17,34 @@
 #include <thread>
 
 namespace engine::server {
+
+#if defined( _WIN32 )
+
+// Windows builds have no HTTP server (the library alone, which answers through its own responders): no Connection is ever made, these keep
+// the class whole for the code that answers through one
+void Connection::close_locked() {
+	closed_.store( true );
+	out_.clear();
+}
+
+void Connection::set_epollout_locked( bool on ) { epollout_ = on; }
+
+bool Connection::read_some( std::string& buf ) {
+	( void ) buf;
+	close_now();
+	return false;
+}
+
+bool Connection::write_all( const char* data, size_t len ) {
+	( void ) data;
+	( void ) len;
+	close_now();
+	return false;
+}
+
+void Connection::on_writable() {}
+
+#else
 
 void Connection::close_locked() {
 	if ( closed_.exchange( true ) ) return;
@@ -102,6 +132,8 @@ void Connection::on_writable() {
 		if ( want_close_ ) close_locked();
 	}
 }
+
+#endif
 
 size_t Connection::queued() {
 	std::lock_guard<std::mutex> lock( mtx_ );

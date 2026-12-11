@@ -2,6 +2,7 @@
 #include "engine/modules/loop.h"
 #include "engine/models/config_check.h"
 #include "engine/core/log.h"
+#include "engine/core/platform.h"
 #include "engine/runtime/options.h"
 #include "engine/backend/runtime.h"
 #include "engine/backend/numeric.h"
@@ -28,19 +29,14 @@
 #include <fstream>
 #include <numeric>
 #include <chrono>
-#include <sys/mman.h>
 #include <condition_variable>
 #include <atomic>
 #include <memory>
-#include <fcntl.h>
 #include <mutex>
 #include <set>
-#include <sched.h>
-#include <pthread.h>
 #if defined(__x86_64__)
 #include <immintrin.h>
 #endif
-#include <unistd.h>
 
 namespace engine::models {
 

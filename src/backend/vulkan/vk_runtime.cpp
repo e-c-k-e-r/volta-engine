@@ -7,6 +7,7 @@
 #define VK_ENABLE_BETA_EXTENSIONS
 #include <vulkan/vulkan.h>
 
+#include "engine/core/platform.h"
 #include "engine/runtime/options.h"
 #include <algorithm>
 #include <atomic>
@@ -1113,11 +1114,11 @@ void* host_alloc_pinned( size_t bytes, Pin mode ) {
 	const size_t align = vk::host_import_alignment();
 	if ( align == 0 ) return nullptr;
 	const size_t rounded = ( bytes + align - 1 ) / align * align;
-	void* host = std::aligned_alloc( align, rounded );
+	void* host = engine::core::alloc_aligned( align, rounded );
 	if ( host == nullptr ) return nullptr;
 	void* va = vk::import_host_memory( host, rounded );
 	if ( va == nullptr ) {
-		std::free( host );
+		engine::core::free_aligned( host );
 		return nullptr;
 	}
 	std::lock_guard<std::mutex> lk( g_imported_mu );
@@ -1150,7 +1151,7 @@ void host_free_pinned( void* p ) {
 	{ std::lock_guard<std::mutex> qlk( queue_mutex( cur() ) ); vkQueueWaitIdle( cur().queue ); }
 	if ( a.buffer != VK_NULL_HANDLE ) vkDestroyBuffer( cur().device, a.buffer, nullptr );
 	if ( a.memory != VK_NULL_HANDLE ) vkFreeMemory( cur().device, a.memory, nullptr );
-	std::free( host );
+	engine::core::free_aligned( host );
 }
 
 bool last_error_ok() { return true; }

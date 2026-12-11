@@ -4,6 +4,7 @@
 // buffer, and every rank writes the full result back. Eager execution only (the cluster turns graphs off for tp > 1 on this backend). All
 // ranks must call in lockstep, as with the NVLink ring.
 #include "engine/core/comm.h"
+#include "engine/core/platform.h"
 #include "engine/backend/tiers.h"
 #include <cstdio>
 #include "engine/backend/runtime.h"
@@ -11,7 +12,6 @@
 #include "engine/modules/norm.h"
 #include "engine/modules/gated_residual.h"
 #include "engine/modules/mhc.h"
-#include <pthread.h>
 #include <cstdlib>
 #include <cstring>
 
@@ -243,7 +243,7 @@ void init_4gpu_mesh( CollectiveRing rings[ENGINE_NUM_GPUS], void* staging_ptrs[E
 		if ( ok ) {
 			d.slot_bytes = ( kHostSlotBytes + align - 1 ) / align * align;
 			d.bytes = d.slot_bytes * ( 2 * static_cast<size_t>( ranks ) + 1 );   // two slots per rank, then the reduce-scatter's result
-			d.host = static_cast<uint8_t*>( std::aligned_alloc( align, d.bytes ) );
+			d.host = static_cast<uint8_t*>( engine::core::alloc_aligned( align, d.bytes ) );
 			ok = d.host != nullptr;
 		}
 		for ( int r = 0; r < ranks && ok; ++r ) {

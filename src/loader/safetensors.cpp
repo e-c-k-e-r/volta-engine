@@ -11,10 +11,7 @@
 #include "engine/backend/runtime.h"
 #include "engine/backend/numeric.h"
 #include "engine/quant/fp4_fp8.h"
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#include "engine/core/platform.h"
 #include <dirent.h>
 #include <cstring>
 #include <cstdlib>
@@ -339,7 +336,7 @@ static bool parse_header( pod::SafeTensorsFile& st ) {
 bool safetensors_open( pod::SafeTensorsFile& st, const char* filepath ) {
 	safetensors_close( st );
 
-	st.fd = ::open( filepath, O_RDONLY );
+	st.fd = ::open( filepath, O_RDONLY | O_BINARY );
 	if ( st.fd < 0 ) {
 		return false;
 	}
@@ -526,7 +523,7 @@ TileLayout exl3_tile_layout( const char* dir ) {
 	TileLayout out;
 	char path[1200];
 	std::snprintf( path, sizeof( path ), "%s/quantization_config.json", dir );
-	const int fd = ::open( path, O_RDONLY );
+	const int fd = ::open( path, O_RDONLY | O_BINARY );
 	if ( fd < 0 ) return out;
 	struct stat st;
 	if ( fstat( fd, &st ) != 0 || st.st_size <= 0 ) { ::close( fd ); return out; }
@@ -1390,7 +1387,7 @@ bool synth_trellis_shape( const char* dir, const char* base_name, std::array<int
 	if ( auto it = cache.find( key ); it != cache.end() ) { shape = it->second; return true; }
 	char path[1200];
 	std::snprintf( path, sizeof( path ), "%s/quantization_config.json", dir );
-	const int fd = ::open( path, O_RDONLY );
+	const int fd = ::open( path, O_RDONLY | O_BINARY );
 	if ( fd < 0 ) return false;
 	struct stat st;
 	if ( fstat( fd, &st ) != 0 || st.st_size <= 0 ) { ::close( fd ); return false; }

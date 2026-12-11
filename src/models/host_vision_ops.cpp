@@ -1,13 +1,12 @@
 // The operators of the host-CPU vision towers (see host_vision_ops.h)
 #include "host_vision_ops.h"
 #include "engine/core/log.h"
+#include "engine/core/platform.h"
 #include "engine/kernels/cpu/cpu_util.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <immintrin.h>
-#include <pthread.h>
-#include <sched.h>
 
 namespace engine::models::hv {
 

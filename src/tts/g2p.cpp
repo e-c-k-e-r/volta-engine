@@ -6,9 +6,19 @@
 #include "engine/core/log.h"
 #include <propan2ol/propan2ol.h>
 #include <clocale>
+#include <cstdint>
 #include <cwctype>
 #include <locale.h>
 #include <string_view>
+
+#if defined( _WIN32 )
+// propan2ol's tables of the C.UTF-8 classes (its src/chars.h)
+namespace propan2ol::chars {
+bool is_alnum( uint32_t c );
+bool is_upper( uint32_t c );
+bool is_lower( uint32_t c );
+} // namespace propan2ol::chars
+#endif
 
 namespace engine::tts {
 
@@ -48,23 +58,33 @@ std::string u32_to_utf8( const std::u32string& s ) {
 	return out;
 }
 
+#if defined( _WIN32 )
+// Windows has no C.UTF-8 locale (and its wint_t ends at the BMP): the same classes from propan2ol's tables
+bool cp_alnum( char32_t c ) { return propan2ol::chars::is_alnum( c ); }
+bool cp_upper( char32_t c ) { return propan2ol::chars::is_upper( c ); }
+bool cp_lower( char32_t c ) { return propan2ol::chars::is_lower( c ); }
+#else
 locale_t utf8_locale() {
 	static locale_t l = newlocale( LC_CTYPE_MASK, "C.UTF-8", static_cast<locale_t>( 0 ) );
 	return l;
 }
+bool cp_alnum( char32_t c ) { return iswalnum_l( static_cast<wint_t>( c ), utf8_locale() ); }
+bool cp_upper( char32_t c ) { return iswupper_l( static_cast<wint_t>( c ), utf8_locale() ); }
+bool cp_lower( char32_t c ) { return iswlower_l( static_cast<wint_t>( c ), utf8_locale() ); }
+#endif
 
 // Python's str.isspace() (what \s and strip() use)
 bool is_space( char32_t c ) {
 	return ( c >= 0x09 && c <= 0x0d ) || ( c >= 0x1c && c <= 0x20 ) || c == 0x85 || c == 0xa0 || c == 0x1680 || ( c >= 0x2000 && c <= 0x200a ) ||
 		c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000;
 }
-bool is_word( char32_t c ) { return c == U'_' || iswalnum_l( static_cast<wint_t>( c ), utf8_locale() ); }
-bool is_upper( char32_t c ) { return iswupper_l( static_cast<wint_t>( c ), utf8_locale() ); }
+bool is_word( char32_t c ) { return c == U'_' || cp_alnum( c ); }
+bool is_upper( char32_t c ) { return cp_upper( c ); }
 bool str_is_upper( const std::u32string& s ) {
 	// str.isupper(): at least one cased character and no lowercase ones (here a single character or none)
 	bool cased = false;
 	for ( char32_t c : s ) {
-		if ( iswlower_l( static_cast<wint_t>( c ), utf8_locale() ) ) { return false; }
+		if ( cp_lower( c ) ) { return false; }
 		cased |= is_upper( c );
 	}
 	return cased;

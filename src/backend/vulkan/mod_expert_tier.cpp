@@ -11,6 +11,7 @@
 #include "engine/runtime/options.h"
 #include <algorithm>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <numeric>
 
@@ -123,7 +124,8 @@ void ExpertTier::save_heat() {
 		for ( const Layer& l : layers ) f.write( reinterpret_cast<const char*>( l.total.data() ), static_cast<std::streamsize>( l.total.size() * sizeof( uint64_t ) ) );
 		if ( !f ) return;
 	}
-	std::rename( tmp.c_str(), heat_path.c_str() );
+	std::error_code ec;
+	std::filesystem::rename( tmp, heat_path, ec );   // over the previous file, on Windows too
 	heat_dirty = false;
 }
 

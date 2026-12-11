@@ -13,10 +13,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#include "engine/core/platform.h"
 
 namespace engine::loader {
 
@@ -48,7 +45,7 @@ NgramTable::~NgramTable() {
 }
 
 bool NgramTable::open( const std::string& path ) {
-	fd_ = ::open( path.c_str(), O_RDONLY );
+	fd_ = ::open( path.c_str(), O_RDONLY | O_BINARY );
 	if ( fd_ < 0 ) {
 		LOG_ERROR( "NgramTable: cannot open %s\n", path.c_str() );
 		return false;

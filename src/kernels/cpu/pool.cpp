@@ -1,13 +1,10 @@
 // Thread pool of the CPU kernels (see pool.h)
 #include "engine/kernels/cpu/pool.h"
+#include "engine/core/platform.h"
 #include <chrono>
 #if defined( __x86_64__ )
 #include <immintrin.h>
 #define CPUX_X86 1
-#endif
-#if defined( __linux__ )
-#include <sched.h>
-#include <pthread.h>
 #endif
 
 namespace engine::kernels::cpu {
@@ -24,12 +21,10 @@ Pool::~Pool() {
 }
 
 void Pool::worker( int tid ) {
-#if defined( __linux__ )
 	if ( static_cast<size_t>( tid - 1 ) < cpus_.size() ) {
 		cpu_set_t cs; CPU_ZERO( &cs ); CPU_SET( cpus_[tid - 1], &cs );
 		pthread_setaffinity_np( pthread_self(), sizeof cs, &cs );
 	}
-#endif
 	uint32_t seen = 0;
 	for ( ;; ) {
 		const auto t0 = std::chrono::steady_clock::now();

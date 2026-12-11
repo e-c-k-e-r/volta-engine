@@ -99,7 +99,7 @@ endif()
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3 -fno-exceptions -DNO_EXCEPTIONS -DJSON_NOEXCEPTION")
 
 # libvolta: the C++ API of inc/volta/volta.h as a shared library (built in the Vulkan configuration; cmake/vulkan_backend.cmake)
-option(ENGINE_LIBRARY "build libvolta.so (Vulkan configuration)" OFF)
+option(ENGINE_LIBRARY "build libvolta.so (volta.dll on Windows; Vulkan configuration)" OFF)
 
 # The CPU backend is the speed of the host's FP16 conversions and FMAs (the reference kernels convert every operand); the baseline x86-64 target has neither
 option(ENGINE_CPU_NATIVE "CPU backend: compile for the build host (-march=native)" ON)
@@ -205,6 +205,17 @@ set(ENGINE_HOST_SOURCES
 	${ENGINE_TUI_SOURCES}
 )
 
+# Windows (MinGW-w64 GCC, docs/LIBRARY.md): the Vulkan library alone. Its host sources leave out the HTTP server, the monitor and the dashboard
+# (sockets, /proc, the terminal) and add the Win32 side of engine/core/platform.h; file offsets are 64-bit
+if(WIN32)
+	if(NOT ENGINE_BACKEND STREQUAL "VULKAN" OR NOT ENGINE_LIBRARY)
+		message(FATAL_ERROR "Windows builds the library alone: -DENGINE_BACKEND=VULKAN -DENGINE_LIBRARY=ON")
+	endif()
+	list(REMOVE_ITEM ENGINE_HOST_SOURCES src/server/server.cpp src/server/monitor.cpp src/server/monitor_page.cpp src/server/system_stats.cpp ${ENGINE_TUI_SOURCES})
+	list(APPEND ENGINE_HOST_SOURCES src/core/platform_win32.cpp)
+	add_compile_definitions(_FILE_OFFSET_BITS=64)
+endif()
+
 # vall-e TTS: the model and codec (host code over engine/modules/tts.h, built with the CUDA, ROCm and Vulkan backends); the text front-end,
 # the pipeline and the server's speech endpoint with propan2ol (text to IPA, a port of espeak-ng's phonemizing; GPL-3.0-or-later, which the
 # AGPL-3.0 allows combining with): the deps/propan2ol submodule, else an installed one (its package config: CMAKE_PREFIX_PATH, or ~/.local);
@@ -213,6 +224,10 @@ set(ENGINE_TTS_SOURCES src/tts/tts_model.cpp src/tts/tts_backbone.cpp src/tts/tt
 if(EXISTS ${PROJECT_SOURCE_DIR}/deps/propan2ol/CMakeLists.txt)
 	add_subdirectory(${PROJECT_SOURCE_DIR}/deps/propan2ol ${PROJECT_BINARY_DIR}/propan2ol EXCLUDE_FROM_ALL)
 	set(propan2ol_FOUND ON)
+	if(WIN32)
+		# its objects go into volta.dll, which exports namespace volta alone: without its C API's dllexport
+		target_compile_options(propan2ol_objects PRIVATE -UPROPAN2OL_BUILD_SHARED)
+	endif()
 else()
 	find_package(propan2ol 0.1 CONFIG QUIET HINTS $ENV{HOME}/.local)
 endif()
@@ -1117,6 +1132,15 @@ if(NOT ENGINE_BACKEND STREQUAL "CPU")
 endif()
 include(${PROJECT_SOURCE_DIR}/cmake/ops_tests_linear.cmake OPTIONAL)
 include(${PROJECT_SOURCE_DIR}/cmake/ops_tests_attention.cmake OPTIONAL)
+# Windows: the library and test_library are what a plain build makes (the server, the tools and the other tests are POSIX programs)
+if(WIN32)
+	get_property(ENGINE_TARGETS DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+	foreach(t ${ENGINE_TARGETS})
+		if(NOT t STREQUAL "volta" AND NOT t STREQUAL "test_library")
+			set_target_properties(${t} PROPERTIES EXCLUDE_FROM_ALL ON)
+		endif()
+	endforeach()
+endif()
 # MiniMax-H3: parity tests, benches and the CLI (GPU configurations; on ROCm it builds but is not supported, see docs/ROCM.md)
 if(ENGINE_GPU)
 	set(H3_TOOLS
