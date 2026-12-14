@@ -279,7 +279,12 @@ void router_select_kernel(
 	int num_experts,
 	int top_k,
 	float routed_scaling_factor,
-	int k_slices
+	int k_slices,
+	const uint32_t* __restrict__ keep_mask,
+	int keep_stride,
+	uint32_t* __restrict__ keep_counts,
+	const int* __restrict__ keep_active,
+	int counts_stride
 ) {
 	__shared__ float s_raw[ROUTER_MAX_EXPERTS];
 	__shared__ __align__( 16 ) float c_val[16 * 16];
@@ -300,6 +305,8 @@ void router_select_kernel(
 		// steering: the slot's bias moves the expert in or out of the selection; the weights still come from the raw scores
 		if ( slot_bias != nullptr ) select_score += slot_bias[static_cast<size_t>( rows_desc->slot[m] ) * bias_stride + expert];
 		if ( expert_bias != nullptr ) select_score += expert_bias[expert];
+		// option keep: an expert outside the row's slot's set is never chosen
+		if ( keep_mask != nullptr && !( ( keep_mask[static_cast<size_t>( rows_desc->slot[m] ) * keep_stride + ( expert >> 5 )] >> ( expert & 31 ) ) & 1u ) ) select_score = -INFINITY;
 		s_raw[expert] = raw_score;
 	}
 	router_rank_select( select_score, valid, top_k, c_val, c_idx, s_sel, nullptr );
@@ -313,6 +320,10 @@ void router_select_kernel(
 	if ( lane < top_k ) {
 		topk_indices[lane] = ck;
 		topk_weights[lane] = __float2half_rn( sk * inv_sum );
+		if ( keep_counts != nullptr ) {   // option keep: a prompt row counts its routes
+			const int slot = rows_desc->slot[m];
+			if ( keep_active[slot] == 0 ) atomicAdd( keep_counts + static_cast<size_t>( slot ) * counts_stride + ck, 1u );
+		}
 	}
 }
 
@@ -608,7 +619,13 @@ void router_mma_sigmoid_kernel(
 	int num_experts,
 	int top_k,
 	int rows,
-	float routed_scaling_factor
+	float routed_scaling_factor,
+	const uint32_t* __restrict__ keep_mask,
+	int keep_stride,
+	uint32_t* __restrict__ keep_counts,
+	const int* __restrict__ keep_active,
+	int counts_stride,
+	int row0
 ) {
 	__shared__ float s_raw[8][32 * EPL];
 	if ( !router_mma_logits( x, router_weights, partials, done, hidden_size, num_experts, rows ) ) return;
@@ -622,6 +639,8 @@ void router_mma_sigmoid_kernel(
 		for ( int pt = 0; pt < PARTS; ++pt ) p[i][pt] = __ldcg( partials + ( static_cast<size_t>( pt ) * 8 + row ) * E + lane + 32 * i );
 	}
 	const float* sb = slot_bias != nullptr ? slot_bias + static_cast<size_t>( rows_desc->slot[row] ) * bias_stride : nullptr;
+	const int kslot = keep_mask != nullptr || keep_counts != nullptr ? rows_desc->slot[row0 + row] : 0;   // option keep: the row's slot's set
+	const uint32_t* km = keep_mask != nullptr ? keep_mask + static_cast<size_t>( kslot ) * keep_stride : nullptr;
 	unsigned long long key[EPL];
 	unsigned long long best = 0ull;
 	#pragma unroll
@@ -635,6 +654,7 @@ void router_mma_sigmoid_kernel(
 		if ( e_score_bias != nullptr ) sel += e_score_bias[ex];
 		if ( sb != nullptr ) sel += sb[ex];
 		if ( expert_bias != nullptr ) sel += expert_bias[ex];
+		if ( km != nullptr && !( ( km[i] >> lane ) & 1u ) ) sel = -INFINITY;
 		s_raw[row][ex] = raw;
 		key[i] = router_key( sel, ex );
 		best = key[i] > best ? key[i] : best;
@@ -649,6 +669,7 @@ void router_mma_sigmoid_kernel(
 	if ( lane < top_k ) {
 		topk_indices[row * top_k + lane] = chosen;
 		topk_weights[row * top_k + lane] = __float2half_rn( sk * inv_sum );
+		if ( keep_counts != nullptr && keep_active[kslot] == 0 ) atomicAdd( keep_counts + static_cast<size_t>( kslot ) * counts_stride + chosen, 1u );
 	}
 }
 
@@ -893,9 +914,16 @@ void MoERouter::route_topk(
 	const float* slot_bias,
 	const pod::BatchRows* d_rows,
 	int bias_stride,
-	const float* expert_bias
+	const float* expert_bias,
+	const uint32_t* keep_mask,
+	int keep_stride,
+	uint32_t* keep_counts,
+	const int* keep_active,
+	int counts_stride
 ) {
 	ENGINE_ASSERT( rows >= 1 && rows <= pod::MAX_ROWS, "MoERouter::route_topk: rows out of range" );
+	ENGINE_ASSERT( ( keep_mask == nullptr && keep_counts == nullptr ) || ( d_rows != nullptr && ( keep_mask == nullptr || keep_stride * 32 >= num_experts ) &&
+		( keep_counts == nullptr || keep_active != nullptr ) ), "MoERouter::route_topk: keep_mask / keep_counts need the rows' slots" );
 	ENGINE_ASSERT( slot_bias == nullptr || d_rows != nullptr, "MoERouter::route_topk: a slot bias needs the rows' slots" );
 	ENGINE_ASSERT( top_k <= 16 && num_experts <= ROUTER_MAX_EXPERTS && hidden_size % 128 == 0, "MoERouter::route_topk: top_k / num_experts / hidden_size out of range" );
 	ENGINE_ASSERT( hidden_size / 128 <= ROUTER_MAX_KSLICES, "MoERouter::route_topk: hidden_size exceeds the router k slices" );
@@ -909,7 +937,7 @@ void MoERouter::route_topk(
 			router_mma_sigmoid_kernel<8, 9><<<dim3( num_experts / 32, parts ), 256, 0, stream>>>( x.ptr<const half>() + static_cast<size_t>( r0 ) * hidden_size,
 				router_weights.ptr<const half>(), partials, done, e_score_bias.ptr<const float>(), slot_bias, d_rows, bias_stride, expert_bias,
 				d_topk_indices + static_cast<size_t>( r0 ) * top_k, d_topk_weights + static_cast<size_t>( r0 ) * top_k, hidden_size, num_experts, top_k, rn,
-				routed_scaling_factor );
+				routed_scaling_factor, keep_mask, keep_stride, keep_counts, keep_active, counts_stride, r0 );
 		}
 		return;
 	}
@@ -927,7 +955,12 @@ void MoERouter::route_topk(
 		num_experts,
 		top_k,
 		routed_scaling_factor,
-		k_slices
+		k_slices,
+		keep_mask,
+		keep_stride,
+		keep_counts,
+		keep_active,
+		counts_stride
 	);
 }
 

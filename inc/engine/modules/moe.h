@@ -107,7 +107,12 @@ struct MoERouter {
 		const float* slot_bias = nullptr,          // steering: per slot, added to the selection score of each expert (slot_bias[slot * bias_stride + expert])
 		const pod::BatchRows* d_rows = nullptr,    // the rows' slots (with slot_bias)
 		int bias_stride = 0,
-		const float* expert_bias = nullptr         // added to every row's selection score of each expert ([num_experts]; cache-aware routing)
+		const float* expert_bias = nullptr,        // added to every row's selection score of each expert ([num_experts]; cache-aware routing)
+		const uint32_t* keep_mask = nullptr,       // option keep, as route_softmax_topk's (the rows' slots from d_rows): a row selects only among its slot's
+		int keep_stride = 0,                       // experts, the weights its chosen experts' raw scores over their sum as without it; every route of a
+		uint32_t* keep_counts = nullptr,           // row whose slot's keep_active is 0 adds one to keep_counts[slot * counts_stride + expert]
+		const int* keep_active = nullptr,
+		int counts_stride = 0
 	);
 
 	// The NVFP4 experts' dispatch (nvfp4_disp_ints layout) of this rank's experts [min_expert, min_expert + num_local), built inside a softmax

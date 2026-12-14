@@ -4,6 +4,7 @@
 #include "engine/models/model.h"
 #include "engine/spec/dfly2.h"
 #include "engine/models/steer_host.h"
+#include "engine/models/keep_host.h"
 #include "engine/models/glm5_vision.h"
 #include "engine/runtime/kv_cache.h"
 #include "engine/core/tensor.h"
@@ -187,6 +188,7 @@ public:
 	bool expert_heat( std::vector<uint32_t>& out, int& layers, int& experts, bool reset = false ) override;
 	// expert_cache < 1: fold the routing counters into the experts' scores and move hot experts into the device tier
 	bool rebalance_experts( backend::stream_t stream = nullptr ) override;
+	void dump_route_rows( int layer, int m, backend::stream_t stream );   // debug route_rows
 	bool resident_mask( std::vector<uint8_t>& mask, int& layers, int& experts ) const override;
 	void set_resident_bias( const std::vector<uint8_t>& mask, float bias, backend::stream_t stream = nullptr ) override;
 	void draft_head_topk( int rows, backend::stream_t stream = nullptr ) override;
@@ -225,6 +227,9 @@ public:
 	bool has_mtp() const override { return mtp_on_; }
 	// Runtime steering (option steer): the edits act on the mean of the four residual streams and shift every stream by the change (ResidualSteer::apply_streams)
 	ENGINE_STEER_HOOKS( steer_ )
+	// Per-request expert pruning (option keep); with the expert tier, keep_select also makes the selected slots' experts resident
+	ENGINE_KEEP_HOOKS( keep_ )
+	void keep_select( int slot_id, backend::stream_t stream = nullptr ) override;
 	void mtp_step( const pod::BatchRows& rows, const int* tokens, int hidden_mode, int hist_row0, bool logits_last, backend::stream_t stream = nullptr ) override;
 	void mtp_save_hist( int src_row, int rows, int dst_row, backend::stream_t stream = nullptr ) override;
 	// DFly2 block drafter (speculator=dfly2): see model.h 5f
@@ -413,6 +418,7 @@ private:
 	void steer_layer( int L, int m, backend::stream_t stream );
 	void steer_penalize( pod::TensorView& logits, int row0, int n, backend::stream_t stream );   // the reflection-marker penalty on this rank's logit rows
 	SteerHost steer_;
+	KeepHost keep_;
 	pod::TensorView tap_tmp_;            // [MAX_ROWS, hidden] mean of the 4 residual streams at a tapped layer
 
 	pod::TensorView embed_rows_;    // [MAX_ROWS, hidden] embedded inputs

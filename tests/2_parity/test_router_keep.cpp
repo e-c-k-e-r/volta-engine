@@ -1,7 +1,8 @@
-// Per-request expert pruning in MoERouter::route_softmax_topk (option keep): a per-slot set of allowed experts and the route counts of the slots that
-// route on every expert. Decode-sized rows (the fused router) and a prefill-sized block (logits, then the select kernel): a full set selects and weighs
-// exactly as no set; a slot's rows choose only inside its set, with the weights the softmax over the chosen logits; the other slot's rows are
-// unchanged; only the rows of slots not yet selecting add to their slot's counts, one per route.
+// Per-request expert pruning in the routers (option keep): a per-slot set of allowed experts and the route counts of the slots that route on every
+// expert. The softmax router (the Qwen family, route_softmax_topk) and GLM's sigmoid router (route_topk), each on decode-sized rows (the fused
+// router) and a prefill-sized block (logits, then the select kernel): a full set selects and weighs exactly as no set; a slot's rows choose only
+// inside its set, the weights from the chosen experts' logits as without a set (softmax over them; GLM: raw sigmoid scores over their sum times 2.5);
+// the other slot's rows are unchanged; only the rows of slots not yet selecting add to their slot's counts, one per route.
 #include "engine/backend/runtime.h"
 #include "engine/backend/numeric.h"
 #include "engine/core/arena.h"
@@ -26,12 +27,14 @@ float rnd() { g_seed = g_seed * 1664525u + 1013904223u; return ( static_cast<flo
 int main() {
 	std::printf( "=== router keep sets (per-slot allowed experts, prompt route counts) ===\n" );
 	backend::set_device( 0 );
-	const int H = 2048, E = 256, K = 8, S = 2, W = E / 32;   // Qwen4-35B-A3B's router shape
+	const int K = 8, S = 2;
 	pod::MemoryArena arena{};
 	ENGINE_ASSERT( core::arena_create( arena, 0, size_t( 64 ) << 20 ), "arena" );
 	int fails = 0;
-	auto expect = [&]( bool c, const char* what, int m ) { std::printf( "  %3d rows: %-66s %s\n", m, what, c ? "PASS" : "FAIL" ); fails += c ? 0 : 1; };
-	for ( const int M : { 6, 40 } ) {   // 6: the fused decode router; 40: logits then the select kernel
+	auto expect = [&]( bool c, const char* what, int m, int glm ) { std::printf( "  %-7s %3d rows: %-66s %s\n", glm ? "GLM" : "softmax", m, what, c ? "PASS" : "FAIL" ); fails += c ? 0 : 1; };
+	for ( const int glm : { 0, 1 } )
+	for ( const int M : { 6, 12, 40 } ) {   // 6, 12: the fused decode router (12 in two launches); 40: logits then the select kernel
+		const int H = glm ? 4096 : 2048, E = glm ? 288 : 256, W = E / 32;   // GLM-5.3-Flash's router shape, Qwen4-35B-A3B's
 		std::vector<float> xv( static_cast<size_t>( M ) * H ), wv( static_cast<size_t>( E ) * H );
 		for ( float& v : xv ) v = rnd();
 		for ( float& v : wv ) v = rnd() * 0.1f;
@@ -40,6 +43,13 @@ int main() {
 		for ( size_t i = 0; i < wv.size(); ++i ) wh[i] = backend::from_float_half( wv[i] );
 		const int xd[2] = { M, H }, wd[2] = { H, E };   // router weights are [hidden][experts]
 		pod::TensorView x = core::arena_alloc_tensor( arena, pod::DType::FP16, xd, 2 ), w = core::arena_alloc_tensor( arena, pod::DType::FP16, wd, 2 );
+		const int bd[1] = { E };
+		pod::TensorView eb = core::arena_alloc_tensor( arena, pod::DType::FP32, bd, 1 );   // GLM's e_score_bias (selection only)
+		{
+			std::vector<float> ebv( E );
+			for ( float& v : ebv ) v = rnd() * 0.02f;
+			backend::memcpy_sync( eb.data, ebv.data(), ebv.size() * sizeof( float ), backend::Copy::H2D );
+		}
 		backend::memcpy_sync( x.data, xh.data(), xh.size() * sizeof( half_t ), backend::Copy::H2D );
 		backend::memcpy_sync( w.data, wh.data(), wh.size() * sizeof( half_t ), backend::Copy::H2D );
 		int* d_idx = static_cast<int*>( core::arena_alloc( arena, static_cast<size_t>( M ) * K * sizeof( int ) ) );
@@ -62,8 +72,12 @@ int main() {
 				backend::memcpy_sync( d_active, active->data(), active->size() * sizeof( int ), backend::Copy::H2D );
 				backend::memset_sync( d_counts, 0, counts.size() * sizeof( uint32_t ) );
 			}
-			modules::MoERouter::route_softmax_topk( x, w, d_idx, d_w, H, E, K, nullptr, M, nullptr, false, mask ? d_mask : nullptr, mask || active ? d_rows : nullptr, W,
-				active ? d_counts : nullptr, active ? d_active : nullptr, E );
+			if ( glm )
+				modules::MoERouter::route_topk( x, w, eb, d_idx, d_w, H, E, K, 2.5f, nullptr, M, nullptr, mask || active ? d_rows : nullptr, 0, nullptr,
+					mask ? d_mask : nullptr, W, active ? d_counts : nullptr, active ? d_active : nullptr, E );
+			else
+				modules::MoERouter::route_softmax_topk( x, w, d_idx, d_w, H, E, K, nullptr, M, nullptr, false, mask ? d_mask : nullptr, mask || active ? d_rows : nullptr, W,
+					active ? d_counts : nullptr, active ? d_active : nullptr, E );
 			backend::device_sync();
 			std::vector<half_t> hw( idx.size() );
 			backend::memcpy_sync( idx.data(), d_idx, idx.size() * sizeof( int ), backend::Copy::D2H );
@@ -76,7 +90,7 @@ int main() {
 		const std::vector<float> w0 = wt;
 		std::vector<uint32_t> all( static_cast<size_t>( S ) * W, ~0u );
 		run( &all, nullptr );
-		expect( idx == i0 && wt == w0, "a full set selects and weighs exactly as no set", M );
+		expect( idx == i0 && wt == w0, "a full set selects and weighs exactly as no set", M, glm );
 
 		// slot 0 keeps the odd experts plus none of row 0's first choice; slot 1 keeps every expert
 		std::vector<uint32_t> mask( all );
@@ -96,19 +110,24 @@ int main() {
 				lg[k] = l;
 				mx = std::max( mx, l );
 			}
+			if ( glm ) {   // raw sigmoid scores of the chosen over their sum, times 2.5
+				for ( int k = 0; k < K; ++k ) sum += 1.0 / ( 1.0 + std::exp( -lg[k] ) );
+				for ( int k = 0; k < K; ++k ) weights_ok = weights_ok && std::fabs( wt[static_cast<size_t>( r ) * K + k] - 2.5 / ( 1.0 + std::exp( -lg[k] ) ) / sum ) < 4e-3;
+				continue;
+			}
 			for ( int k = 0; k < K; ++k ) sum += std::exp( lg[k] - mx );
 			for ( int k = 0; k < K; ++k ) weights_ok = weights_ok && std::fabs( wt[static_cast<size_t>( r ) * K + k] - std::exp( lg[k] - mx ) / sum ) < 2e-3;
 		}
-		expect( inside, "slot 0's rows choose only inside its set", M );
-		expect( slot1_same, "slot 1's rows (full set) select and weigh as before", M );
-		expect( weights_ok, "weights are the softmax over the chosen experts' logits", M );
+		expect( inside, "slot 0's rows choose only inside its set", M, glm );
+		expect( slot1_same, "slot 1's rows (full set) select and weigh as before", M, glm );
+		expect( weights_ok, glm ? "weights are the chosen raw scores over their sum, times 2.5" : "weights are the softmax over the chosen experts' logits", M, glm );
 
 		// counts: slot 0 selecting (active), slot 1 routing on every expert (its routes counted, one per route)
 		const std::vector<int> active = { 1, 0 };
 		run( &mask, &active );
 		std::vector<uint32_t> want( static_cast<size_t>( S ) * E, 0 );
 		for ( int r = 1; r < M; r += 2 ) for ( int k = 0; k < K; ++k ) ++want[E + idx[static_cast<size_t>( r ) * K + k]];
-		expect( counts == want, "only the rows of a slot not yet selecting count their routes", M );
+		expect( counts == want, "only the rows of a slot not yet selecting count their routes", M, glm );
 	}
 	std::printf( "%s\n", fails ? "[-] router keep sets FAIL" : "[+] router keep sets PASS" );
 	return fails ? 1 : 0;

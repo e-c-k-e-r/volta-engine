@@ -38,10 +38,11 @@ def read_routes(path, n_sessions):
         off += 2 * m * K
         recs.append((int(layer), int(m), int(pos), int(K), ids, w))
     L = max(r[0] for r in recs) + 1
+    L0 = min(r[0] for r in recs)   # the first MoE layer (a model's dense layers record nothing)
     K = recs[0][3]
     sessions, cur = [], None
     for layer, m, pos, k, ids, w in recs:
-        if layer == 0 and pos == 0:
+        if layer == L0 and pos == 0:
             cur = []
             sessions.append(cur)
         cur.append((layer, pos, ids, w))
@@ -71,9 +72,11 @@ def samples(dumps, E):
                     continue
                 r = np.zeros((L, E), np.float32)
                 s = np.zeros((L, E), np.float32)
-                for l in range(L):
-                    r[l] = np.bincount(I[l, :a].ravel().astype(np.int64), minlength=E)[:E] / (K * a)
-                    s[l] = np.bincount(I[l, d0:d1].ravel().astype(np.int64), weights=W[l, d0:d1].ravel(), minlength=E)[:E]
+                for l in range(L):   # (layers without routes, a model's dense layers: all zero)
+                    ip = I[l, :a].ravel().astype(np.int64)
+                    idd, wd = I[l, d0:d1].ravel().astype(np.int64), W[l, d0:d1].ravel()
+                    r[l] = np.bincount(ip[ip >= 0], minlength=E)[:E] / (K * a)
+                    s[l] = np.bincount(idd[idd >= 0], weights=wd[idd >= 0], minlength=E)[:E]
                     s[l] /= max(s[l].sum(), 1e-12)
                 out.append((si % 10 == 0, a, r, s, I[:, d0:d1].astype(np.int64) if si % 10 == 0 else None, os.path.basename(path).split('.')[0]))
     return out, L, K
@@ -84,11 +87,13 @@ def topn(scores, n):
 
 
 def coverage(kept, s, picks, E):
-    """Mass and pick shares inside kept ([L, N]) of one sample, averaged over layers."""
+    """Mass and pick shares inside kept ([L, N]) of one sample, averaged over the layers that route."""
+    routed = s.sum(1) > 0
     mask = np.zeros((kept.shape[0], E), bool)
     np.put_along_axis(mask, kept, True, axis=1)
-    mass = (s * mask).sum(1).mean()
-    inside = np.take_along_axis(mask, picks.reshape(picks.shape[0], -1), axis=1)
+    mass = (s * mask).sum(1)[routed].mean()
+    p = picks.reshape(picks.shape[0], -1)
+    inside = np.take_along_axis(mask, np.maximum(p, 0), axis=1)[routed]
     return mass, inside.mean()
 
 
@@ -113,22 +118,23 @@ def main():
         return np.linalg.solve(G + lam * np.trace(G) / E * np.eye(E), Rl.T @ Sl)
     n = R.shape[1]
     va = np.arange(n) % 5 == 0
+    LR = [l for l in range(L) if R[l].sum() > 0]   # the layers that route (not a model's dense layers)
     sp = [float(x) for x in a.sparsity.split(',')]
     N0 = int(round(E * (1 - sp[0])))
     best = None
     for lam in [float(x) for x in a.lam.split(',')]:
         m = 0.0
-        for l in range(L):
+        for l in LR:
             T = fit(R[l, ~va], S[l, ~va], lam)
             pred = R[l, va] @ T
             kept = topn(pred, N0)
             sv = np.stack([tr[i][3][l] for i in np.nonzero(va)[0]])
-            m += np.take_along_axis(sv, kept, 1).sum(1).mean() / L
+            m += np.take_along_axis(sv, kept, 1).sum(1).mean() / len(LR)
         print(f'  lambda {lam:g}: validation mass at sparsity {sp[0]} {m:.4f}')
         if best is None or m > best[1]:
             best = (lam, m)
     lam = best[0]
-    T = np.stack([fit(R[l], S[l], lam) for l in range(L)])   # [L, E, E]
+    T = np.stack([fit(R[l], S[l], lam) if l in LR else np.zeros((E, E)) for l in range(L)])   # [L, E, E] (dense layers: zero)
     static = np.stack([np.stack([d[3][l] for d in tr]).mean(0) for l in range(L)])
     if a.out:
         # the engine's predictor file (option keep): int32 magic 'KEEP', version 1, layers, experts, then float32 [layers][experts][experts]
@@ -169,7 +175,7 @@ def main():
             i, j = rng.choice(len(ho), 2, replace=False)
             mi = np.zeros((L, E), bool); np.put_along_axis(mi, keeps[i], True, 1)
             np.put_along_axis(mi, keeps[j], True, 1)
-            u.append(mi.sum(1).mean() / E)
+            u.append(mi[LR].sum(1).mean() / E)
         print(f'  union of two held-out requests\' kept sets: {np.mean(u):.3f} of the experts (min {np.min(u):.3f}, max {np.max(u):.3f})')
 
 

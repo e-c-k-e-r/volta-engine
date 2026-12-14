@@ -180,7 +180,8 @@ int main( int argc, char** argv ) {
 			}
 			if ( skip_override > 0 ) skip = static_cast<size_t>( skip_override );
 			const int V = mc.metadata().vocab_size;
-			const int score_rows = flash ? chunk : pod::MAX_BATCH;   // (Flash-Next gathers the logits of any chunk)
+			// (Flash-Next gathers the logits of any chunk; GLM and DeepSeek those of a chunk with glm_logit_rows >= chunk)
+			const int score_rows = flash || ( layered && engine::runtime::options().glm_logit_rows >= chunk ) ? chunk : pod::MAX_BATCH;
 			std::vector<backend::half_t> logits( static_cast<size_t>( score_rows ) * V );
 			double total = 0.0;
 			long n = 0;

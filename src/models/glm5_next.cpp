@@ -4,6 +4,7 @@
 #include "engine/core/log.h"
 #include "engine/runtime/options.h"
 #include "engine/modules/hessian.h"
+#include <chrono>
 #include <memory>
 #include "engine/backend/runtime.h"
 #include "engine/backend/numeric.h"
@@ -218,6 +219,8 @@ bool Glm5NextPipeline::init(
 	d_token_ids_ = static_cast<int*>( engine::core::arena_alloc( arena, R * sizeof( int ) ) );
 	d_rows_ = static_cast<pod::BatchRows*>( engine::core::arena_alloc( arena, sizeof( pod::BatchRows ) ) );
 	steer_.init( arena, config_.hidden_size, config_.num_layers, S, rank_, R, config_.num_experts );
+	// option keep: with the expert tier (expert-parallel, rank r's experts contiguous) every rank keeps an equal share
+	keep_.init( arena, config_.num_layers, config_.num_experts, config_.top_k, S, rank_, engine::modules::ExpertTier::resident_fraction() < 1.0 ? config_.tp_size : 1 );
 	int h_shape[2] = { R, config_.hidden_size };
 	hidden_states_ = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, h_shape, 2 );
 	norm_hidden_ = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, h_shape, 2 );
@@ -591,8 +594,54 @@ bool Glm5NextPipeline::init( int device_id, pod::MemoryArena& arena, engine::com
 	return init( config, device_id, arena, ring );
 }
 
+// Option keep: the slot decodes in its predicted set from now on; with the expert tier, every MoE layer's slots then hold the selected slots' experts
+// (equal shares of the ranks' experts, so a rank's part fits its slots when expert_cache covers 1 - keep_sparsity)
+void Glm5NextPipeline::keep_select( int slot_id, backend::stream_t stream ) {
+	if ( !keep_.on() ) return;
+	backend::set_device( rank_ );
+	keep_.select( slot_id, stream );
+	if ( !tier_.active() ) {
+		if ( runtime::options().expert_log && rank_ == 0 ) LOG_INFO( "[keep rank 0] slot %d: set %016llx\n", slot_id, static_cast<unsigned long long>( keep_.set_hash( slot_id ) ) );
+		return;
+	}
+	const auto t0 = std::chrono::steady_clock::now();
+	std::vector<uint8_t> want;
+	int moved = 0, cold = 0;   // cold: wanted experts the slots could not hold
+	for ( int L = 0; L < config_.num_layers; ++L ) {
+		const int tl = layers_[L].tier_layer;
+		if ( tl < 0 ) continue;
+		keep_.wanted( L, rank_ * tier_.experts, tier_.experts, want );
+		moved += tier_.make_resident( tl, want, stream );
+		for ( int e = 0; e < tier_.experts; ++e ) cold += want[e] && tier_.layers[tl].slot_of[e] < 0 ? 1 : 0;
+	}
+	if ( runtime::options().expert_log )
+		LOG_INFO( "[keep rank %d] slot %d: set %016llx, %d experts moved in, %d wanted left cold, %.1f ms\n", rank_, slot_id, static_cast<unsigned long long>( keep_.set_hash( slot_id ) ),
+			moved, cold, std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - t0 ).count() );
+}
+
+// Debug (route_rows): {layer, rows, first position, K}, the rows' expert ids (int16) and routing weights (FP16), every forward of the MoE layers
+void Glm5NextPipeline::dump_route_rows( int layer, int m, backend::stream_t stream ) {
+	static const std::string& path = runtime::options().route_rows;
+	if ( path.empty() || rank_ != 0 ) return;
+	const int K = config_.top_k;
+	std::vector<int> ids( static_cast<size_t>( m ) * K );
+	std::vector<backend::half_t> w( ids.size() );
+	backend::stream_sync( stream );
+	backend::memcpy_async( ids.data(), state_.d_topk_indices, ids.size() * sizeof( int ), backend::Copy::D2H, stream );
+	backend::memcpy_async( w.data(), state_.d_topk_weights, w.size() * sizeof( backend::half_t ), backend::Copy::D2H, stream );
+	backend::stream_sync( stream );
+	std::vector<int16_t> ids16( ids.begin(), ids.end() );
+	if ( FILE* f = std::fopen( path.c_str(), "ab" ) ) {
+		const int hdr[4] = { layer, m, key_hint_ - m, K };
+		std::fwrite( hdr, sizeof( int ), 4, f );
+		std::fwrite( ids16.data(), sizeof( int16_t ), ids16.size(), f );
+		std::fwrite( w.data(), sizeof( backend::half_t ), w.size(), f );
+		std::fclose( f );
+	}
+}
+
 bool Glm5NextPipeline::rebalance_experts( backend::stream_t stream ) {
-	if ( !tier_.active() ) return false;
+	if ( !tier_.active() || keep_.on() ) return false;   // (keep: the selected sets decide the residency)
 	backend::set_device( rank_ );
 	tier_.reset_window();
 	int moved = 0;
@@ -871,6 +920,10 @@ void Glm5NextPipeline::reset_state( int slot_id ) {
 	const size_t slot_conv = state_.slot_conv_floats;
 	backend::memset_sync( state_.kda_states + slot_id * slot_kda, 0, slot_kda * sizeof( float ) );
 	backend::memset_sync( state_.conv_history + slot_id * slot_conv, 0, slot_conv * sizeof( float ) );
+	if ( keep_.on() ) {
+		keep_.reset( slot_id, nullptr );
+		backend::stream_sync( nullptr );
+	}
 }
 
 void Glm5NextPipeline::checkpoint_state( int slot_id, backend::stream_t stream ) {
@@ -2451,8 +2504,10 @@ void Glm5NextPipeline::layer_body( int layer, Glm5NextLayerWeights& lw, int m, b
 					norm_hidden_, lw.router_weights, lw.e_score_bias,
 					state_.d_topk_indices, state_.d_topk_weights,
 					H, config_.num_experts, config_.top_k, 2.5f, stream, m, steer_.route_bias( layer ), d_rows_, steer_.route_stride(),
-					resident_bias_ != nullptr && lw.tier_layer >= 0 ? resident_bias_ + static_cast<size_t>( lw.tier_layer ) * config_.num_experts : nullptr
+					resident_bias_ != nullptr && lw.tier_layer >= 0 ? resident_bias_ + static_cast<size_t>( lw.tier_layer ) * config_.num_experts : nullptr,
+					keep_.mask( layer ), keep_.mask_stride(), keep_.counts( layer ), keep_.active(), keep_.counts_stride()
 				);
+				dump_route_rows( layer, m, stream );
 				static const std::string& dump_path = runtime::options().route_dump;
 				if ( !dump_path.empty() && rank_ == 0 && m > pod::MAX_BATCH && hess_on_ ) {
 					// Debug (route_dump): {layer, rows, first position, K}, the rows' expert ids (int32), the router's input rows (FP16); the
@@ -3203,7 +3258,7 @@ void Glm5NextPipeline::destroy() {
 }
 
 // -- Sequence snapshots (prefix cache), absorbed-MLA + DSA configuration only. Host layout: [KDA states][conv history]
-// [DSA planes][tap rows][per MLA layer: latent rows, then pooled index keys for positions [from, tokens)]. The plane is a
+// [DSA planes][option keep's route counts][tap rows][per MLA layer: latent rows, then pooled index keys for positions [from, tokens)]. The plane is a
 // small ring of recent per-token index rows (the whole slot is stored; it is part of the state, not of the segment).
 size_t Glm5NextPipeline::tap_snapshot_bytes( int tokens ) const {
 	if ( !snap_taps_ ) return 0;
@@ -3219,7 +3274,7 @@ size_t Glm5NextPipeline::seq_state_bytes( int from, int tokens, bool with_taps )
 	const size_t latent = static_cast<size_t>( mla_slots_ ) * ( latent_data_bytes( lat_elems ) + latent_scale_bytes( lat_elems ) );
 	const size_t pool_rows = static_cast<size_t>( ( tokens + pool - 1 ) / pool - from / pool );
 	const size_t pools = static_cast<size_t>( mla_slots_ ) * pool_rows * engine::modules::DSA::DIM * sizeof( backend::half_t );
-	return recurrent + planes + ( with_taps ? tap_snapshot_bytes( tokens ) : 0 ) + latent + pools + 256;
+	return recurrent + planes + keep_.counts_bytes() + ( with_taps ? tap_snapshot_bytes( tokens ) : 0 ) + latent + pools + 256;
 }
 
 void Glm5NextPipeline::copy_seq_rows( int slot_id, int from, int tokens, char* host, bool to_host, backend::stream_t stream ) {
@@ -3286,6 +3341,8 @@ bool Glm5NextPipeline::save_seq_state( int slot_id, int from, int tokens, bool w
 	backend::memcpy_async( dst + kda, state_.conv_history + static_cast<size_t>( slot_id ) * state_.slot_conv_floats, conv, backend::Copy::D2H, stream );
 	backend::memcpy_async( dst + kda + conv, dsa_plane_ + static_cast<size_t>( slot_id ) * dsa_plane_stride_, planes, backend::Copy::D2H, stream );
 	dst += kda + conv + planes;
+	keep_.save_counts( slot_id, dst, stream );   // option keep: the route counts of the rows so far
+	dst += keep_.counts_bytes();
 	if ( const size_t tap_bytes = with_taps ? tap_snapshot_bytes( tokens ) : 0 ) {
 		backend::memcpy_async( dst, draft_.taps.ptr<backend::half_t>() + static_cast<size_t>( slot_id ) * draft_hooks_.taps_slot_stride, tap_bytes, backend::Copy::D2H, stream );
 		dst += tap_bytes;
@@ -3305,16 +3362,17 @@ bool Glm5NextPipeline::load_seq_state( int slot_id, int from, int tokens, bool w
 		backend::memcpy_async( state_.kda_states + static_cast<size_t>( slot_id ) * state_.slot_kda_floats, src, kda, backend::Copy::H2D, stream );
 		backend::memcpy_async( state_.conv_history + static_cast<size_t>( slot_id ) * state_.slot_conv_floats, src + kda, conv, backend::Copy::H2D, stream );
 		backend::memcpy_async( dsa_plane_ + static_cast<size_t>( slot_id ) * dsa_plane_stride_, src + kda + conv, planes, backend::Copy::H2D, stream );
-		if ( tap_bytes ) backend::memcpy_async( draft_.taps.ptr<backend::half_t>() + static_cast<size_t>( slot_id ) * draft_hooks_.taps_slot_stride, src + kda + conv + planes, tap_bytes, backend::Copy::H2D, stream );
+		keep_.load_counts( slot_id, src + kda + conv + planes, stream );
+		if ( tap_bytes ) backend::memcpy_async( draft_.taps.ptr<backend::half_t>() + static_cast<size_t>( slot_id ) * draft_hooks_.taps_slot_stride, src + kda + conv + planes + keep_.counts_bytes(), tap_bytes, backend::Copy::H2D, stream );
 	}
-	copy_seq_rows( slot_id, from, tokens, const_cast<char*>( src ) + kda + conv + planes + tap_bytes, false, stream );
+	copy_seq_rows( slot_id, from, tokens, const_cast<char*>( src ) + kda + conv + planes + keep_.counts_bytes() + tap_bytes, false, stream );
 	return true;
 }
 
 bool Glm5NextPipeline::seq_rows_span( int from, int tokens, bool with_taps, size_t* offset, size_t* bytes ) const {
 	const size_t all = seq_state_bytes( from, tokens, with_taps );
 	if ( all == 0 ) return false;
-	*offset = ( state_.slot_kda_floats + state_.slot_conv_floats ) * sizeof( float ) + dsa_plane_stride_ * sizeof( backend::half_t ) + ( with_taps ? tap_snapshot_bytes( tokens ) : 0 );
+	*offset = ( state_.slot_kda_floats + state_.slot_conv_floats ) * sizeof( float ) + dsa_plane_stride_ * sizeof( backend::half_t ) + keep_.counts_bytes() + ( with_taps ? tap_snapshot_bytes( tokens ) : 0 );
 	*bytes = all - *offset;
 	return true;
 }
