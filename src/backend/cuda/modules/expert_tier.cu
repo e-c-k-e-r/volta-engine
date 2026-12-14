@@ -381,7 +381,6 @@ int ExpertTier::rebalance( int layer, cudaStream_t stream ) {
 		}
 	}
 	int done = 0;
-	void* table = l.mw->device_ptrs;
 	heat_dirty = true;
 	const int cap = swap_cap();
 	for ( ; done < cap; ++done ) {
@@ -391,48 +390,71 @@ int ExpertTier::rebalance( int layer, cudaStream_t stream ) {
 			else { if ( cold_res < 0 || eff[e] < eff[cold_res] ) cold_res = e; }
 		}
 		if ( hot < 0 || cold_res < 0 || eff[hot] < eff[cold_res] + eff[cold_res] / 2 + static_cast<uint64_t>( std::max( 0, runtime::options().expert_swap_margin ) ) ) break;
-		const int slot = l.slot_of[cold_res];
-		uint8_t* slot_ptr = l.slots + static_cast<size_t>( slot ) * l.slot_bytes;
-		uint8_t* hot_buf = l.host[hot];
-		// Exchange: the slot's bytes into the layer's staging buffer, the hot expert's bytes into the slot
-		CUDA_CHECK( cudaMemcpyAsync( l.staging, slot_ptr, l.slot_bytes, cudaMemcpyDeviceToHost, stream ) );
-		CUDA_CHECK( cudaMemcpyAsync( slot_ptr, hot_buf, l.slot_bytes, cudaMemcpyHostToDevice, stream ) );
-		CUDA_CHECK( cudaStreamSynchronize( stream ) );
-		l.host[cold_res] = l.staging;
-		l.host[hot] = nullptr;
-		l.staging = hot_buf;
-		l.slot_of[hot] = slot;
-		l.slot_of[cold_res] = -1;
-		l.owner[slot] = hot;
-		// Point the kernels' tables at the new homes (gate, up, down codes: rows 0, 3, 6 of the trellis 9 x E pointer table, rows 0, 2, 4 of the
-		// NVFP4 or FP8 6 x E table, where the scales are the rows between)
-		const int row_step = l.mw->type == pod::QuantType::NVFP4 || l.mw->type == pod::QuantType::FP8 || l.mw->type == pod::QuantType::MXFP4 ? 2 : l.mw->type == pod::QuantType::GGUF ? 1 : 3;
-		const void* ptrs_hot[3], *ptrs_cold[3];
-		size_t off = 0;
-		for ( int p = 0; p < 3; ++p ) {
-			ptrs_hot[p] = slot_ptr + off;
-			ptrs_cold[p] = l.host[cold_res] + off;
-			off += l.part_bytes[p];
-			const size_t row = static_cast<size_t>( row_step * p ) * experts;
-			CUDA_CHECK( cudaMemcpy( static_cast<const void**>( table ) + row + hot, &ptrs_hot[p], sizeof( void* ), cudaMemcpyHostToDevice ) );
-			CUDA_CHECK( cudaMemcpy( static_cast<const void**>( table ) + row + cold_res, &ptrs_cold[p], sizeof( void* ), cudaMemcpyHostToDevice ) );
-		}
-		// Host mirrors of the weights
-		off = 0;
-		for ( int p = 0; p < 3; ++p ) {
-			pod::LinearWeight* set[3] = { l.mw->gate, l.mw->up, l.mw->down };
-			set[p][hot].w0.data = slot_ptr + off;
-			set[p][cold_res].w0.data = l.host[cold_res] + off;
-			off += l.part_bytes[p];
-		}
-		if ( !l.cpu_owned.empty() ) {
-			if ( on_cold ) on_cold( layer, cold_res );
-			l.cpu_owned[hot] = 0; l.cpu_owned[cold_res] = 1;
-			CUDA_CHECK( cudaMemcpy( l.cpu_owner_dev + hot, &l.cpu_owned[hot], 1, cudaMemcpyHostToDevice ) );
-			CUDA_CHECK( cudaMemcpy( l.cpu_owner_dev + cold_res, &l.cpu_owned[cold_res], 1, cudaMemcpyHostToDevice ) );
-		}
-		++swaps;
-		++l.version;
+		exchange( layer, hot, cold_res, stream );
+	}
+	return done;
+}
+
+
+void ExpertTier::exchange( int layer, int in, int out, cudaStream_t stream ) {
+	Layer& l = layers[layer];
+	void* table = l.mw->device_ptrs;
+	const int slot = l.slot_of[out];
+	uint8_t* slot_ptr = l.slots + static_cast<size_t>( slot ) * l.slot_bytes;
+	uint8_t* in_buf = l.host[in];
+	// The slot's bytes into the layer's staging buffer, the incoming expert's bytes into the slot
+	CUDA_CHECK( cudaMemcpyAsync( l.staging, slot_ptr, l.slot_bytes, cudaMemcpyDeviceToHost, stream ) );
+	CUDA_CHECK( cudaMemcpyAsync( slot_ptr, in_buf, l.slot_bytes, cudaMemcpyHostToDevice, stream ) );
+	CUDA_CHECK( cudaStreamSynchronize( stream ) );
+	l.host[out] = l.staging;
+	l.host[in] = nullptr;
+	l.staging = in_buf;
+	l.slot_of[in] = slot;
+	l.slot_of[out] = -1;
+	l.owner[slot] = in;
+	// Point the kernels' tables at the new homes (gate, up, down codes: rows 0, 3, 6 of the trellis 9 x E pointer table, rows 0, 2, 4 of the
+	// NVFP4 or FP8 6 x E table, where the scales are the rows between)
+	const int row_step = l.mw->type == pod::QuantType::NVFP4 || l.mw->type == pod::QuantType::FP8 || l.mw->type == pod::QuantType::MXFP4 ? 2 : l.mw->type == pod::QuantType::GGUF ? 1 : 3;
+	const void* ptrs_in[3], *ptrs_out[3];
+	size_t off = 0;
+	for ( int p = 0; p < 3; ++p ) {
+		ptrs_in[p] = slot_ptr + off;
+		ptrs_out[p] = l.host[out] + off;
+		off += l.part_bytes[p];
+		const size_t row = static_cast<size_t>( row_step * p ) * experts;
+		CUDA_CHECK( cudaMemcpy( static_cast<const void**>( table ) + row + in, &ptrs_in[p], sizeof( void* ), cudaMemcpyHostToDevice ) );
+		CUDA_CHECK( cudaMemcpy( static_cast<const void**>( table ) + row + out, &ptrs_out[p], sizeof( void* ), cudaMemcpyHostToDevice ) );
+	}
+	// Host mirrors of the weights
+	off = 0;
+	for ( int p = 0; p < 3; ++p ) {
+		pod::LinearWeight* set[3] = { l.mw->gate, l.mw->up, l.mw->down };
+		set[p][in].w0.data = slot_ptr + off;
+		set[p][out].w0.data = l.host[out] + off;
+		off += l.part_bytes[p];
+	}
+	if ( !l.cpu_owned.empty() ) {
+		if ( on_cold ) on_cold( layer, out );
+		l.cpu_owned[in] = 0; l.cpu_owned[out] = 1;
+		CUDA_CHECK( cudaMemcpy( l.cpu_owner_dev + in, &l.cpu_owned[in], 1, cudaMemcpyHostToDevice ) );
+		CUDA_CHECK( cudaMemcpy( l.cpu_owner_dev + out, &l.cpu_owned[out], 1, cudaMemcpyHostToDevice ) );
+	}
+	++swaps;
+	++l.version;
+}
+
+int ExpertTier::make_resident( int layer, const std::vector<uint8_t>& want, cudaStream_t stream ) {
+	if ( runtime::options().expert_synth || runtime::options().expert_stream ) return 0;
+	Layer& l = layers[layer];
+	int done = 0;
+	for ( int in = 0; in < experts; ++in ) {
+		if ( !want[in] || l.slot_of[in] >= 0 ) continue;
+		int out = -1;   // the lowest scored resident expert not wanted
+		for ( int e = 0; e < experts; ++e )
+			if ( !want[e] && l.slot_of[e] >= 0 && ( out < 0 || l.score[e] < l.score[out] ) ) out = e;
+		if ( out < 0 ) break;   // every slot holds a wanted expert
+		exchange( layer, in, out, stream );
+		++done;
 	}
 	return done;
 }

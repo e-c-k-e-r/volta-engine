@@ -323,6 +323,7 @@ bool Qwen4ExpPipeline::init( int device_id, pod::MemoryArena& arena, engine::com
 	d_token_ids_ = static_cast<int*>( engine::core::arena_alloc( arena, R * sizeof( int ) ) );
 	d_rows_ = static_cast<pod::BatchRows*>( engine::core::arena_alloc( arena, sizeof( pod::BatchRows ) ) );
 	steer_.init( arena, config_.hidden_size, config_.num_layers, S, rank_, R );
+	keep_.init( arena, config_.num_layers, config_.num_experts, config_.top_k, S, rank_, engine::modules::ExpertTier::resident_fraction() < 1.0 ? tp_ : 1 );
 	// Prefill window: with the routed experts all resident, consecutive chunks of a prompt run layer by layer, everything but the sequence's
 	// own kernels (GDN, the QSA indexer and attention, PLE) once over all their rows (NVFP4 experts on the tiled kernels: 8 chunks give
 	// Qwen4-35B-A3B 128 routes an expert; EXL3, GGUF and FP16 experts on their prefill kernels in passes over the window). Not with readers of every chunk's rows between layers (a
@@ -332,7 +333,7 @@ bool Qwen4ExpPipeline::init( int device_id, pod::MemoryArena& arena, engine::com
 		const int pw = o.prefill_window < 0 ? 8 : o.prefill_window;
 		const bool nv_experts = nv_model_ || !o.nvfp4_experts.empty();
 		const bool readers = loop_.on || steer_.on() || !o.hessian_dir.empty() || !o.trace_layers.empty() || !o.route_dump.empty() || !o.router_dump.empty() ||
-			!o.qsa_dump.empty() || !o.route_replay.empty() || !o.qsa_replay.empty() || !o.train_inputs.empty();
+			!o.qsa_dump.empty() || !o.route_replay.empty() || !o.qsa_replay.empty() || !o.train_inputs.empty() || !o.route_rows.empty();
 #if defined(ENGINE_BACKEND_CUDA) && ENGINE_BACKEND_CUDA == 1
 		const bool cuda = true;
 #else
@@ -1344,6 +1345,28 @@ void Qwen4ExpPipeline::dump_router( int m, backend::stream_t stream ) {
 	}
 }
 
+// Debug (route_rows): record {layer, rows, first position, K}, the rows' expert ids (int16) and routing weights (FP16), every forward of the
+// stack's layers (the MTP block's are left out)
+void Qwen4ExpPipeline::dump_route_rows( const Qwen4ExpLayerWeights& lw, int m, backend::stream_t stream ) {
+	static const std::string& path = runtime::options().route_rows;
+	if ( path.empty() || rank_ != 0 || &lw < layers_.data() || &lw >= layers_.data() + layers_.size() ) return;
+	const int K = config_.top_k;
+	std::vector<int> ids( static_cast<size_t>( m ) * K );
+	std::vector<backend::half_t> w( ids.size() );
+	backend::stream_sync( stream );
+	backend::memcpy_async( ids.data(), topk_idx_, ids.size() * sizeof( int ), backend::Copy::D2H, stream );
+	backend::memcpy_async( w.data(), topk_w_, w.size() * sizeof( backend::half_t ), backend::Copy::D2H, stream );
+	backend::stream_sync( stream );
+	std::vector<int16_t> ids16( ids.begin(), ids.end() );
+	if ( FILE* f = std::fopen( path.c_str(), "ab" ) ) {
+		const int hdr[4] = { static_cast<int>( &lw - layers_.data() ), m, key_hint_ - m, K };
+		std::fwrite( hdr, sizeof( int ), 4, f );
+		std::fwrite( ids16.data(), sizeof( int16_t ), ids16.size(), f );
+		std::fwrite( w.data(), sizeof( backend::half_t ), w.size(), f );
+		std::fclose( f );
+	}
+}
+
 // Debug (router_dump): record {layer, rows, first position, 16}, the rows' 16 largest router logits as expert ids (int16, rows x 16) and logits
 // (FP16, rows x 16), then each row's log-sum-exp over all experts (FP32)
 void Qwen4ExpPipeline::dump_router_logits( const Qwen4ExpLayerWeights& lw, int m, backend::stream_t stream ) {
@@ -1969,9 +1992,11 @@ void Qwen4ExpPipeline::shared_expert( const Qwen4ExpLayerWeights& lw, int m, bac
 }
 
 void Qwen4ExpPipeline::moe_route( const Qwen4ExpLayerWeights& lw, int m, backend::stream_t stream, engine::modules::MoERouter::Dispatch* dispatch ) {
+	const int li = ( &lw >= layers_.data() && &lw < layers_.data() + layers_.size() ) ? static_cast<int>( &lw - layers_.data() ) : -1;
 	engine::modules::MoERouter::route_softmax_topk( mixed_, lora_ && lora_->router.data ? lora_->router : lw.router, topk_idx_, topk_w_, config_.hidden_size, config_.num_experts, config_.top_k, stream, m,
-		dispatch );
+		dispatch, false, keep_.mask( li ), d_rows_, keep_.mask_stride(), keep_.counts( li ), keep_.active(), keep_.counts_stride() );
 	if ( &lw == &layers_[0] ) trace_route( 700, m, stream );
+	dump_route_rows( lw, m, stream );
 	dump_router( m, stream );
 	dump_router_logits( lw, m, stream );
 	replay_routes( m, stream );
@@ -1984,7 +2009,7 @@ bool Qwen4ExpPipeline::moe_forward( const Qwen4ExpLayerWeights& lw, int m, backe
 	const int per_rank = lw.experts.num_local_experts, e_beg = sliced ? 0 : rank_ * per_rank;
 	// Decode rows with the shared expert routed (moe_shared_routed): one more route a row, filled and run by the expert kernels of the rank that drew
 	// the fewest distinct experts (sliced: of every rank, at any decode rows; the router's dispatch up to its fused rows)
-	const bool sh_routed = lw.experts.shared_ptrs != nullptr && !lora_ && !seq_rows( m ) && m <= pod::MAX_BATCH && !tier_.active() &&
+	const bool sh_routed = lw.experts.shared_ptrs != nullptr && !lora_ && !seq_rows( m ) && m <= pod::MAX_BATCH && !tier_.active() && runtime::options().route_rows.empty() &&
 		( sliced || engine::modules::MoERouter::shared_route_ok( m, H, config_.num_experts, config_.top_k ) );
 	// Decode rows on CUDA: the shared expert (rank 0) runs on a side stream beside the router and the fused MoE kernels; neither side touches the
 	// other's scratch (the fused kernels use no trellis workspace), and the gated add waits for both
@@ -1997,8 +2022,9 @@ bool Qwen4ExpPipeline::moe_forward( const Qwen4ExpLayerWeights& lw, int m, backe
 	const bool want_disp = lw.experts.type == pod::QuantType::NVFP4 && m >= 2 && !seq_rows( m ) && !tier_.active();
 	if ( want_disp ) dispatch = { moe_scratch_.nv_disp, e_beg, per_rank, lw.experts.heat };
 	if ( sh_routed ) {
+		const int li = ( &lw >= layers_.data() && &lw < layers_.data() + layers_.size() ) ? static_cast<int>( &lw - layers_.data() ) : -1;
 		engine::modules::MoERouter::route_softmax_topk( mixed_, lw.router, sh_route_idx_, sh_route_w_, H, config_.num_experts, config_.top_k, stream, m,
-			want_disp ? &dispatch : nullptr, true );
+			want_disp ? &dispatch : nullptr, true, keep_.mask( li ), d_rows_, keep_.mask_stride(), keep_.counts( li ), keep_.active(), keep_.counts_stride() );
 	}
 	else moe_route( lw, m, stream, want_disp ? &dispatch : nullptr );
 	// Plain SiLU gating (no swiglu limit): act_limit 0
@@ -2250,8 +2276,31 @@ void Qwen4ExpPipeline::core_passes( int m, backend::stream_t stream, int& linear
 	attn_idx = attn0 + loop_.nattn;
 }
 
+// Option keep: the slot decodes in its predicted set from now on; with the expert tier, every layer's slots then hold the selected slots' experts
+// (the kept sets are equal shares of the ranks' experts, so a rank's part fits its slots when expert_cache covers 1 - keep_sparsity)
+void Qwen4ExpPipeline::keep_select( int slot_id, backend::stream_t stream ) {
+	if ( !keep_.on() ) return;
+	backend::set_device( rank_ );
+	keep_.select( slot_id, stream );
+	if ( !tier_.active() ) {
+		if ( runtime::options().expert_log && rank_ == 0 ) LOG_INFO( "[keep rank 0] slot %d: set %016llx\n", slot_id, static_cast<unsigned long long>( keep_.set_hash( slot_id ) ) );
+		return;
+	}
+	const auto t0 = std::chrono::steady_clock::now();
+	std::vector<uint8_t> want;
+	int moved = 0, cold = 0;   // cold: wanted experts the slots could not hold (the selected slots' sets together exceed expert_cache)
+	for ( int l = 0; l < tier_layers_; ++l ) {
+		keep_.wanted( l, rank_ * tier_.experts, tier_.experts, want );
+		moved += tier_.make_resident( l, want, stream );
+		for ( int e = 0; e < tier_.experts; ++e ) cold += want[e] && tier_.layers[l].slot_of[e] < 0 ? 1 : 0;
+	}
+	if ( runtime::options().expert_log )
+		LOG_INFO( "[keep rank %d] slot %d: set %016llx, %d experts moved in, %d wanted left cold, %.1f ms\n", rank_, slot_id, static_cast<unsigned long long>( keep_.set_hash( slot_id ) ),
+			moved, cold, std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - t0 ).count() );
+}
+
 bool Qwen4ExpPipeline::rebalance_experts( backend::stream_t stream ) {
-	if ( !tier_.active() ) return false;
+	if ( !tier_.active() || keep_.on() ) return false;   // (keep: the selected sets decide the residency)
 	backend::set_device( rank_ );
 	tier_.reset_window();
 	int moved = 0;
@@ -2580,6 +2629,7 @@ void Qwen4ExpPipeline::forward_window( const int* tokens, const pod::BatchRows* 
 			topk_idx_ = win_topk_idx_ + static_cast<size_t>( off[c] ) * config_.top_k;
 			topk_w_ = win_topk_w_ + static_cast<size_t>( off[c] ) * config_.top_k;
 			set_rows( chunks[c].count );
+			if ( keep_.on() ) window_chunk( chunks[c], stream );   // option keep: the router counts the routes by the rows' slots (d_rows_ holds the last chunk's)
 			moe_route( lw, chunks[c].count, stream );
 		}
 		wide();
@@ -3116,6 +3166,10 @@ void Qwen4ExpPipeline::reset_state( int slot_id ) {
 	const size_t ring = static_cast<size_t>( engine::modules::PLE::RING ) * config_.hc_mult * config_.hidden_size;
 	backend::memset_sync( ple_ring_ + static_cast<size_t>( slot_id ) * ring, 0, ring * sizeof( backend::half_t ) );
 	std::fill( hist_tok_[slot_id].begin(), hist_tok_[slot_id].end(), 0 );
+	if ( keep_.on() ) {
+		keep_.reset( slot_id, nullptr );
+		backend::stream_sync( nullptr );
+	}
 }
 
 namespace {
@@ -3143,7 +3197,7 @@ size_t Qwen4ExpPipeline::seq_state_bytes( int from, int tokens, bool with_taps )
 	const size_t kv = static_cast<size_t>( kv_pool_.num_layers ) * ( kv_segment_bytes( kq, row_elems, tokens - from ) + kv_segment_bytes( vq, row_elems, tokens - from ) );
 	const size_t pool_rows = static_cast<size_t>( tokens / engine::modules::QSA::POOL - from / engine::modules::QSA::POOL );
 	const size_t pools = static_cast<size_t>( kv_pool_.num_layers ) * pool_rows * engine::modules::QSA::DIM * sizeof( backend::half_t );
-	return recurrent + ring + kCtxBytes + ( with_taps ? tap_snapshot_bytes( tokens ) : 0 ) + kv + pools + kSeqAlign;
+	return recurrent + ring + kCtxBytes + keep_.counts_bytes() + ( with_taps ? tap_snapshot_bytes( tokens ) : 0 ) + kv + pools + kSeqAlign;
 }
 
 // Host <-> device copy of every KV range of the snapshot, in layout order
@@ -3214,6 +3268,8 @@ bool Qwen4ExpPipeline::save_seq_state( int slot_id, int from, int tokens, bool w
 		if ( tokens >= 2 ) backend::memcpy_async( dst + sizeof( int ), h + tokens - 2, sizeof( int ), backend::Copy::D2H, stream );
 	}
 	dst += kCtxBytes;
+	keep_.save_counts( slot_id, dst, stream );   // option keep: the route counts of the rows so far (the next prompt's predictor input)
+	dst += keep_.counts_bytes();
 	if ( const size_t tap_bytes = with_taps ? tap_snapshot_bytes( tokens ) : 0 ) {
 		backend::memcpy_async( dst, draft_.taps.ptr<backend::half_t>() + static_cast<size_t>( slot_id ) * draft_hooks_.taps_slot_stride, tap_bytes, backend::Copy::D2H, stream );
 		dst += tap_bytes;
@@ -3243,9 +3299,10 @@ bool Qwen4ExpPipeline::load_seq_state( int slot_id, int from, int tokens, bool w
 			if ( tokens >= 1 ) backend::memcpy_async( h + tokens - 1, src + gdn + conv + ring, sizeof( int ), backend::Copy::H2D, stream );
 			if ( tokens >= 2 ) backend::memcpy_async( h + tokens - 2, src + gdn + conv + ring + sizeof( int ), sizeof( int ), backend::Copy::H2D, stream );
 		}
-		if ( tap_bytes ) backend::memcpy_async( draft_.taps.ptr<backend::half_t>() + static_cast<size_t>( slot_id ) * draft_hooks_.taps_slot_stride, src + gdn + conv + ring + kCtxBytes, tap_bytes, backend::Copy::H2D, stream );
+		keep_.load_counts( slot_id, src + gdn + conv + ring + kCtxBytes, stream );
+		if ( tap_bytes ) backend::memcpy_async( draft_.taps.ptr<backend::half_t>() + static_cast<size_t>( slot_id ) * draft_hooks_.taps_slot_stride, src + gdn + conv + ring + kCtxBytes + keep_.counts_bytes(), tap_bytes, backend::Copy::H2D, stream );
 	}
-	char* kv_src = const_cast<char*>( src ) + gdn + conv + ring + kCtxBytes + tap_bytes;
+	char* kv_src = const_cast<char*>( src ) + gdn + conv + ring + kCtxBytes + keep_.counts_bytes() + tap_bytes;
 	kv_src += copy_kv_rows( slot_id, from, tokens, kv_src, false, stream );
 	copy_pool_rows( slot_id, from, tokens, kv_src, false, stream );
 	return true;
@@ -3255,7 +3312,7 @@ bool Qwen4ExpPipeline::seq_rows_span( int from, int tokens, bool with_taps, size
 	const size_t all = seq_state_bytes( from, tokens, with_taps );
 	if ( all == 0 ) return false;
 	const size_t ring = static_cast<size_t>( engine::modules::PLE::RING ) * config_.hc_mult * config_.hidden_size * sizeof( backend::half_t );
-	*offset = ( state_.slot_gdn_floats + state_.slot_conv_floats ) * sizeof( float ) + ring + kCtxBytes + ( with_taps ? tap_snapshot_bytes( tokens ) : 0 );
+	*offset = ( state_.slot_gdn_floats + state_.slot_conv_floats ) * sizeof( float ) + ring + kCtxBytes + keep_.counts_bytes() + ( with_taps ? tap_snapshot_bytes( tokens ) : 0 );
 	*bytes = all - *offset;
 	return true;
 }

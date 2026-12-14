@@ -3,6 +3,7 @@
 #include "engine/config.h"
 #include "engine/models/model.h"
 #include "engine/models/steer_host.h"
+#include "engine/models/keep_host.h"
 #include "engine/models/sparse_head_host.h"
 #include "engine/core/tensor.h"
 #include "engine/core/arena.h"
@@ -151,6 +152,9 @@ public:
 	void set_hessian_capture( bool on ) override { hess_on_ = on; }
 	// Runtime steering (option steer): the edits act on the mean of the residual streams and shift every stream by the change (ResidualSteer::apply_streams)
 	ENGINE_STEER_HOOKS( steer_ )
+	// Per-request expert pruning (option keep); with the expert tier, keep_select also makes the selected slots' experts resident
+	ENGINE_KEEP_HOOKS( keep_ )
+	void keep_select( int slot_id, backend::stream_t stream = nullptr ) override;
 	// DFlash2 drafter (see DraftHooks): a tap ring per slot, filled by forward_body once a drafter is attached (set_snapshot_taps)
 	const DraftHooks& draft_hooks() const override { return draft_hooks_; }
 	void draft_head_topk( int rows, backend::stream_t stream = nullptr ) override;
@@ -174,7 +178,8 @@ public:
 	void checkpoint_state( int slot_id, backend::stream_t stream = nullptr ) override;
 	void rollback_state( int slot_id, backend::stream_t stream = nullptr ) override;
 	void reset_state( int slot_id = 0 ) override;
-	// Prefix-cache snapshots of a slot: [GDN state | conv history | n-gram conv ring | token context (3 ints)] then the KV rows [from, tokens) of every attention layer
+	// Prefix-cache snapshots of a slot: [GDN state | conv history | n-gram conv ring | token context (3 ints) | option keep's route counts] then the KV rows
+	// [from, tokens) of every attention layer
 	size_t seq_state_bytes( int from, int tokens, bool with_taps ) const override;
 	int seq_align() const override { return 4; }   // pooled index keys cover 4 tokens
 	bool save_seq_state( int slot_id, int from, int tokens, bool with_taps, void* host_dst, backend::stream_t stream = nullptr ) override;
@@ -236,6 +241,7 @@ private:
 	// After layer L: the steering edits of its range and the probe's capture of the stream mean (both read the finished streams)
 	void steer_layer( int L, int m, backend::stream_t stream );
 	SteerHost steer_;
+	KeepHost keep_;
 	pod::TensorView gr16_hi_, gr16_lo_, gr16_z_, gr16_thi_, gr16_tlo_, gr16_u_;   // operands / results of the tensor-core gated residual (prefill rows)
 	bool normed_ready_ = false;    // gr_scratch_ already holds the next gr_mix's normed streams (the fused all-reduce wrote them)
 	// hcx: site_reduce left this rank's partial in y_ for the next site's fused kernel (hcx_norm_ its norm; rank 0's shared addend with hcx_shared_)
@@ -288,6 +294,7 @@ private:
 	void copy_pool_rows( int slot_id, int from, int tokens, char* host, bool to_host, backend::stream_t stream );
 	void trace_route( int tag, int m, backend::stream_t stream );
 	void dump_router( int m, backend::stream_t stream );
+	void dump_route_rows( const Qwen4ExpLayerWeights& lw, int m, backend::stream_t stream );
 	void dump_router_logits( const Qwen4ExpLayerWeights& lw, int m, backend::stream_t stream );
 	void dump_qsa( int attn_idx, int m, backend::stream_t stream );
 	// Debug (route_replay, qsa_replay): the next recorded selection of this layer replaces the one just computed

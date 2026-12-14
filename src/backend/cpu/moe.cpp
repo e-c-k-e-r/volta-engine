@@ -48,7 +48,8 @@ void MoERouter::route_topk( const pod::TensorView& x, const pod::TensorView& rou
 
 // Softmax routing: top_k largest raw logits (ties to the lowest expert), weights = softmax over those logits. Logits are the fp32 dot of the row
 // with each expert's column (router_weights [hidden, num_experts])
-void MoERouter::route_softmax_topk( const pod::TensorView& x, const pod::TensorView& router_weights, int* d_topk_indices, backend::half_t* d_topk_weights, int hidden_size, int num_experts, int top_k, backend::stream_t, int rows, Dispatch*, bool shared ) {
+void MoERouter::route_softmax_topk( const pod::TensorView& x, const pod::TensorView& router_weights, int* d_topk_indices, backend::half_t* d_topk_weights, int hidden_size, int num_experts, int top_k, backend::stream_t, int rows, Dispatch*, bool shared,
+	const uint32_t* keep_mask, const pod::BatchRows* d_rows, int keep_stride, uint32_t* keep_counts, const int* keep_active, int counts_stride ) {
 	ENGINE_ASSERT( !shared, "MoERouter::route_softmax_topk: the shared expert's slot is CUDA only" );
 	ENGINE_ASSERT( rows >= 1 && top_k <= 16 && top_k <= num_experts, "MoERouter::route_softmax_topk: rows / top_k out of range" );
 	const backend::half_t* xp = x.ptr<const backend::half_t>();
@@ -67,6 +68,10 @@ void MoERouter::route_softmax_topk( const pod::TensorView& x, const pod::TensorV
 			int sel[16];
 			float val[16];
 			std::vector<char> taken( num_experts, 0 );
+			if ( keep_mask != nullptr ) {   // option keep: the experts outside the row's slot's set are never chosen
+				const uint32_t* km = keep_mask + static_cast<size_t>( d_rows->slot[r] ) * keep_stride;
+				for ( int e = 0; e < num_experts; ++e ) taken[e] = ( ( km[e >> 5] >> ( e & 31 ) ) & 1u ) ? 0 : 1;
+			}
 			for ( int i = 0; i < top_k; ++i ) {
 				int best = -1;
 				for ( int e = 0; e < num_experts; ++e ) if ( !taken[e] && ( best < 0 || logit[e] > logit[best] ) ) best = e;
@@ -76,6 +81,8 @@ void MoERouter::route_softmax_topk( const pod::TensorView& x, const pod::TensorV
 			}
 			float sum = 0.0f;
 			for ( int i = 0; i < top_k; ++i ) sum += std::exp( val[i] - val[0] );
+			if ( keep_counts != nullptr && keep_active[d_rows->slot[r]] == 0 )
+				for ( int i = 0; i < top_k; ++i ) __atomic_fetch_add( keep_counts + static_cast<size_t>( d_rows->slot[r] ) * counts_stride + sel[i], 1u, __ATOMIC_RELAXED );
 			for ( int i = 0; i < top_k; ++i ) {
 				d_topk_indices[r * top_k + i] = sel[i];
 				d_topk_weights[r * top_k + i] = backend::from_float_half( std::exp( val[i] - val[0] ) / sum );

@@ -133,8 +133,14 @@ struct MoERouter {
 		backend::stream_t stream = nullptr,
 		int rows = 1,
 		Dispatch* dispatch = nullptr,   // the NVFP4 dispatch built in the same launch when it can (dispatch->built)
-		bool shared_slot = false        // the indices / weights top_k + 1 a row, the last left for the shared expert (MoE::forward's shared_gate_w; decode rows, the
+		bool shared_slot = false,       // the indices / weights top_k + 1 a row, the last left for the shared expert (MoE::forward's shared_gate_w; decode rows, the
 		                                // dispatch only from the fused router: shared_route_ok)
+		const uint32_t* keep_mask = nullptr,     // per-request expert pruning (option keep): a row selects only among the experts whose bit is set in its
+		const pod::BatchRows* d_rows = nullptr,  // slot's words keep_mask[slot * keep_stride + e / 32] (the rows' slots from d_rows); the weights are the
+		int keep_stride = 0,                     // softmax over the chosen's logits as without it
+		uint32_t* keep_counts = nullptr,         // and every route of a row whose slot's keep_active is 0 (a prompt row) adds one to
+		const int* keep_active = nullptr,        // keep_counts[slot * counts_stride + expert]
+		int counts_stride = 0
 	);
 	// True when route_softmax_topk can leave the shared expert's slot for this many rows (the fused router's decode rows)
 	static bool shared_route_ok( int rows, int hidden_size, int num_experts, int top_k );

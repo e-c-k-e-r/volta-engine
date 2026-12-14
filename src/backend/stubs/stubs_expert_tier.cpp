@@ -64,6 +64,16 @@ ENGINE_STUB int ExpertTier::rebalance( int layer, backend::stream_t stream ) {
 }
 #endif
 
+ENGINE_STUB int ExpertTier::make_resident( int layer, const std::vector<uint8_t>& want, backend::stream_t stream ) {
+	ENGINE_UNSUPPORTED( "ExpertTier::make_resident" );
+	__builtin_unreachable();
+}
+
+ENGINE_STUB void ExpertTier::exchange( int layer, int in, int out, backend::stream_t stream ) {
+	ENGINE_UNSUPPORTED( "ExpertTier::exchange" );
+	__builtin_unreachable();
+}
+
 // No cold experts to stream on this backend
 bool ExpertTier::stream_mode() {
 	return false;

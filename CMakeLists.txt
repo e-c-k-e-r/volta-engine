@@ -159,6 +159,7 @@ set(ENGINE_HOST_SOURCES
 	src/spec/dfly2.cpp
 	src/models/qwen3_5.cpp
 	src/models/steer_host.cpp
+	src/models/keep_host.cpp
 	src/models/sparse_head_host.cpp
 	src/models/qwen3_vision.cpp
 	src/models/glm5_vision.cpp
@@ -814,6 +815,9 @@ set_target_properties(test_steer PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_
 add_executable(test_router_steer tests/2_parity/test_router_steer.cpp)
 target_link_libraries(test_router_steer PRIVATE engine_kernels)
 set_target_properties(test_router_steer PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
+add_executable(test_router_keep tests/2_parity/test_router_keep.cpp)
+target_link_libraries(test_router_keep PRIVATE engine_kernels)
+set_target_properties(test_router_keep PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
 
 add_executable(test_gemm tests/2_parity/test_gemm.cpp)
 target_link_libraries(test_gemm PRIVATE engine_kernels)

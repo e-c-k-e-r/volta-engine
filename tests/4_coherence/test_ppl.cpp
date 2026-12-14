@@ -487,7 +487,27 @@ int main( int argc, char** argv ) {
 						j += open_assistant.size() - 1;
 					}
 				}
+				if ( const std::string& rr = engine::runtime::options().route_rows; !rr.empty() ) {
+					// route_rows: the session's length and its assistant-turn spans [start, end) (token positions), in the order the sessions run
+					if ( FILE* f = std::fopen( ( rr + ".sessions" ).c_str(), si == 0 ? "w" : "a" ) ) {
+						std::fprintf( f, "%zu %zu", si, ids.size() );
+						for ( size_t j = 0; j < ids.size(); ++j ) {
+							if ( !in_assistant[j] || ( j > 0 && in_assistant[j - 1] ) ) continue;
+							size_t e = j;
+							while ( e < ids.size() && in_assistant[e] ) ++e;
+							std::fprintf( f, " %zu %zu", j, e );
+						}
+						std::fprintf( f, "\n" );
+						std::fclose( f );
+					}
+				}
 				mc.reset_slot( 0 );
+				// option keep: the rows whose input the model generated (an assistant turn's tokens but its last) are decode rows and route among the
+				// set the turn's prompt predicts (keep_select before them); the other rows are prompt rows on every expert (keep_clear), counted
+				const bool keep = mc.keep_enabled();
+				std::vector<char> decode_row( keep ? ids.size() : 0, 0 );
+				for ( size_t j = 0; keep && j < ids.size(); ++j ) decode_row[j] = in_assistant[j] && j + 1 < ids.size() && in_assistant[j + 1];
+				bool keep_on = false;
 				double st = 0.0;
 				long sn = 0;
 				for ( size_t off = 0; off + 1 < ids.size(); ) {
@@ -495,6 +515,13 @@ int main( int argc, char** argv ) {
 					const size_t step = scoring ? static_cast<size_t>( score_rows ) : static_cast<size_t>( chunk );
 					size_t end = std::min( ids.size(), off + step );
 					if ( !scoring && end + 1 > skip ) end = skip - 1;
+					if ( keep ) {
+						for ( size_t j = off + 1; j < end; ++j ) if ( decode_row[j] != decode_row[off] ) { end = j; break; }
+						if ( decode_row[off] != keep_on ) {
+							keep_on = decode_row[off];
+							if ( keep_on ) mc.keep_select( 0 ); else mc.keep_clear( 0, false );
+						}
+					}
 					const int count = static_cast<int>( end - off );
 					mc.forward( ids.data() + off, pod::BatchRows::causal( count, static_cast<int>( off ), 0, scoring ? pod::BatchRows::LOGITS_ALL : pod::BatchRows::LOGITS_NONE ) );
 					if ( scoring ) {

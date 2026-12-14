@@ -274,6 +274,13 @@ public:
 	virtual void release_tokens( int slot_id ) { (void) slot_id; }
 	// Calibration (hessian_dir): the forwards that follow add their rows to the Hessians (on) or not (off); no-op for models without capture
 	virtual void set_hessian_capture( bool on ) { (void) on; }
+	// Per-request expert pruning (option keep, KeepHost): keep_select makes the slot's later rows route among the experts its counted prompt rows
+	// predict, keep_clear routes them on every expert again (a new prompt; zero_counts: its
+	// route counts start over). Models without it report keep_enabled() false. Stream-ordered.
+	virtual bool keep_enabled() const { return false; }
+	virtual void keep_select( int slot_id, backend::stream_t stream = nullptr ) { (void) slot_id; (void) stream; }
+	virtual void keep_clear( int slot_id, bool zero_counts, backend::stream_t stream = nullptr ) { (void) slot_id; (void) zero_counts; (void) stream; }
+
 	// Runtime steering (option steer): per-slot residual edits and a logit penalty on reflection markers, all device-resident and indexed by the
 	// rows' slots. Models without it report steer_enabled() false and ignore the rest. Stream-ordered: the forwards queued after a call see it.
 	virtual bool steer_enabled() const { return false; }

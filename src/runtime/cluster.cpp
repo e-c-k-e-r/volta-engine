@@ -1040,6 +1040,14 @@ void ModelCluster::steer_set( int slot, const std::vector<engine::modules::Steer
 	pool_.run( [&]( int d ) { models_[d]->steer_set( slot, entries, streams_[d] ); } );
 }
 
+void ModelCluster::keep_select( int slot ) {
+	pool_.run( [&]( int d ) { models_[d]->keep_select( slot, streams_[d] ); } );
+}
+
+void ModelCluster::keep_clear( int slot, bool zero_counts ) {
+	pool_.run( [&]( int d ) { models_[d]->keep_clear( slot, zero_counts, streams_[d] ); } );
+}
+
 void ModelCluster::steer_control( int slot, int scope, int prompt_len, int think_end ) {
 	pool_.run( [&]( int d ) { models_[d]->steer_control( slot, scope, prompt_len, think_end, streams_[d] ); } );
 }

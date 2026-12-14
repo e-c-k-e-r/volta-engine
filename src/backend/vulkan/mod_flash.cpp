@@ -250,8 +250,9 @@ void Attention::forward_sparse( const pod::KVRef& kv, const pod::TensorView& q, 
 void trellis_weight_forward( const pod::TensorView& x, const pod::LinearWeight& w, pod::TensorView& out, backend::stream_t stream );
 
 void MoERouter::route_softmax_topk( const pod::TensorView& x, const pod::TensorView& router_weights, int* d_topk_indices, backend::half_t* d_topk_weights, int hidden_size, int num_experts,
-	int top_k, backend::stream_t stream, int rows, Dispatch*, bool shared ) {
+	int top_k, backend::stream_t stream, int rows, Dispatch*, bool shared, const uint32_t* keep_mask, const pod::BatchRows*, int, uint32_t* keep_counts, const int*, int ) {
 	ENGINE_ASSERT( !shared, "MoERouter::route_softmax_topk (Vulkan): the shared expert's slot is CUDA only" );
+	ENGINE_ASSERT( keep_mask == nullptr && keep_counts == nullptr, "MoERouter::route_softmax_topk (Vulkan): option keep is CUDA only" );
 	ENGINE_ASSERT( rows >= 1 && rows <= pod::MAX_ROWS && top_k <= 16 && top_k <= num_experts && num_experts <= 512 && hidden_size % 128 == 0,
 		"MoERouter::route_softmax_topk (Vulkan): rows / top_k / num_experts / hidden_size out of range" );
 	static const int round_fp16 = ( engine::runtime::options != nullptr && engine::runtime::options().router_fp16 ) ? 1 : 0;

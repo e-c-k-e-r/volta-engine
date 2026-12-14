@@ -701,6 +701,9 @@ bool Generator::prefill_slot( int s, int budget ) {
 			slot.metrics.queue_ms / 1000.0 );
 		if ( slot.req.on_admit ) slot.req.on_admit( pos );
 		if ( pos == 0 ) cluster_.reset_slot( s );
+		// option keep: the prompt routes on every expert and its rows add to the counts (zeroed by the reset; a prefix-cache hit restored the
+		// counts of the rows it covers with them)
+		if ( cluster_.keep_enabled() ) cluster_.keep_clear( s, false );
 		if ( !slot.req.images.empty() ) {
 			MmLayout layout;
 			for ( const GenerationRequest::Image& im : slot.req.images ) {
@@ -790,6 +793,7 @@ bool Generator::prefill_slot( int s, int budget ) {
 			}
 			slot.current_pos = n;
 			slot.prefill_done = true;
+			if ( cluster_.keep_enabled() ) cluster_.keep_select( s );   // option keep: decode in the set the prompt predicts (with the tier: resident first)
 			slot.metrics.first_token_time = std::chrono::steady_clock::now();
 			const double ttft_ms = std::chrono::duration<double, std::milli>( slot.metrics.first_token_time - slot.metrics.start_time ).count();
 			slot.metrics.prompt_tokens = n;

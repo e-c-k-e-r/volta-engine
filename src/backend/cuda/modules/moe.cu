@@ -327,7 +327,13 @@ void router_softmax_select_kernel(
 	int top_k,
 	int k_slices,
 	int round_fp16,
-	int stride
+	int stride,
+	const uint32_t* __restrict__ keep_mask,
+	const pod::BatchRows* __restrict__ rows_desc,
+	int keep_stride,
+	uint32_t* __restrict__ keep_counts,
+	const int* __restrict__ keep_active,
+	int counts_stride
 ) {
 	__shared__ __align__( 16 ) float c_val[16 * 16 * 2];
 	__shared__ __align__( 16 ) int c_idx[16 * 16 * 2];
@@ -342,6 +348,8 @@ void router_softmax_select_kernel(
 	if ( valid ) {
 		logit = router_logit( partials, m, expert, num_experts, k_slices );
 		logit = round_fp16 ? __half2float( __float2half_rn( logit ) ) : logit;
+		// option keep: an expert outside the row's slot's set is never chosen (the chosen keep their logits, so the weights are unchanged)
+		if ( keep_mask != nullptr && !( ( keep_mask[static_cast<size_t>( rows_desc->slot[m] ) * keep_stride + ( expert >> 5 )] >> ( expert & 31 ) ) & 1u ) ) logit = -INFINITY;
 	}
 	router_rank_select( logit, valid, top_k, c_val, c_idx, s_sel, s_val );
 	if ( threadIdx.x >= 32 ) return;
@@ -352,6 +360,11 @@ void router_softmax_select_kernel(
 	if ( lane < top_k ) {
 		topk_indices[lane] = s_sel[lane];
 		topk_weights[lane] = __float2half_rn( ex / sum );
+		// option keep: a row of a slot that routes on every expert (a prompt's) counts its routes
+		if ( keep_counts != nullptr ) {
+			const int slot = rows_desc->slot[m];
+			if ( keep_active[slot] == 0 ) atomicAdd( keep_counts + static_cast<size_t>( slot ) * counts_stride + s_sel[lane], 1u );
+		}
 	}
 	else if ( lane < stride ) topk_indices[lane] = -1;
 }
@@ -495,7 +508,14 @@ void router_mma_softmax_kernel(
 	int* __restrict__ disp,
 	int min_expert,
 	int num_local,
-	uint32_t* __restrict__ heat
+	uint32_t* __restrict__ heat,
+	const uint32_t* __restrict__ keep_mask,
+	const pod::BatchRows* __restrict__ rows_desc,
+	int keep_stride,
+	int row0,
+	uint32_t* __restrict__ keep_counts,
+	const int* __restrict__ keep_active,
+	int counts_stride
 ) {
 	const int W = top_k + ( WIDE ? 1 : 0 );
 	__shared__ int s_sel[8 * 16];   // the chosen experts, for the dispatch
@@ -513,12 +533,15 @@ void router_mma_softmax_kernel(
 		}
 		unsigned long long key[EPL];
 		unsigned long long best = 0ull;
+		// option keep: the row's slot's set (an expert outside it is never chosen)
+		const uint32_t* km = keep_mask != nullptr ? keep_mask + static_cast<size_t>( rows_desc->slot[row0 + row] ) * keep_stride : nullptr;
 		#pragma unroll
 		for ( int i = 0; i < EPL; ++i ) {
 			float v = 0.0f;
 			#pragma unroll
 			for ( int pt = 0; pt < PARTS; ++pt ) v += p[i][pt];
 			v = round_fp16 ? __half2float( __float2half_rn( v ) ) : v;
+			if ( km != nullptr && !( ( km[i] >> lane ) & 1u ) ) v = -INFINITY;
 			key[i] = router_key( v, lane + 32 * i );
 			best = key[i] > best ? key[i] : best;
 		}
@@ -534,6 +557,10 @@ void router_mma_softmax_kernel(
 			topk_indices[row * W + lane] = chosen;
 			topk_weights[row * W + lane] = __float2half_rn( ex / sum );
 			s_sel[row * top_k + lane] = chosen;
+			if ( keep_counts != nullptr ) {   // option keep: a prompt row counts its routes
+				const int slot = rows_desc->slot[row0 + row];
+				if ( keep_active[slot] == 0 ) atomicAdd( keep_counts + static_cast<size_t>( slot ) * counts_stride + chosen, 1u );
+			}
 		}
 	}
 	if ( disp == nullptr ) return;
@@ -929,9 +956,17 @@ void MoERouter::route_softmax_topk(
 	cudaStream_t stream,
 	int rows,
 	Dispatch* dispatch,
-	bool shared_slot
+	bool shared_slot,
+	const uint32_t* keep_mask,
+	const pod::BatchRows* d_rows,
+	int keep_stride,
+	uint32_t* keep_counts,
+	const int* keep_active,
+	int counts_stride
 ) {
 	ENGINE_ASSERT( rows >= 1 && rows <= pod::MAX_ROWS, "MoERouter::route_softmax_topk: rows out of range" );
+	ENGINE_ASSERT( ( keep_mask == nullptr && keep_counts == nullptr ) || ( d_rows != nullptr && ( keep_mask == nullptr || keep_stride * 32 >= num_experts ) &&
+		( keep_counts == nullptr || keep_active != nullptr ) ), "MoERouter::route_softmax_topk: keep_mask / keep_counts need the rows' slots" );
 	ENGINE_ASSERT( !shared_slot || ( top_k < 16 && rows <= pod::MAX_BATCH ) || shared_route_ok( rows, hidden_size, num_experts, top_k ),
 		"MoERouter::route_softmax_topk: the shared expert's slot needs decode rows" );
 	ENGINE_ASSERT( top_k <= 16 && num_experts <= ROUTER_MAX_EXPERTS && hidden_size % 128 == 0 && hidden_size / 128 <= ROUTER_MAX_KSLICES,
@@ -953,7 +988,7 @@ void MoERouter::route_softmax_topk(
 			half* wr = d_topk_weights + static_cast<size_t>( r0 ) * kslot;
 			#define ROUTER_MMA( P, L ) ( shared_slot ? router_mma_softmax_kernel<P, L, true> : router_mma_softmax_kernel<P, L> )<<<grid, 256, 0, stream>>>( xr, \
 				router_weights.ptr<const half>(), partials, done, ir, wr, hidden_size, num_experts, top_k, rn, round_fp16, disp ? dispatch->disp : nullptr, \
-				disp ? dispatch->min_expert : 0, disp ? dispatch->num_local : 0, disp ? dispatch->heat : nullptr )
+				disp ? dispatch->min_expert : 0, disp ? dispatch->num_local : 0, disp ? dispatch->heat : nullptr, keep_mask, d_rows, keep_stride, r0, keep_counts, keep_active, counts_stride )
 			if ( parts == 4 && epl == 8 ) ROUTER_MMA( 4, 8 );
 			else if ( parts == 4 ) ROUTER_MMA( 4, 16 );
 			else if ( parts == 5 ) ROUTER_MMA( 5, 16 );
@@ -966,7 +1001,7 @@ void MoERouter::route_softmax_topk(
 	int k_slices = 0;
 	const float* partials = launch_router_logits( x.ptr<const half>(), router_weights.ptr<const half>(), hidden_size, num_experts, rows, &k_slices, stream );
 	router_softmax_select_kernel<<<dim3( rows ), dim3( 512 ), 0, stream>>>( partials, d_topk_indices, d_topk_weights, num_experts, top_k, k_slices, round_fp16,
-		top_k + ( shared_slot ? 1 : 0 ) );
+		top_k + ( shared_slot ? 1 : 0 ), keep_mask, d_rows, keep_stride, keep_counts, keep_active, counts_stride );
 }
 
 void MoERouter::combine(

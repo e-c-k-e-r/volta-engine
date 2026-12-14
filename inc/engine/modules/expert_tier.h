@@ -115,6 +115,11 @@ struct ExpertTier {
 	void stream_wait() { if ( prefetch.joinable() ) prefetch.join(); }   // before the host memory the rings live in is released
 	// Reads and clears the layer counters, updates the scores and performs up to max_swaps exchanges; returns swaps done
 	int rebalance( int layer, backend::stream_t stream );
+	// Option keep: makes the experts flagged in want (this rank's local experts, one flag each) resident, each in place of a resident expert not
+	// wanted (the lowest scored first); wanted experts past the layer's slots stay cold. Returns the exchanges done
+	int make_resident( int layer, const std::vector<uint8_t>& want, backend::stream_t stream );
+	// The exchange both use: cold expert `in` into the slot of resident expert `out`, which goes to host memory (stream-synchronous)
+	void exchange( int layer, int in, int out, backend::stream_t stream );
 	double hit_rate() const { return window_routes ? static_cast<double>( window_hits ) / static_cast<double>( window_routes ) : 1.0; }
 	void reset_window() { window_routes = window_hits = 0; }
 };

@@ -132,6 +132,10 @@ public:
 
 	void reset_slot( int slot );
 	void set_hessian_capture( bool on ) { for ( int d = 0; d < tp_; ++d ) models_[d]->set_hessian_capture( on ); }
+	// Per-request expert pruning (option keep), on every rank; see ModelPipeline::keep_*. Stream-ordered with the forwards.
+	bool keep_enabled() const { return models_[0] && models_[0]->keep_enabled(); }
+	void keep_select( int slot );
+	void keep_clear( int slot, bool zero_counts = false );
 	// Runtime steering (option steer), on every rank; see ModelPipeline::steer_*. Stream-ordered with the forwards.
 	bool steer_enabled() const { return models_[0] && models_[0]->steer_enabled(); }
 	void steer_set( int slot, const std::vector<engine::modules::SteerEntry>& entries );
