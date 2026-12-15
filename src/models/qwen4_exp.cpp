@@ -323,7 +323,7 @@ bool Qwen4ExpPipeline::init( int device_id, pod::MemoryArena& arena, engine::com
 	d_token_ids_ = static_cast<int*>( engine::core::arena_alloc( arena, R * sizeof( int ) ) );
 	d_rows_ = static_cast<pod::BatchRows*>( engine::core::arena_alloc( arena, sizeof( pod::BatchRows ) ) );
 	steer_.init( arena, config_.hidden_size, config_.num_layers, S, rank_, R );
-	keep_.init( arena, config_.num_layers, config_.num_experts, config_.top_k, S, rank_, engine::modules::ExpertTier::resident_fraction() < 1.0 ? tp_ : 1 );
+	keep_.init( arena, config_.num_layers, config_.num_experts, config_.top_k, S, rank_, tp_ );   // an equal share per rank at any residency
 	// Prefill window: with the routed experts all resident, consecutive chunks of a prompt run layer by layer, everything but the sequence's
 	// own kernels (GDN, the QSA indexer and attention, PLE) once over all their rows (NVFP4 experts on the tiled kernels: 8 chunks give
 	// Qwen4-35B-A3B 128 routes an expert; EXL3, GGUF and FP16 experts on their prefill kernels in passes over the window). Not with readers of every chunk's rows between layers (a

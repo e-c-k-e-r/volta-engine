@@ -220,7 +220,7 @@ bool Glm5NextPipeline::init(
 	d_rows_ = static_cast<pod::BatchRows*>( engine::core::arena_alloc( arena, sizeof( pod::BatchRows ) ) );
 	steer_.init( arena, config_.hidden_size, config_.num_layers, S, rank_, R, config_.num_experts );
 	// option keep: with the expert tier (expert-parallel, rank r's experts contiguous) every rank keeps an equal share
-	keep_.init( arena, config_.num_layers, config_.num_experts, config_.top_k, S, rank_, engine::modules::ExpertTier::resident_fraction() < 1.0 ? config_.tp_size : 1 );
+	keep_.init( arena, config_.num_layers, config_.num_experts, config_.top_k, S, rank_, config_.tp_size );   // an equal share per rank at any residency
 	int h_shape[2] = { R, config_.hidden_size };
 	hidden_states_ = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, h_shape, 2 );
 	norm_hidden_ = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, h_shape, 2 );

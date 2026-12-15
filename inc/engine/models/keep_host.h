@@ -17,8 +17,8 @@ namespace engine::models {
 class KeepHost {
 public:
 	bool on() const { return counts_ != nullptr; }
-	// groups > 1: the experts split into that many equal contiguous groups (the ranks' experts with the expert tier) and every group keeps its
-	// share of the set, so each rank's resident slots hold its part
+	// groups > 1: the experts split into that many equal contiguous groups (the ranks' experts) and every group keeps its share of the set, at
+	// any residency: each rank's resident slots hold its part, and a run with every expert resident routes as one with only the set resident
 	void init( pod::MemoryArena& arena, int num_layers, int num_experts, int top_k, int slots, int rank, int groups = 1 );
 	// The router's set words of `layer` for slot 0 (slots mask_stride() words apart), nullptr while off or outside the stack's layers
 	const uint32_t* mask( int layer ) const { return on() && layer >= 0 && layer < layers_ ? mask_ + static_cast<size_t>( layer ) * words_ : nullptr; }

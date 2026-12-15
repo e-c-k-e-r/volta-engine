@@ -579,7 +579,7 @@ bool DeepseekV41Pipeline::init( int device_id, pod::MemoryArena& arena, engine::
 	embed_rows_ = dev_tensor( arena, pod::DType::FP16, R, H );
 	streams_ = dev_tensor( arena, pod::DType::FP32, 4 * R, H );
 	steer_.init( arena, H, L, S, rank_, R );
-	keep_.init( arena, L, config_.num_experts, config_.top_k, S, rank_ );   // option keep: every rank routes alike (no rank shares)
+	keep_.init( arena, L, config_.num_experts, config_.top_k, S, rank_, config_.tp_size );   // option keep: an equal share of each rank's experts (engine ids in rank blocks)
 	norm_x_ = dev_tensor( arena, pod::DType::FP16, R, H );
 	collapsed_ = dev_tensor( arena, pod::DType::FP16, R, H );
 	attn_out_ = dev_tensor( arena, pod::DType::FP16, R, H );
