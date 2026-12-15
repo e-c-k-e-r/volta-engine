@@ -579,6 +579,7 @@ bool DeepseekV41Pipeline::init( int device_id, pod::MemoryArena& arena, engine::
 	embed_rows_ = dev_tensor( arena, pod::DType::FP16, R, H );
 	streams_ = dev_tensor( arena, pod::DType::FP32, 4 * R, H );
 	steer_.init( arena, H, L, S, rank_, R );
+	keep_.init( arena, L, config_.num_experts, config_.top_k, S, rank_ );   // option keep: every rank routes alike (no rank shares)
 	norm_x_ = dev_tensor( arena, pod::DType::FP16, R, H );
 	collapsed_ = dev_tensor( arena, pod::DType::FP16, R, H );
 	attn_out_ = dev_tensor( arena, pod::DType::FP16, R, H );
@@ -613,7 +614,7 @@ bool DeepseekV41Pipeline::init( int device_id, pod::MemoryArena& arena, engine::
 	// prefill truncation: from the first layer that reads the shared compressed KV of a ratio-1 source on, nothing a later row needs comes from an
 	// earlier row except that source's KV and index keys and each layer's window; it needs no KV source and no Engram layer after that layer
 	// (a calibration capture or a route dump needs every row in every layer)
-	if ( runtime::options().prefill_truncate != 0 && runtime::options().hessian_dir.empty() && runtime::options().route_dump.empty() && !loop_.on ) {
+	if ( runtime::options().prefill_truncate != 0 && runtime::options().hessian_dir.empty() && runtime::options().route_dump.empty() && runtime::options().route_rows.empty() && !loop_.on ) {
 		const auto& cr = config_.compress_ratios;
 		int b = -1;
 		for ( int l = 0; l < config_.num_layers && b < 0; ++l ) if ( cr[l] == 1 ) b = l;
@@ -1598,6 +1599,20 @@ bool DeepseekV41Pipeline::load_experts_tier( backend::stream_t stream, const std
 	backend::stream_sync( stream );
 	weights_loaded_ = missing == 0;
 	return weights_loaded_;
+}
+
+void DeepseekV41Pipeline::reset_state( int slot_id ) {
+	if ( !keep_.on() ) return;
+	backend::set_device( rank_ );
+	keep_.reset( slot_id, nullptr );
+}
+
+// Option keep: the slot decodes in its predicted set from now on (the residency stays with rebalance_experts, which the set's routes steer)
+void DeepseekV41Pipeline::keep_select( int slot_id, backend::stream_t stream ) {
+	if ( !keep_.on() ) return;
+	backend::set_device( rank_ );
+	keep_.select( slot_id, stream );
+	if ( runtime::options().expert_log && rank_ == 0 ) LOG_INFO( "[keep rank 0] slot %d: set %016llx\n", slot_id, static_cast<unsigned long long>( keep_.set_hash( slot_id ) ) );
 }
 
 bool DeepseekV41Pipeline::rebalance_experts( backend::stream_t stream ) {
@@ -2653,9 +2668,13 @@ void DeepseekV41Pipeline::ffn_front( DeepseekV41LayerWeights& lw, int m, backend
 	pre_cur_ ^= 1;
 	const int layer = static_cast<int>( &lw - layers_.data() );
 	if ( experts == 0 ) hess_.accumulate( layer, 1, norm_x_.data, H, m, stream );
+	const int kl = experts == 0 ? layer : -1;   // option keep: the trunk's layers (the drafter's blocks route on all of theirs)
 	DSV4::route( norm_x_.ptr<const backend::half_t>(), lw.router_w_t.ptr<const backend::half_t>(), lw.router_bias.ptr<const float>(), lw.router_bias_vl.data ? lw.router_bias_vl.ptr<const float>() : nullptr, experts > 0 ? nullptr : d_img_flag_, lw.perm, d_topk_idx_, d_topk_w_, route_scratch_,
-		H, experts > 0 ? experts : config_.num_experts, top_k > 0 ? top_k : config_.top_k, config_.route_scale / ( ( experts == 0 || lw.fp4_experts ) && ( lw.gguf_experts || lw.fp4_experts ) ? kOutScale : 1.0f ), m, stream );
+		H, experts > 0 ? experts : config_.num_experts, top_k > 0 ? top_k : config_.top_k, config_.route_scale / ( ( experts == 0 || lw.fp4_experts ) && ( lw.gguf_experts || lw.fp4_experts ) ? kOutScale : 1.0f ), m, stream,
+		keep_.mask( kl ), d_rows_, keep_.mask_stride(), keep_.counts( kl ), keep_.active(), keep_.counts_stride() );
 	if ( experts == 0 ) route_dump( layer, m, stream );
+	static const std::string& rr = runtime::options().route_rows;   // debug route_rows: the trunk's routing of every forward (rank 0)
+	if ( experts == 0 && !rr.empty() && rank_ == 0 ) engine::models::dump_route_rows( rr.c_str(), layer, m, config_.top_k, config_.top_k, d_rows_, d_topk_idx_, d_topk_w_, stream );
 }
 
 // Debug (index_dump): the compressed entries an index source's indexer picked for each row of a prefill chunk, rank 0: int32 {layer, rows, slot,
@@ -3585,11 +3604,12 @@ void DeepseekV41Pipeline::dfly2_step( int slot, int pos, int s, int prev_token, 
 	if ( part != nullptr ) lse_local( part, 1, stream );
 }
 
-// Snapshot layout (the caches' packed rows, DSV4): [window: layers x WINDOW rows, positions tokens - WINDOW .. tokens - 1] then per kv source
+// Snapshot layout (the caches' packed rows, DSV4): [window: layers x WINDOW rows, positions tokens - WINDOW .. tokens - 1] [option keep's route
+// counts] then per kv source
 // [compressed entries [from / r, tokens / r) | index keys of the same entries], then the Engram ids of [from, tokens) (int32)
 size_t DeepseekV41Pipeline::seq_state_bytes( int from, int tokens, bool with_taps ) const {
 	if ( from < 0 || tokens <= from || tokens > config_.max_seq || from % 2 || tokens % 2 || !weights_loaded_ ) return 0;
-	size_t b = static_cast<size_t>( snap_win_layers() ) * DSV4::WINDOW * DSV4::WIN_ROW;
+	size_t b = static_cast<size_t>( snap_win_layers() ) * DSV4::WINDOW * DSV4::WIN_ROW + keep_.counts_bytes();
 	for ( int s : config_.kv_sources ) {
 		const int r = config_.compress_ratios[s];
 		b += static_cast<size_t>( tokens / r - from / r ) * ( DSV4::COMP_ROW + DSV4::IDX_ROW );
@@ -3656,7 +3676,8 @@ bool DeepseekV41Pipeline::save_seq_state( int slot_id, int from, int tokens, boo
 			p += n;
 		}
 	}
-	copy_seq_rows( slot_id, from, tokens, dst + static_cast<size_t>( snap_win_layers() ) * DSV4::WINDOW * row, true, stream );
+	keep_.save_counts( slot_id, dst + static_cast<size_t>( snap_win_layers() ) * DSV4::WINDOW * row, stream );   // option keep: the route counts so far
+	copy_seq_rows( slot_id, from, tokens, dst + static_cast<size_t>( snap_win_layers() ) * DSV4::WINDOW * row + keep_.counts_bytes(), true, stream );
 	if ( with_taps && ds_.loaded ) copy_taps( slot_id, tokens, dst + seq_state_bytes( from, tokens, false ), true, stream );
 	backend::stream_sync( stream );
 	return true;
@@ -3679,17 +3700,18 @@ bool DeepseekV41Pipeline::load_seq_state( int slot_id, int from, int tokens, boo
 				p += n;
 			}
 		}
+		keep_.load_counts( slot_id, src + static_cast<size_t>( snap_win_layers() ) * DSV4::WINDOW * row, stream );
 	}
-	copy_seq_rows( slot_id, from, tokens, src + static_cast<size_t>( snap_win_layers() ) * DSV4::WINDOW * row, false, stream );
+	copy_seq_rows( slot_id, from, tokens, src + static_cast<size_t>( snap_win_layers() ) * DSV4::WINDOW * row + keep_.counts_bytes(), false, stream );
 	if ( !kv_only && with_taps && ds_.loaded ) copy_taps( slot_id, tokens, src + seq_state_bytes( from, tokens, false ), false, stream );
 	backend::stream_sync( stream );
 	return true;
 }
 
-// The KV rows sit between the window rings (before) and the drafter's taps (after)
+// The KV rows sit between the window rings and route counts (before) and the drafter's taps (after)
 bool DeepseekV41Pipeline::seq_rows_span( int from, int tokens, bool with_taps, size_t* offset, size_t* bytes ) const {
 	if ( seq_state_bytes( from, tokens, with_taps ) == 0 ) return false;
-	*offset = static_cast<size_t>( snap_win_layers() ) * DSV4::WINDOW * DSV4::WIN_ROW;
+	*offset = static_cast<size_t>( snap_win_layers() ) * DSV4::WINDOW * DSV4::WIN_ROW + keep_.counts_bytes();
 	*bytes = seq_state_bytes( from, tokens, false ) - *offset;
 	return true;
 }

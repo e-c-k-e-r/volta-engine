@@ -7,6 +7,7 @@
 #include "engine/models/model.h"
 #include "engine/spec/dfly2.h"
 #include "engine/models/steer_host.h"
+#include "engine/models/keep_host.h"
 #include "engine/core/tensor.h"
 #include "engine/core/arena.h"
 #include "engine/core/comm.h"
@@ -150,7 +151,7 @@ public:
 	// Every cache is indexed by position, so a rewind needs no copy
 	void checkpoint_state( int slot_id, backend::stream_t stream = nullptr ) override { (void) slot_id; (void) stream; }
 	void rollback_state( int slot_id, backend::stream_t stream = nullptr ) override { (void) slot_id; (void) stream; }
-	void reset_state( int slot_id = 0 ) override { (void) slot_id; }
+	void reset_state( int slot_id = 0 ) override;   // (option keep: the slot's route counts and set)
 	// Prefix-cache snapshots: positions [from, tokens) store their compressed KV and index-key entries and their Engram ids; the state at `tokens`
 	// is the last WINDOW rows of every layer's window ring. Positions are even, so no 2:1 compression group is ever half filled at a boundary
 	int seq_align() const override { return 2; }
@@ -197,6 +198,9 @@ public:
 	// Folds the routes since the last pass into per-expert scores and exchanges the hottest cold experts with the coldest resident ones of the same
 	// bit width (same code size: the bytes trade places, no allocation moves)
 	bool rebalance_experts( backend::stream_t stream = nullptr ) override;
+	// Per-request expert pruning (option keep); with the expert tier, keep_select also makes the selected slots' experts resident
+	ENGINE_KEEP_HOOKS( keep_ )
+	void keep_select( int slot_id, backend::stream_t stream = nullptr ) override;
 
 private:
 	static int lm_shard_spans( int vocab, int tp, int rank ) { return vocab / 128 / tp + ( rank < vocab / 128 % tp ? 1 : 0 ); }
@@ -253,6 +257,7 @@ private:
 	// MXFP4 experts that do not all fit the arena (the original checkpoint, ~290 GB of codes): whole experts dealt to the ranks, their codes in the
 	// tier's device slots and pinned host memory, or with expert_stream read from the checkpoint before each layer's MoE (the scales stay on the device)
 	engine::modules::ExpertTier tier_;
+	engine::models::KeepHost keep_;
 	engine::comm::CollectiveRing* ring_ = nullptr;
 	backend::stream_t side_stream_ = nullptr;   // decode rows: the shared expert beside the routed experts (side_streams)
 	engine::core::GraphCache graphs_;

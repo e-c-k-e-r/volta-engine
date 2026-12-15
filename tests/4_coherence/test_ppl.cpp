@@ -16,8 +16,8 @@
 //   intact): only the last request of each session is used, and the rows it shares with an earlier session (the system prompt and tool schemas) run without
 //   adding to the Hessians, so every distinct token counts once; --tokens stops after N counted rows; --stride K counts every K-th chunk past that prefix
 //   (the others run without adding), spreading a token budget over long sessions instead of spending it on the first ones
-//   test_ppl --prompts DIR [--select hold|train] [--sessions N]   without --calibrate: perplexity of the assistant turns of the sessions (prefix rows run without logits; chat models are
-//   not trained on system and user text, whose loss is meaningless, so only the tokens between <|im_start|>assistant and <|im_end|> after the shared prefix are scored); --select hold takes every 10th session in name order, train the rest
+//   test_ppl --prompts DIR [--select hold|train|train-a|train-b] [--sessions N]   without --calibrate: perplexity of the assistant turns of the sessions (prefix rows run without logits; chat models are
+//   not trained on system and user text, whose loss is meaningless, so only the tokens between <|im_start|>assistant and <|im_end|> after the shared prefix are scored); --select hold takes every 10th session in name order, train the rest, train-a / train-b every other session of train
 //   test_ppl --model qwen4_exp --qbench qbench_prompts.md [--chunk C]   scores only the response tokens of each traced row (input as context), the
 //   quantity the checkpoint's model card reports as PPL
 // --model: qwen3_5 (the default), qwen4_exp, glm5_next, deepseek_v41 or gemma4 for that family's test checkpoint (tests/models.env), or a checkpoint directory.
@@ -139,7 +139,16 @@ int main( int argc, char** argv ) {
 		std::sort( leaves.begin(), leaves.end(), []( const std::string* a, const std::string* b ) { return *a < *b; } );
 		if ( !select.empty() ) {
 			std::vector<const std::string*> kept;
-			for ( size_t i = 0; i < leaves.size(); ++i ) if ( ( i % 10 == 0 ) == ( select == "hold" ) ) kept.push_back( leaves[i] );
+			// hold: every 10th session; train: the rest; train-a / train-b: every other session of train (the first, third, .. / the second, fourth, ..)
+			ENGINE_ASSERT( select == "hold" || select == "train" || select == "train-a" || select == "train-b", "test_ppl: --select is hold, train, train-a or train-b" );
+			size_t t = 0;
+			for ( size_t i = 0; i < leaves.size(); ++i ) {
+				const bool hold = i % 10 == 0;
+				if ( select == "hold" ) { if ( hold ) kept.push_back( leaves[i] ); continue; }
+				if ( hold ) continue;
+				if ( select == "train" || ( select == "train-a" ) == ( t % 2 == 0 ) ) kept.push_back( leaves[i] );
+				++t;
+			}
 			leaves = kept;
 		}
 		if ( max_sessions > 0 && static_cast<int>( leaves.size() ) > max_sessions ) leaves.resize( max_sessions );
@@ -155,6 +164,56 @@ int main( int argc, char** argv ) {
 		struct PrefixSnap { ModelCluster::SeqSnapshot snap; std::vector<int> ids; };   // the start that a family of sessions shares (their system prompt), restored instead of replayed
 		std::vector<PrefixSnap> snaps;
 		bool use_snap = !mtp_calib;
+		// GLM's turns are <|assistant|> ... up to the next role tag (<|user|>, <|observation|> or <|system|>, which the model emits to end its turn); Qwen's are <|im_start|>assistant\n ... <|im_end|>
+		const std::vector<int> open_assistant = tok.encode( glm ? "<|assistant|>" : ds ? "<｜Assistant｜>" : "<|im_start|>assistant\n", false );
+		std::vector<int> turn_end;
+		if ( ds ) { for ( const char* t : { "<｜end▁of▁sentence｜>", "<｜User｜>" } ) turn_end.push_back( tok.get_special_token( t ) ); }
+		else if ( glm ) { for ( const char* t : { "<|user|>", "<|observation|>", "<|system|>" } ) { const std::vector<int> e = tok.encode( t, false ); ENGINE_ASSERT( e.size() == 1, "test_ppl: a GLM role tag is not one token" ); turn_end.push_back( e[0] ); } }
+		else turn_end.push_back( tok.im_end_id() );
+		// the target tokens a session's assistant turns hold (after the opening tag, the turn's end included)
+		auto assistant_rows = [&]( const std::vector<int>& ids ) {
+			std::vector<char> in( ids.size(), 0 );
+			bool inside = false;
+			for ( size_t j = 0; j < ids.size(); ++j ) {
+				if ( inside ) {
+					in[j] = 1;
+					if ( std::find( turn_end.begin(), turn_end.end(), ids[j] ) != turn_end.end() ) inside = false;
+				}
+				else if ( j + open_assistant.size() <= ids.size() && std::equal( open_assistant.begin(), open_assistant.end(), ids.begin() + j ) ) {
+					inside = true;
+					j += open_assistant.size() - 1;
+				}
+			}
+			return in;
+		};
+		// route_rows (debug): the model's routing records name each row's slot and position; a marker {-1, slot, session, 0} goes into the same file
+		// when a slot takes a session (between forwards), and <file>.sessions lists each session's length and assistant-turn spans
+		const std::string& route_rows = engine::runtime::options().route_rows;
+		bool rr_first = true;
+		auto rr_session = [&]( int si, const std::vector<int>& ids ) {
+			if ( route_rows.empty() ) return;
+			if ( FILE* f = std::fopen( ( route_rows + ".sessions" ).c_str(), rr_first ? "w" : "a" ) ) {
+				const std::vector<char> in = assistant_rows( ids );
+				std::fprintf( f, "%d %zu", si, ids.size() );
+				for ( size_t j = 0; j < ids.size(); ++j ) {
+					if ( !in[j] || ( j > 0 && in[j - 1] ) ) continue;
+					size_t e = j;
+					while ( e < ids.size() && in[e] ) ++e;
+					std::fprintf( f, " %zu %zu", j, e );
+				}
+				std::fprintf( f, "\n" );
+				std::fclose( f );
+			}
+			rr_first = false;
+		};
+		auto rr_marker = [&]( int slot, int si ) {
+			if ( route_rows.empty() ) return;
+			if ( FILE* f = std::fopen( route_rows.c_str(), "ab" ) ) {
+				const int mk[4] = { -1, slot, si, 0 };
+				std::fwrite( mk, sizeof( int ), 4, f );
+				std::fclose( f );
+			}
+		};
 		if ( !calibrate ) {
 			// perplexity of the rows after the prefix the sessions share
 			std::vector<std::vector<int>> all_ids;
@@ -172,6 +231,7 @@ int main( int argc, char** argv ) {
 				}
 				all_ids.push_back( std::move( ids ) );
 			}
+			for ( size_t si = 0; si < all_ids.size(); ++si ) rr_session( static_cast<int>( si ), all_ids[si] );
 			size_t skip = all_ids.empty() ? 0 : all_ids[0].size();
 			for ( const auto& v : all_ids ) {
 				size_t k = 0;
@@ -187,12 +247,6 @@ int main( int argc, char** argv ) {
 			long n = 0;
 			PosBins sess_bins;
 			sess_bins.init( bin_edges );
-			// GLM's turns are <|assistant|> ... up to the next role tag (<|user|>, <|observation|> or <|system|>, which the model emits to end its turn); Qwen's are <|im_start|>assistant\n ... <|im_end|>
-			const std::vector<int> open_assistant = tok.encode( glm ? "<|assistant|>" : ds ? "<｜Assistant｜>" : "<|im_start|>assistant\n", false );
-			std::vector<int> turn_end;
-			if ( ds ) { for ( const char* t : { "<｜end▁of▁sentence｜>", "<｜User｜>" } ) turn_end.push_back( tok.get_special_token( t ) ); }
-			else if ( glm ) { for ( const char* t : { "<|user|>", "<|observation|>", "<|system|>" } ) { const std::vector<int> e = tok.encode( t, false ); ENGINE_ASSERT( e.size() == 1, "test_ppl: a GLM role tag is not one token" ); turn_end.push_back( e[0] ); } }
-			else turn_end.push_back( tok.im_end_id() );
 			// GLM / DeepSeek with a prefill window, several slots and glm_logit_rows over a window: the sessions packed one a slot, every window's
 			// chunks with all their logits (a streamed expert is read once a window), each row's NLL on the device where the logits are
 			const int sw = std::min( { mc.window_chunks(), engine::runtime::options().glm_logit_rows / std::max( chunk, 1 ), 16 } ),
@@ -223,7 +277,10 @@ int main( int argc, char** argv ) {
 				size_t next = 0;
 				auto take = [&]( int k ) {
 					slot_of[k] = next < all_ids.size() ? static_cast<int>( next++ ) : -1;
-					if ( slot_of[k] >= 0 ) mc.reset_slot( k );
+					if ( slot_of[k] >= 0 ) {
+						mc.reset_slot( k );
+						rr_marker( k, slot_of[k] );
+					}
 				};
 				for ( int k = 0; k < ss; ++k ) take( k );
 				const size_t R = static_cast<size_t>( sw ) * chunk;
@@ -488,21 +545,8 @@ int main( int argc, char** argv ) {
 						j += open_assistant.size() - 1;
 					}
 				}
-				if ( const std::string& rr = engine::runtime::options().route_rows; !rr.empty() ) {
-					// route_rows: the session's length and its assistant-turn spans [start, end) (token positions), in the order the sessions run
-					if ( FILE* f = std::fopen( ( rr + ".sessions" ).c_str(), si == 0 ? "w" : "a" ) ) {
-						std::fprintf( f, "%zu %zu", si, ids.size() );
-						for ( size_t j = 0; j < ids.size(); ++j ) {
-							if ( !in_assistant[j] || ( j > 0 && in_assistant[j - 1] ) ) continue;
-							size_t e = j;
-							while ( e < ids.size() && in_assistant[e] ) ++e;
-							std::fprintf( f, " %zu %zu", j, e );
-						}
-						std::fprintf( f, "\n" );
-						std::fclose( f );
-					}
-				}
 				mc.reset_slot( 0 );
+				rr_marker( 0, static_cast<int>( si ) );
 				// option keep: the rows whose input the model generated (an assistant turn's tokens but its last) are decode rows and route among the
 				// set the turn's prompt predicts (keep_select before them); the other rows are prompt rows on every expert (keep_clear), counted
 				const bool keep = mc.keep_enabled();
@@ -658,13 +702,15 @@ int main( int argc, char** argv ) {
 		const int pack_w = std::min( mc.window_chunks(), 16 ), pack_s = std::min( engine::runtime::options().max_slots, 16 );
 		if ( layered && !mtp_calib && pack_w > 1 && pack_s > 1 && chunk > pod::MAX_BATCH ) {
 			const size_t cap = static_cast<size_t>( mc.metadata().max_seq_len );
-			struct Job { std::vector<int> ids; size_t shared = 0, off = 0; };
+			struct Job { std::vector<int> ids; size_t shared = 0, off = 0; int leaf = -1; };
 			size_t next_leaf = 0;
 			long planned = 0;
 			auto next_job = [&]( Job& j ) {
 				while ( next_leaf < leaves.size() && planned < n_tokens ) {
+					const int leaf = static_cast<int>( next_leaf );
 					const std::string* text = leaves[next_leaf++];
 					j = Job{};
+					j.leaf = leaf;
 					for ( size_t at = 0; at < text->size(); ) {
 						size_t end = std::min( text->size(), at + 4096 );
 						if ( end < text->size() ) {
@@ -684,13 +730,14 @@ int main( int argc, char** argv ) {
 					if ( j.shared >= j.ids.size() ) continue;   // nothing of its own
 					planned += static_cast<long>( j.ids.size() - j.shared );
 					done.push_back( j.ids );
+					rr_session( j.leaf, j.ids );
 					return true;
 				}
 				return false;
 			};
 			std::vector<Job> act( pack_s );
 			std::vector<char> live( pack_s, 0 );
-			for ( int k = 0; k < pack_s; ++k ) if ( next_job( act[k] ) ) { live[k] = 1; mc.reset_slot( k ); }
+			for ( int k = 0; k < pack_s; ++k ) if ( next_job( act[k] ) ) { live[k] = 1; mc.reset_slot( k ); rr_marker( k, act[k].leaf ); }
 			std::printf( "[*] packed replay: %d sessions at a time, %d chunks of %d rows a window\n", pack_s, pack_w, chunk );
 			size_t sessions = 0;
 			for ( ;; ) {
@@ -740,7 +787,7 @@ int main( int argc, char** argv ) {
 					if ( act[k].off >= act[k].ids.size() ) {
 						++sessions;
 						std::printf( "[*] session %zu: %zu tokens, %zu shared; counted %ld, replayed %ld\n", sessions, act[k].ids.size(), act[k].shared, counted, replayed );
-						if ( next_job( act[k] ) ) mc.reset_slot( k );
+						if ( next_job( act[k] ) ) { mc.reset_slot( k ); rr_marker( k, act[k].leaf ); }
 						else live[k] = 0;
 					}
 					any = any || live[k];

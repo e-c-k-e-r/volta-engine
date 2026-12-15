@@ -619,25 +619,11 @@ void Glm5NextPipeline::keep_select( int slot_id, backend::stream_t stream ) {
 			moved, cold, std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - t0 ).count() );
 }
 
-// Debug (route_rows): {layer, rows, first position, K}, the rows' expert ids (int16) and routing weights (FP16), every forward of the MoE layers
+// Debug (route_rows): every forward's routing of the MoE layers, in dump_route_rows's records
 void Glm5NextPipeline::dump_route_rows( int layer, int m, backend::stream_t stream ) {
 	static const std::string& path = runtime::options().route_rows;
 	if ( path.empty() || rank_ != 0 ) return;
-	const int K = config_.top_k;
-	std::vector<int> ids( static_cast<size_t>( m ) * K );
-	std::vector<backend::half_t> w( ids.size() );
-	backend::stream_sync( stream );
-	backend::memcpy_async( ids.data(), state_.d_topk_indices, ids.size() * sizeof( int ), backend::Copy::D2H, stream );
-	backend::memcpy_async( w.data(), state_.d_topk_weights, w.size() * sizeof( backend::half_t ), backend::Copy::D2H, stream );
-	backend::stream_sync( stream );
-	std::vector<int16_t> ids16( ids.begin(), ids.end() );
-	if ( FILE* f = std::fopen( path.c_str(), "ab" ) ) {
-		const int hdr[4] = { layer, m, key_hint_ - m, K };
-		std::fwrite( hdr, sizeof( int ), 4, f );
-		std::fwrite( ids16.data(), sizeof( int16_t ), ids16.size(), f );
-		std::fwrite( w.data(), sizeof( backend::half_t ), w.size(), f );
-		std::fclose( f );
-	}
+	engine::models::dump_route_rows( path.c_str(), layer, m, config_.top_k, config_.top_k, d_rows_, state_.d_topk_indices, state_.d_topk_weights, stream );
 }
 
 bool Glm5NextPipeline::rebalance_experts( backend::stream_t stream ) {

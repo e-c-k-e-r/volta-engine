@@ -84,7 +84,7 @@ ENGINE_STUB void DSV4::concat_groups( const backend::half_t* in, backend::half_t
 	__builtin_unreachable();
 }
 
-ENGINE_STUB void DSV4::route( const backend::half_t* x, const backend::half_t* w_t, const float* bias, const float* bias_vl, const uint8_t* img_flags, const int* perm, int* idx_out, backend::half_t* w_out, float* scratch, int hidden, int experts, int top_k, float scale, int rows, backend::stream_t stream ) {
+ENGINE_STUB void DSV4::route( const backend::half_t* x, const backend::half_t* w_t, const float* bias, const float* bias_vl, const uint8_t* img_flags, const int* perm, int* idx_out, backend::half_t* w_out, float* scratch, int hidden, int experts, int top_k, float scale, int rows, backend::stream_t stream, const uint32_t*, const pod::BatchRows*, int, uint32_t*, const int*, int ) {
 	ENGINE_UNSUPPORTED( "DSV4::route" );
 	__builtin_unreachable();
 }

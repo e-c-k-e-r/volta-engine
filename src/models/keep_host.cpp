@@ -4,6 +4,7 @@
 #include "engine/runtime/options.h"
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <numeric>
 
@@ -128,6 +129,38 @@ void KeepHost::clear( int slot, backend::stream_t stream, bool zero_counts ) {
 
 void KeepHost::reset( int slot, backend::stream_t stream ) {
 	clear( slot, stream, true );
+}
+
+void dump_route_rows( const char* path, int layer, int rows, int top_k, int stride, const pod::BatchRows* d_rows, const int* d_idx, const backend::half_t* d_w,
+	backend::stream_t stream ) {
+	const size_t m = static_cast<size_t>( rows );
+	std::vector<int> slot( m ), pos( m ), ids( m * stride );
+	std::vector<backend::half_t> w( m * stride );
+	backend::stream_sync( stream );
+	const char* rows_base = reinterpret_cast<const char*>( d_rows );
+	backend::memcpy_async( slot.data(), rows_base + offsetof( pod::BatchRows, slot ), m * sizeof( int ), backend::Copy::D2H, stream );
+	backend::memcpy_async( pos.data(), rows_base + offsetof( pod::BatchRows, pos ), m * sizeof( int ), backend::Copy::D2H, stream );
+	backend::memcpy_async( ids.data(), d_idx, ids.size() * sizeof( int ), backend::Copy::D2H, stream );
+	backend::memcpy_async( w.data(), d_w, w.size() * sizeof( backend::half_t ), backend::Copy::D2H, stream );
+	backend::stream_sync( stream );
+	std::vector<int16_t> slot16( m ), ids16( m * top_k );
+	std::vector<backend::half_t> w_k( m * top_k );
+	for ( size_t r = 0; r < m; ++r ) {
+		slot16[r] = static_cast<int16_t>( slot[r] );
+		for ( int k = 0; k < top_k; ++k ) {
+			ids16[r * top_k + k] = static_cast<int16_t>( ids[r * stride + k] );
+			w_k[r * top_k + k] = w[r * stride + k];
+		}
+	}
+	if ( FILE* f = std::fopen( path, "ab" ) ) {
+		const int hdr[4] = { layer, rows, top_k, -2 };
+		std::fwrite( hdr, sizeof( int ), 4, f );
+		std::fwrite( slot16.data(), sizeof( int16_t ), m, f );
+		std::fwrite( pos.data(), sizeof( int ), m, f );
+		std::fwrite( ids16.data(), sizeof( int16_t ), ids16.size(), f );
+		std::fwrite( w_k.data(), sizeof( backend::half_t ), w_k.size(), f );
+		std::fclose( f );
+	}
 }
 
 } // namespace engine::models

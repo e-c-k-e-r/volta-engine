@@ -1642,15 +1642,19 @@ void route_partial_kernel( const half* __restrict__ x, const half* __restrict__ 
 // One block per row, a thread per expert (whole warps): the scores, then the top_k by rank without sequential rounds (moe.cu's
 // router_select_kernel): every warp ranks its 32 biased scores against each other (larger, or equal with the lower index, ranks first) and
 // its top_k go to a packed candidate list (lanes past the experts as -inf), and the candidates are ranked against each other; the weights
-// are the chosen experts' unbiased scores over their sum (summed in rank order)
+// are the chosen experts' unbiased scores over their sum (summed in rank order). Option keep: an expert outside the row's slot's set ranks
+// below every allowed one (its biased score -inf; the weights use the chosen experts' scores, so they are as without the set), and a prompt
+// row (its slot not yet selected) counts its choices; both by engine id
 __global__ __launch_bounds__( 512 )
 void route_select_kernel( const float* __restrict__ part, const float* __restrict__ bias, const float* __restrict__ bias_vl, const uint8_t* __restrict__ img_flags, const int* __restrict__ perm, int* __restrict__ idx_out, half* __restrict__ w_out,
-	int experts, int top_k, float scale, int splits ) {
+	int experts, int top_k, float scale, int splits, const uint32_t* __restrict__ keep_mask, const pod::BatchRows* __restrict__ rows_desc, int keep_stride,
+	uint32_t* __restrict__ keep_counts, const int* __restrict__ keep_active, int counts_stride ) {
 	__shared__ float s_raw[512];
 	__shared__ float c_val[16 * 16];
 	__shared__ int c_idx[16 * 16];
 	__shared__ int chosen[16];
 	const int r = blockIdx.x, e = threadIdx.x, lane = e & 31, warp = e >> 5;
+	const int kslot = keep_mask != nullptr || keep_counts != nullptr ? rows_desc->slot[r] : 0;
 	float s = 0.0f, b = -FLT_MAX;
 	if ( e < experts ) {
 		float acc = 0.0f;
@@ -1659,6 +1663,10 @@ void route_select_kernel( const float* __restrict__ part, const float* __restric
 		s = sqrtf( sp );
 		b = s + ( ( img_flags != nullptr && bias_vl != nullptr && img_flags[r] ) ? bias_vl[e] : bias[e] );
 		b = b != b ? -FLT_MAX : b;
+		if ( keep_mask != nullptr ) {
+			const int id = perm ? perm[e] : e;
+			if ( !( ( keep_mask[static_cast<size_t>( kslot ) * keep_stride + ( id >> 5 )] >> ( id & 31 ) ) & 1u ) ) b = -INFINITY;
+		}
 	}
 	s_raw[e] = s;
 	{
@@ -1696,8 +1704,10 @@ void route_select_kernel( const float* __restrict__ part, const float* __restric
 	float sum = 0.0f;
 	for ( int k = 0; k < top_k; ++k ) sum += __shfl_sync( 0xffffffff, sk, k );
 	if ( lane < top_k ) {
-		idx_out[r * top_k + lane] = perm ? perm[ck] : ck;
+		const int id = perm ? perm[ck] : ck;
+		idx_out[r * top_k + lane] = id;
 		w_out[r * top_k + lane] = __float2half_rn( sk / ( sum + 1e-20f ) * scale );
+		if ( keep_counts != nullptr && keep_active[kslot] == 0 ) atomicAdd( keep_counts + static_cast<size_t>( kslot ) * counts_stride + id, 1u );
 	}
 }
 
@@ -1993,9 +2003,12 @@ void DSV4::concat_groups( const half* in, half* out, int groups, int n, int rows
 }
 
 void DSV4::route( const half* x, const half* w_t, const float* bias, const float* bias_vl, const uint8_t* img_flags, const int* perm, int* idx_out, half* w_out, float* scratch, int hidden, int experts, int top_k,
-	float scale, int rows, cudaStream_t stream ) {
+	float scale, int rows, cudaStream_t stream, const uint32_t* keep_mask, const pod::BatchRows* d_rows, int keep_stride, uint32_t* keep_counts, const int* keep_active,
+	int counts_stride ) {
 	ENGINE_ASSERT( experts <= 512 && experts % 8 == 0 && top_k <= 16 && hidden % ( ROUTE_SPLITS * 8 ) == 0,
 		"DSV4::route: at most 512 experts (a multiple of 8), top 16, hidden a multiple of 128" );
+	ENGINE_ASSERT( ( keep_mask == nullptr && keep_counts == nullptr ) || ( d_rows != nullptr && ( keep_mask == nullptr || keep_stride * 32 >= experts ) &&
+		( keep_counts == nullptr || keep_active != nullptr ) ), "DSV4::route: keep_mask / keep_counts need the rows' slots" );
 	// Prefill chunks: the logits as one tensor-core GEMM (the weight read once a chunk, not once a row). Its sums run in another order than the
 	// decode kernel's, so a prompt row's routing can differ from a decode row's at a near-tie, as on the other models' prefill routers
 	int splits = ROUTE_SPLITS;
@@ -2004,7 +2017,8 @@ void DSV4::route( const half* x, const half* w_t, const float* bias, const float
 		splits = 1;
 	}
 	else route_partial_kernel<<<dim3( rows, ROUTE_SPLITS, ( experts / 8 + kRouteOctets - 1 ) / kRouteOctets ), 8 * kRouteOctets, 0, stream>>>( x, w_t, scratch, hidden, experts );
-	route_select_kernel<<<rows, ( experts + 31 ) / 32 * 32, 0, stream>>>( scratch, bias, bias_vl, img_flags, perm, idx_out, w_out, experts, top_k, scale, splits );
+	route_select_kernel<<<rows, ( experts + 31 ) / 32 * 32, 0, stream>>>( scratch, bias, bias_vl, img_flags, perm, idx_out, w_out, experts, top_k, scale, splits, keep_mask,
+		d_rows, keep_stride, keep_counts, keep_active, counts_stride );
 }
 
 void DSV4::hc_collapse_norm( const float* streams, const float* pre, const half* norm_w, half* out, float* post, float post_scale, int hidden, float eps, int rows,

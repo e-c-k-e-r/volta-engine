@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/core/arena.h"
+#include "engine/core/batch.h"
 #include "engine/backend/types.h"
 #include <cstdint>
 #include <vector>
@@ -33,7 +34,8 @@ public:
 	// Counts zeroed, every expert allowed (a new sequence in the slot)
 	void reset( int slot, backend::stream_t stream );
 	// The experts [first, first + count) of `layer` that some selected slot keeps (want[e - first] = 1), for the expert tier's residency
-	void wanted( int layer, int first, int count, std::vector<uint8_t>& want ) const;	// Prefix-cache snapshots: the slot's counts (counts_bytes() of them; 0 while off) to and from host memory, stream-ordered
+	void wanted( int layer, int first, int count, std::vector<uint8_t>& want ) const;
+	// Prefix-cache snapshots: the slot's counts (counts_bytes() of them; 0 while off) to and from host memory, stream-ordered
 	size_t counts_bytes() const { return on() ? static_cast<size_t>( layers_ ) * experts_ * sizeof( uint32_t ) : 0; }
 	void save_counts( int slot, void* host_dst, backend::stream_t stream ) const;
 	void load_counts( int slot, const void* host_src, backend::stream_t stream );
@@ -50,6 +52,12 @@ private:
 	std::vector<uint32_t> h_mask_;     // [slots][layers][E / 32]: the source of each slot's last copy (kept until the next)
 	std::vector<int> h_active_;        // [slots]
 };
+
+// Debug route_rows (the predictor's fitting data): appends a record of a routed block to the file, rank 0's business: int32 {layer, rows, K, -2},
+// the rows' slots (int16) and positions (int32) from d_rows, then the chosen experts (int16, rows x K) and their weights (FP16), read from d_idx /
+// d_w with `stride` entries a row. test_ppl puts markers {-1, slot, session, 0} between forwards (keep_fit.py reads both)
+void dump_route_rows( const char* path, int layer, int rows, int top_k, int stride, const pod::BatchRows* d_rows, const int* d_idx, const backend::half_t* d_w,
+	backend::stream_t stream );
 
 // The Model overrides of a pipeline that owns a KeepHost named `host`; the pipeline defines keep_select itself (KeepHost::select, plus the
 // experts it moves for the selected sets)

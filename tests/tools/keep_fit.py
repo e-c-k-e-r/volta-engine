@@ -1,7 +1,7 @@
 """Per-request expert prediction (KEEP, arXiv 2611.36547) fitted and checked offline on route_rows dumps.
 
-A run of test_ppl --prompts DIR with route_rows=<file> writes every row's routing (<file>) and the sessions' assistant-turn spans
-(<file>.sessions). Every assistant turn of a session is one sample: its prompt is every row before the turn (prefilled, all experts), its
+A run of test_ppl --prompts DIR with route_rows=<file> (scoring, packed scoring or the packed calibration replay) writes every routed block's rows
+with their slots and positions (<file>), markers naming the session each slot holds, and the sessions' assistant-turn spans (<file>.sessions). Every assistant turn of a session is one sample: its prompt is every row before the turn (prefilled, all experts), its
 decode rows are the turn's tokens but the last (each row's input is a token the model generated). Per MoE layer:
   r = the prompt rows' expert counts / (K * prompt rows)                       (the prefill's activation rate, the predictor's input)
   s = the decode rows' routing weights summed per expert, normalised to 1        (the decode importance the kept set should cover)
@@ -11,74 +11,84 @@ this prints the share of the decode rows' routing weight (mass) and of their (ro
 other choices: the prompt's own top N (prefill frequency), one static top N a layer (the train decode weight), and the oracle (the
 turn's own top N, an upper bound). Union: the experts that two held-out requests' kept sets need together, as a share of E.
 
-  keep_fit.py --experts E --dumps a.bin b.bin ... [--sparsity 0.5,0.65,0.75] [--out predictors.bin]   (--out: the engine's option keep file)
+  keep_fit.py --experts E --dumps a.bin b.bin ... [--hold-dumps c.bin ...] [--sparsity 0.5,0.65,0.75] [--out predictors.bin]   (--out: the engine's option keep file)
 """
 import argparse, os, sys
 import numpy as np
 
 
 def read_sessions(path):
-    out = []
+    out = {}
     for line in open(path + '.sessions'):
         v = [int(x) for x in line.split()]
-        out.append((v[0], v[1], [(v[i], v[i + 1]) for i in range(2, len(v), 2)]))
+        out[v[0]] = (v[1], [(v[i], v[i + 1]) for i in range(2, len(v), 2)])
     return out
 
 
-def read_routes(path, n_sessions):
-    """Per session: ids [L, P, K] int16 and weights [L, P, K] float32 over the positions the run forwarded."""
+def read_routes(path, meta):
+    """Per session of the dump: ids [L, P, K] int16 (-1 where no row was recorded) and weights [L, P, K] float32. Records {layer, rows, K, -2}
+    carry each row's slot and position; markers {-1, slot, session, 0} name the session a slot holds from then on."""
     raw = np.fromfile(path, dtype=np.uint8)
-    off, recs = 0, []
+    recs, off, L, K = [], 0, 0, 0
     while off < raw.size:
-        layer, m, pos, K = np.frombuffer(raw[off:off + 16].tobytes(), dtype=np.int32)
+        h = np.frombuffer(raw[off:off + 16].tobytes(), dtype=np.int32)
         off += 16
-        ids = np.frombuffer(raw[off:off + 2 * m * K].tobytes(), dtype=np.int16).reshape(m, K)
-        off += 2 * m * K
-        w = np.frombuffer(raw[off:off + 2 * m * K].tobytes(), dtype=np.float16).reshape(m, K).astype(np.float32)
-        off += 2 * m * K
-        recs.append((int(layer), int(m), int(pos), int(K), ids, w))
-    L = max(r[0] for r in recs) + 1
-    L0 = min(r[0] for r in recs)   # the first MoE layer (a model's dense layers record nothing)
-    K = recs[0][3]
-    sessions, cur = [], None
-    for layer, m, pos, k, ids, w in recs:
-        if layer == L0 and pos == 0:
-            cur = []
-            sessions.append(cur)
-        cur.append((layer, pos, ids, w))
-    assert len(sessions) == n_sessions, f'{path}: {len(sessions)} sessions in the dump, {n_sessions} in .sessions'
-    out = []
-    for recs_s in sessions:
-        P = max(pos + ids.shape[0] for _, pos, ids, _ in recs_s)
-        I = np.full((L, P, K), -1, np.int16)
-        W = np.zeros((L, P, K), np.float32)
-        for layer, pos, ids, w in recs_s:
-            I[layer, pos:pos + ids.shape[0]] = ids
-            W[layer, pos:pos + ids.shape[0]] = w
-        out.append((I, W))
+        if h[0] == -1:
+            recs.append(('m', int(h[1]), int(h[2])))
+            continue
+        assert h[3] == -2, f'{path}: not a route_rows record at byte {off - 16}'
+        layer, m, k = int(h[0]), int(h[1]), int(h[2])
+        slot = np.frombuffer(raw[off:off + 2 * m].tobytes(), dtype=np.int16); off += 2 * m
+        pos = np.frombuffer(raw[off:off + 4 * m].tobytes(), dtype=np.int32); off += 4 * m
+        ids = np.frombuffer(raw[off:off + 2 * m * k].tobytes(), dtype=np.int16).reshape(m, k); off += 2 * m * k
+        w = np.frombuffer(raw[off:off + 2 * m * k].tobytes(), dtype=np.float16).reshape(m, k); off += 2 * m * k
+        recs.append(('r', layer, slot, pos, ids, w))
+        L, K = max(L, layer + 1), k
+    cur, out = {}, {}
+    for r in recs:
+        if r[0] == 'm':
+            cur[r[1]] = r[2]
+            continue
+        _, layer, slot, pos, ids, w = r
+        for sl in np.unique(slot):
+            si = cur.get(int(sl))
+            if si is None or si not in meta:
+                continue
+            sel = slot == sl
+            if si not in out:
+                n = meta[si][0]
+                out[si] = (np.full((L, n, K), -1, np.int16), np.zeros((L, n, K), np.float32))
+            I, W = out[si]
+            p = pos[sel]
+            ok = p < I.shape[1]
+            I[layer, p[ok]] = ids[sel][ok]
+            W[layer, p[ok]] = w[sel][ok]
     return out, L, K
 
 
-def samples(dumps, E):
-    """(hold, prompt rows, r [L, E], s [L, E], decode picks [L, D, K]) per assistant turn."""
+def samples(dumps, E, hold_dumps=()):
+    """(hold, prompt rows, r [L, E], s [L, E], decode picks [L, D, K] or None, kind) per assistant turn. Without hold_dumps every 10th session of
+    each dump is held out (test_ppl --select hold's rule); with them, the dumps train and hold_dumps hold out."""
     out = []
-    for path in dumps:
-        sess = read_sessions(path)
-        routes, L, K = read_routes(path, len(sess))
-        for (si, n, spans), (I, W) in zip(sess, routes):
-            for a, e in spans:
+    for path, forced in [(p, None) for p in dumps] + [(p, True) for p in hold_dumps]:
+        meta = read_sessions(path)
+        routes, L, K = read_routes(path, meta)
+        for si, (I, W) in sorted(routes.items()):
+            hold = (si % 10 == 0) if forced is None and not hold_dumps else bool(forced)
+            for a, e in meta[si][1]:
                 d0, d1 = a, min(e - 1, I.shape[1])
-                if a < 1 or d1 - d0 < 4:
+                if a < 1 or d1 - d0 < 4 or (I[:, d0:d1] >= 0).sum() < 4:
                     continue
                 r = np.zeros((L, E), np.float32)
                 s = np.zeros((L, E), np.float32)
                 for l in range(L):   # (layers without routes, a model's dense layers: all zero)
                     ip = I[l, :a].ravel().astype(np.int64)
                     idd, wd = I[l, d0:d1].ravel().astype(np.int64), W[l, d0:d1].ravel()
-                    r[l] = np.bincount(ip[ip >= 0], minlength=E)[:E] / (K * a)
+                    c = np.bincount(ip[ip >= 0], minlength=E)[:E].astype(np.float32)
+                    r[l] = c / max(c.sum(), 1.0)   # the prompt rows' activation rate (counts over all routes)
                     s[l] = np.bincount(idd[idd >= 0], weights=wd[idd >= 0], minlength=E)[:E]
                     s[l] /= max(s[l].sum(), 1e-12)
-                out.append((si % 10 == 0, a, r, s, I[:, d0:d1].astype(np.int64) if si % 10 == 0 else None, os.path.basename(path).split('.')[0]))
+                out.append((hold, a, r, s, I[:, d0:d1].astype(np.int64) if hold else None, os.path.basename(path).split('.')[0]))
     return out, L, K
 
 
@@ -100,13 +110,14 @@ def coverage(kept, s, picks, E):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--dumps', nargs='+', required=True)
+    ap.add_argument('--hold-dumps', nargs='*', default=[], help='dumps whose sessions are all held out (then --dumps only train)')
     ap.add_argument('--experts', type=int, required=True, help='routed experts a layer (Qwen4-35B-A3B 256)')
     ap.add_argument('--sparsity', default='0.5,0.65,0.75')
     ap.add_argument('--lam', default='1e-3,1e-2,1e-1,1,10')
     ap.add_argument('--out', default='')
     a = ap.parse_args()
     E = a.experts
-    data, L, K = samples(a.dumps, E)
+    data, L, K = samples(a.dumps, E, a.hold_dumps)
     tr = [d for d in data if not d[0]]
     ho = [d for d in data if d[0]]
     print(f'{len(data)} turns ({len(tr)} train, {len(ho)} held out), {L} layers, {E} experts, top {K}')

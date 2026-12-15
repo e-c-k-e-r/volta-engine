@@ -1345,26 +1345,11 @@ void Qwen4ExpPipeline::dump_router( int m, backend::stream_t stream ) {
 	}
 }
 
-// Debug (route_rows): record {layer, rows, first position, K}, the rows' expert ids (int16) and routing weights (FP16), every forward of the
-// stack's layers (the MTP block's are left out)
+// Debug (route_rows): every forward's routing of the stack's layers (the MTP block's are left out), in dump_route_rows's records
 void Qwen4ExpPipeline::dump_route_rows( const Qwen4ExpLayerWeights& lw, int m, backend::stream_t stream ) {
 	static const std::string& path = runtime::options().route_rows;
 	if ( path.empty() || rank_ != 0 || &lw < layers_.data() || &lw >= layers_.data() + layers_.size() ) return;
-	const int K = config_.top_k;
-	std::vector<int> ids( static_cast<size_t>( m ) * K );
-	std::vector<backend::half_t> w( ids.size() );
-	backend::stream_sync( stream );
-	backend::memcpy_async( ids.data(), topk_idx_, ids.size() * sizeof( int ), backend::Copy::D2H, stream );
-	backend::memcpy_async( w.data(), topk_w_, w.size() * sizeof( backend::half_t ), backend::Copy::D2H, stream );
-	backend::stream_sync( stream );
-	std::vector<int16_t> ids16( ids.begin(), ids.end() );
-	if ( FILE* f = std::fopen( path.c_str(), "ab" ) ) {
-		const int hdr[4] = { static_cast<int>( &lw - layers_.data() ), m, key_hint_ - m, K };
-		std::fwrite( hdr, sizeof( int ), 4, f );
-		std::fwrite( ids16.data(), sizeof( int16_t ), ids16.size(), f );
-		std::fwrite( w.data(), sizeof( backend::half_t ), w.size(), f );
-		std::fclose( f );
-	}
+	engine::models::dump_route_rows( path.c_str(), static_cast<int>( &lw - layers_.data() ), m, config_.top_k, config_.top_k, d_rows_, topk_idx_, topk_w_, stream );
 }
 
 // Debug (router_dump): record {layer, rows, first position, 16}, the rows' 16 largest router logits as expert ids (int16, rows x 16) and logits
