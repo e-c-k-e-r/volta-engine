@@ -110,10 +110,10 @@ std::string effort_for( engine::loader::ModelFamily fam, const std::string& e, b
 		return "xhigh";
 	}
 	if ( fam == engine::loader::ModelFamily::DEEPSEEK ) {
-		// DeepSeek-V4.1 takes a 1-100 budget or low (50) / high (75) / max (100)
+		// DeepSeek-V4.1 takes a 1-100 budget or low (50) / high (75) / max (100); the names map as its chat template's effort_map does
+		// (minimal and low 50, medium, high and xhigh 75, max 100)
 		if ( e == "minimal" || e == "low" ) return "low";
-		if ( e == "medium" ) return "60";
-		if ( e == "high" ) return "high";
+		if ( e == "medium" || e == "high" || e == "xhigh" ) return "high";
 		return "max";
 	}
 	if ( fam == engine::loader::ModelFamily::GLM ) {
@@ -791,6 +791,8 @@ bool start_chat( engine::runtime::Generator& gen, const ServerConfig& cfg, ChatR
 		err->message = "steer_probe needs the steer option";
 		return false;
 	}
+	// a request that does not name steer_probe gets the server's steer_probe_default (with steering on)
+	if ( !req.steer_probe_set ) req.steer_probe = engine::runtime::options().steer_probe_default && gen.steer_enabled();
 	if ( std::string why; !gen.check_steer( req.steer_vector, req.steer_scope, &why ) ) {
 		err->message = why;
 		return false;

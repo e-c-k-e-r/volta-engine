@@ -100,7 +100,8 @@ void Generator::probe_slot( int s ) {
 	cluster_.steer_range( &sfirst, &scount );
 	if ( !layer_range( opt.steer_band, NL / 3, 2 * NL / 3, NL, &b0, &b1 ) || !layer_range( !slot.req.probe_edit_layers.empty() ? slot.req.probe_edit_layers : opt.steer_edit_layers, sd.lo_num * NL / sd.lo_den, sd.hi_num * NL / sd.hi_den, NL, &e0, &e1 ) ||
 		e0 < b0 || e1 > b1 || e0 < sfirst || e1 >= sfirst + scount ) {
-		LOG_ERROR( "[steer] probe skipped: the edit layers %d-%d must lie inside the band and inside steer_layers %d-%d\n", e0, e1, sfirst, sfirst + scount - 1 );
+		LOG_ERROR( "[steer] probe skipped: the edit layers %d-%d must lie inside the band %d-%d (steer_band) and inside steer_layers %d-%d\n", e0, e1, b0, b1, sfirst,
+			sfirst + scount - 1 );
 		return;
 	}
 	if ( n + kLookahead + 64 >= cluster_.metadata().max_seq_len ) {

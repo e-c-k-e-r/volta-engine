@@ -25,7 +25,7 @@ On `/v1/chat/completions` and `/v1/messages`, as top-level keys of the body:
 | `steer_scale` | multiplies the strengths of the `add` entries (default `steer_scale` option) |
 | `steer_scope` | comma list of `prompt`, `think`, `answer`, `generated`, `all` (default: the file's own) |
 | `think_penalty` | logit taken off the reflection markers inside the reasoning block (default `think_penalty` option, 0 = off) |
-| `steer_probe` | run the probe below before the real prefill |
+| `steer_probe` | run the probe below before the real prefill (default: the `steer_probe_default` option, off; with it on, a request opts out with `false`) |
 | `probes` | probe files to score (list or comma string of names in `steer_dir`; default the `probe` option), reported in the usage; see "Probes" |
 | `steer_gate_threshold`, `steer_edit_strength`, `steer_hedge_strength`, `steer_push`, `steer_directions`, `steer_keep_norm` | per-request values of the probe options |
 

@@ -506,7 +506,10 @@ public:
 		if ( j.contains( "steer_directions" ) && j["steer_directions"].is_number() ) r.probe_directions = j["steer_directions"].get<float>();
 		if ( j.contains( "steer_keep_norm" ) && ( j["steer_keep_norm"].is_number() || j["steer_keep_norm"].is_boolean() ) ) r.probe_keep_norm = j["steer_keep_norm"].is_boolean() ? ( j["steer_keep_norm"].get<bool>() ? 1.0f : 0.0f ) : j["steer_keep_norm"].get<float>();
 		if ( j.contains( "steer_edit_layers" ) && j["steer_edit_layers"].is_string() ) r.probe_edit_layers = j["steer_edit_layers"].get<std::string>();
-		if ( j.contains( "steer_probe" ) && j["steer_probe"].is_boolean() ) r.steer_probe = j["steer_probe"].get<bool>();
+		if ( j.contains( "steer_probe" ) && j["steer_probe"].is_boolean() ) {
+			r.steer_probe = j["steer_probe"].get<bool>();
+			r.steer_probe_set = true;
+		}
 		if ( j.contains( "think_penalty" ) && j["think_penalty"].is_number() ) r.think_penalty = j["think_penalty"].get<float>();
 		*out = std::move( r );
 		return true;

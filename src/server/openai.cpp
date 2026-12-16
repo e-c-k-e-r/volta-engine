@@ -267,7 +267,10 @@ bool generation_options( const json& j, ChatRequest* r, ApiError* err ) {
 	if ( j.contains( "steer_directions" ) && j["steer_directions"].is_number() ) r->probe_directions = j["steer_directions"].get<float>();
 	if ( j.contains( "steer_keep_norm" ) && ( j["steer_keep_norm"].is_number() || j["steer_keep_norm"].is_boolean() ) ) r->probe_keep_norm = j["steer_keep_norm"].is_boolean() ? ( j["steer_keep_norm"].get<bool>() ? 1.0f : 0.0f ) : j["steer_keep_norm"].get<float>();
 	if ( j.contains( "steer_edit_layers" ) && j["steer_edit_layers"].is_string() ) r->probe_edit_layers = j["steer_edit_layers"].get<std::string>();
-	if ( j.contains( "steer_probe" ) && j["steer_probe"].is_boolean() ) r->steer_probe = j["steer_probe"].get<bool>();
+	if ( j.contains( "steer_probe" ) && j["steer_probe"].is_boolean() ) {
+		r->steer_probe = j["steer_probe"].get<bool>();
+		r->steer_probe_set = true;
+	}
 	if ( j.contains( "think_penalty" ) && j["think_penalty"].is_number() ) r->think_penalty = j["think_penalty"].get<float>();
 	return true;
 }
@@ -455,6 +458,15 @@ public:
 			if ( j.contains( key ) && j[key].is_number_integer() ) r.thinking_budget = j[key].get<int>();
 		}
 		if ( j.contains( "enable_thinking" ) && j["enable_thinking"].is_boolean() ) r.enable_thinking = j["enable_thinking"].get<bool>() ? 1 : 0;
+		// DeepSeek's API form (SillyTavern and others send it on chat completions too): thinking { type: enabled | adaptive | disabled,
+		// budget_tokens }, as on the Anthropic endpoint
+		if ( j.contains( "thinking" ) && j["thinking"].is_object() ) {
+			const json& t = j["thinking"];
+			const std::string type = t.value( "type", std::string() );
+			if ( type == "enabled" || type == "adaptive" ) r.enable_thinking = 1;
+			else if ( type == "disabled" ) r.enable_thinking = 0;
+			if ( type == "enabled" && t.contains( "budget_tokens" ) && t["budget_tokens"].is_number_integer() ) r.thinking_budget = t["budget_tokens"].get<int>();
+		}
 		if ( j.contains( "chat_template_kwargs" ) && j["chat_template_kwargs"].is_object() ) {
 			const json& k = j["chat_template_kwargs"];
 			if ( k.contains( "enable_thinking" ) && k["enable_thinking"].is_boolean() ) r.enable_thinking = k["enable_thinking"].get<bool>() ? 1 : 0;

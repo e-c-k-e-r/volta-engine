@@ -86,6 +86,7 @@ struct ChatRequest {
 	float probe_threshold = NAN, probe_edit_strength = NAN, probe_hedge_strength = NAN, probe_push = NAN, probe_directions = NAN, probe_keep_norm = NAN;   // per-request values of the probe options (NaN = the option)
 	std::string probe_edit_layers;   // per-request steer_edit_layers (empty = the option)
 	bool steer_probe = false;   // the steering probe reads the prompt first and applies its direction clamps when the gate fires
+	bool steer_probe_set = false;   // the request named steer_probe (else the server's steer_probe_default applies)
 	float think_penalty = -1.0f;
 	// Anthropic messages: a prompt or a prompt + max_tokens that does not fit the context window is refused with the API's own errors
 	// ("prompt is too long: N tokens > W maximum", "input length and `max_tokens` exceed context limit: N + M > W"), which clients such as
