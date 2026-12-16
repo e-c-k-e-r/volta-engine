@@ -414,6 +414,14 @@ private:
 	std::vector<float> ttft_ring_ = std::vector<float>( 256, 0.0f );
 	size_t gap_n_ = 0, ttft_n_ = 0;
 	mutable std::deque<HistorySample> history_;
+	// prefill calls finished since the history last took them in: a call runs for seconds (a prefill window is one layer-by-layer pass) and the
+	// prefilled-token counter moves only at its end, so the history spreads each call's tokens over the seconds it ran
+	struct PrefillSpan {
+		std::chrono::steady_clock::time_point t0, t1;
+		double tokens = 0.0;
+	};
+	mutable std::vector<PrefillSpan> pf_spans_;
+	void note_prefill( std::chrono::steady_clock::time_point t0, int tokens );
 	mutable std::chrono::steady_clock::time_point hist_last_;
 	mutable uint64_t hist_out_ = 0, hist_pf_ = 0;
 	ExpertStats experts_;

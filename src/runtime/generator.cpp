@@ -834,6 +834,7 @@ bool Generator::prefill_slot( int s, int budget ) {
 			int first = cluster_.prefill( prompt.data() + pos, n - pos, s, 0, slot.sp.host() ? &first_cands : nullptr, pos );
 			slot.metrics.prefill_ms += std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - t_pf ).count();
 			tokens_prefilled_.fetch_add( static_cast<uint64_t>( n - pos ), std::memory_order_relaxed );
+			note_prefill( t_pf, n - pos );
 			if ( slot.sp.host() ) {
 				first_raw = first_cands;
 				penalize( first_cands, slot.sp, nullptr, 0 );
@@ -855,6 +856,7 @@ bool Generator::prefill_slot( int s, int budget ) {
 		cluster_.prefill( prompt.data() + pos, seg_end - pos, s, 0, nullptr, pos );
 		slot.metrics.prefill_ms += std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - t_pf ).count();
 		tokens_prefilled_.fetch_add( static_cast<uint64_t>( seg_end - pos ), std::memory_order_relaxed );
+		note_prefill( t_pf, seg_end - pos );
 		fed += seg_end - pos;
 		pos = seg_end;
 		if ( is_cp && seg_end == end ) {
@@ -1421,23 +1423,48 @@ void Generator::publish_slots() {
 	tick_history_locked( now );
 }
 
+void Generator::note_prefill( std::chrono::steady_clock::time_point t0, int tokens ) {
+	if ( tokens <= 0 ) return;
+	std::unique_lock<std::mutex> lock( metrics_mtx_ );
+	pf_spans_.push_back( { t0, std::chrono::steady_clock::now(), static_cast<double>( tokens ) } );
+}
+
 void Generator::tick_history_locked( std::chrono::steady_clock::time_point now ) const {
 	int active = 0;
 	for ( int s = 0; s < MAX_SLOTS; ++s ) active += slot_view_[s].active ? 1 : 0;
 	const double behind = std::chrono::duration<double>( now - hist_last_ ).count();
 	if ( behind < 1.0 ) return;
 	const uint64_t out = tokens_out_.load( std::memory_order_relaxed ), pf = tokens_prefilled_.load( std::memory_order_relaxed );
-	// the counters moved over `behind` seconds; seconds with nothing in them are zero rate
+	// the decode counter over the seconds since the last sample (seconds with nothing in them are zero rate); the prefill comes from the calls'
+	// spans below
 	const int secs = static_cast<int>( MIN( behind, 3600.0 ) );
 	for ( int i = 0; i < secs; ++i ) {
 		HistorySample h;
 		h.t = std::chrono::duration<double>( hist_last_ - boot_time_ ).count() + i + 1;
 		const bool last = i == secs - 1;
 		h.decode_tok_s = last ? static_cast<float>( ( out - hist_out_ ) / behind ) : 0.0f;
-		h.prefill_tok_s = last ? static_cast<float>( ( pf - hist_pf_ ) / behind ) : 0.0f;
 		h.active = last ? active : 0;
 		history_.push_back( h );
 	}
+	// each finished prefill call's tokens over the seconds it ran, the samples already written included; the part past the last written
+	// second waits for the next one
+	const double t_end = history_.empty() ? 0.0 : history_.back().t;
+	std::vector<PrefillSpan> keep;
+	for ( const PrefillSpan& sp : pf_spans_ ) {
+		const double s0 = std::chrono::duration<double>( sp.t0 - boot_time_ ).count(), s1 = std::max( s0 + 1e-3, std::chrono::duration<double>( sp.t1 - boot_time_ ).count() );
+		const double rate = sp.tokens / ( s1 - s0 );
+		for ( auto it = history_.rbegin(); it != history_.rend() && it->t > s0; ++it ) {
+			const double ov = std::min( it->t, s1 ) - std::max( it->t - 1.0, s0 );
+			if ( ov > 0.0 ) it->prefill_tok_s += static_cast<float>( rate * ov );
+		}
+		if ( s1 > t_end ) {
+			PrefillSpan rest = sp;
+			rest.t0 = boot_time_ + std::chrono::duration_cast<std::chrono::steady_clock::duration>( std::chrono::duration<double>( std::max( s0, t_end ) ) );
+			rest.tokens = rate * ( s1 - std::max( s0, t_end ) );
+			keep.push_back( rest );
+		}
+	}
+	pf_spans_.swap( keep );
 	while ( history_.size() > 900 ) history_.pop_front();
 	hist_last_ += std::chrono::seconds( secs );
 	hist_out_ = out;
