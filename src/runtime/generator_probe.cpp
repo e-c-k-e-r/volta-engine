@@ -88,7 +88,7 @@ bool layer_range( const std::string& spec, int lo_default, int hi_default, int n
 
 }   // namespace
 
-void Generator::probe_slot( int s ) {
+bool Generator::probe_slot( int s, int from ) {
 	Slot& slot = slots_[s];
 	const auto& opt = runtime::options();
 	const auto t_start = std::chrono::steady_clock::now();
@@ -102,21 +102,22 @@ void Generator::probe_slot( int s ) {
 		e0 < b0 || e1 > b1 || e0 < sfirst || e1 >= sfirst + scount ) {
 		LOG_ERROR( "[steer] probe skipped: the edit layers %d-%d must lie inside the band %d-%d (steer_band) and inside steer_layers %d-%d\n", e0, e1, b0, b1, sfirst,
 			sfirst + scount - 1 );
-		return;
+		return false;
 	}
 	if ( n + kLookahead + 64 >= cluster_.metadata().max_seq_len ) {
 		LOG_ERROR( "[steer] probe skipped: the prompt leaves no room for the openings\n" );
-		return;
+		return false;
 	}
 	std::vector<int> band;
 	for ( int l = b0; l <= b1; ++l ) band.push_back( l );
 	const int nb = static_cast<int>( band.size() );
 
 	cluster_.steer_control( s, 0, n, 0 );   // the probe reads the unedited model
-	cluster_.reset_slot( s );
-	// The probe reads the unedited model, which is what the prefix cache holds: resume from the deepest cached prefix of the prompt
-	int pos0 = 0;
-	if ( prefix_cache_ && slot.req.images.empty() && n >= kPrefixMinTokens ) {
+	// from >= 0: the real prefill has read the prompt up to `from`, unedited; else the probe reads the prompt itself, from the deepest cached
+	// prefix of it (the cache holds the unedited model's rows too)
+	int pos0 = std::max( from, 0 );
+	if ( from < 0 ) cluster_.reset_slot( s );
+	if ( from < 0 && prefix_cache_ && slot.req.images.empty() && n >= kPrefixMinTokens ) {
 		const std::vector<int>& key_prompt = slot.key_tokens.empty() ? prompt : slot.key_tokens;
 		if ( PrefixCache::Entry* hit = prefix_cache_->find( key_prompt ) ) {
 			const int hit_tokens = static_cast<int>( hit->tokens.size() );
@@ -174,7 +175,7 @@ void Generator::probe_slot( int s ) {
 	slot.metrics.gate_score = score;
 	slot.metrics.gate_fired = fired;
 
-	cluster_.reset_slot( s );   // the real prefill starts from nothing
+	if ( from < 0 ) cluster_.reset_slot( s );   // the real prefill starts from nothing (from >= 0: the caller loads the slot's state at `from`)
 	if ( !fired && push == 0.0f ) {
 		steer_admit( s );       // back to what the request asked for without the probe
 	}
@@ -237,8 +238,10 @@ void Generator::probe_slot( int s ) {
 		slot.steer_think_open = slot.in_reasoning;
 		cluster_.steer_control( s, slot.steer_scope, n, slot.in_reasoning ? INT_MAX : 0 );
 	}
-	LOG_INFO( "[steer] req %llu gate %s score=%.3f (threshold %.2f; clamp layers %d-%d strength %g; push %g; %d direction(s)%s; %d of %d prompt tokens from the prefix cache; %.0f ms)\n", static_cast<unsigned long long>( slot.req.req_id ), fired ? "fired" : "clean", score,
-		threshold, e0, e1, edit_strength, push, directions, keep_norm ? " norm kept" : "", pos0, n, std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - t_start ).count() );
+	LOG_INFO( "[steer] req %llu gate %s score=%.3f (threshold %.2f; clamp layers %d-%d strength %g; push %g; %d direction(s)%s; %d of %d prompt tokens %s; %.0f ms)\n", static_cast<unsigned long long>( slot.req.req_id ), fired ? "fired" : "clean", score,
+		threshold, e0, e1, edit_strength, push, directions, keep_norm ? " norm kept" : "", pos0, n, from >= 0 ? "read by the prefill" : "from the prefix cache",
+		std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - t_start ).count() );
+	return true;
 }
 
 } // namespace engine::runtime

@@ -54,6 +54,7 @@ struct SlotMetrics {
 	// Where the time before the first token went (ms): waiting for a slot, restoring a cached prefix, the prefill kernels, storing
 	// checkpoints; what is left of the time to first token (start_time to first_token_time) went to other slots' decode steps
 	double queue_ms = 0.0, restore_ms = 0.0, prefill_ms = 0.0, store_ms = 0.0;
+	double probe_ms = 0.0;      // the steering probe (steer_probe), its own prompt rows included
 	float gate_score = -1.0f;   // steering probe: the look-ahead score (-1 = no probe ran)
 	bool gate_fired = false;
 	std::vector<ProbeSummary> probes;
@@ -284,6 +285,9 @@ private:
 		int pf_resumed = 0;              // prompt tokens restored from the prefix cache
 		int pf_hint = 0;                 // before the prompt starts: the tokens the prefix cache holds of it (the prompt order's estimate)
 		std::vector<GenerationRequest::Checkpoint> pf_cps;
+		int pf_probe_at = -1;            // steer_probe: the prompt position the probe runs from, once the prefill reaches it (-1: none there)
+		bool pf_probe_done = false;      // the probe ran (a prefill started over after it does not run it again)
+		bool pf_restarted = false;       // the prefill started over after the probe (its admission was reported already)
 		size_t pf_cp_next = 0;
 		int pf_last_cp = -1;
 		bool pf_chain_ok = true;
@@ -347,8 +351,11 @@ private:
 	// The edits of the request's steer_vector (scaled, with its scope in *scope), or none
 	std::vector<engine::modules::SteerEntry> request_steer_entries( int s, int* scope );   // scope: the vector's scope bits, may be null
 	// Steering probe (request field steer_probe): reads the prompt unedited (openings forced after it, then a short greedy look-ahead), builds the
-	// direction clamps from the states it sees and, when the look-ahead score passes the gate, leaves them on the slot for the real prefill
-	void probe_slot( int s );
+	// direction clamps from the states it sees and, when the look-ahead score passes the gate, leaves them on the slot for the real prefill.
+	// from < 0: before the prefill, reading the prompt itself (from the prefix cache's deepest prefix) and resetting the slot after; from >= 0:
+	// the slot holds the prompt's first `from` rows unedited (the real prefill's), the probe reads the rest and leaves the slot past the prompt
+	// (the caller loads its state at `from` back). False when the probe could not run (its layers or the context do not allow it)
+	bool probe_slot( int s, int from = -1 );
 	const SteerFile* steer_file( const std::string& vector, std::string* err );
 	void build_penalty_ids();
 	std::mutex steer_mtx_;

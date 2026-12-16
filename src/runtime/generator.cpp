@@ -616,10 +616,12 @@ void Generator::finish_slot( int s, FinishReason reason ) {
 		rec.store_ms = slot.metrics.store_ms;
 		const char* why = reason == FinishReason::Stop ? "stop" : reason == FinishReason::Length ? "length" : reason == FinishReason::StopString ? "stop string" : reason == FinishReason::Loop ? "loop" : "cancelled";
 		if ( slot.prefill_done ) {
-			LOG_INFO( "[req %llu] slot %d %s: %d tokens in %.1f s (%.0f tok/s) | first token after %.1f s = restore %.2f + prefill %.2f + checkpoints %.2f + other slots %.2f\n",
+			char probe[48] = "";
+			if ( slot.metrics.probe_ms > 0.0 ) std::snprintf( probe, sizeof( probe ), " + steering probe %.2f", slot.metrics.probe_ms / 1000.0 );
+			LOG_INFO( "[req %llu] slot %d %s: %d tokens in %.1f s (%.0f tok/s) | first token after %.1f s = restore %.2f + prefill %.2f + checkpoints %.2f%s + other slots %.2f\n",
 				static_cast<unsigned long long>( rec.req_id ), s, why, slot.tokens_generated, std::chrono::duration<double>( now - slot.metrics.first_token_time ).count(),
-				slot.metrics.decode_tok_s, ttft / 1000.0, rec.restore_ms / 1000.0, rec.prefill_ms / 1000.0, rec.store_ms / 1000.0,
-				( ttft - rec.restore_ms - rec.prefill_ms - rec.store_ms ) / 1000.0 );
+				slot.metrics.decode_tok_s, ttft / 1000.0, rec.restore_ms / 1000.0, rec.prefill_ms / 1000.0, rec.store_ms / 1000.0, probe,
+				( ttft - rec.restore_ms - rec.prefill_ms - rec.store_ms - slot.metrics.probe_ms ) / 1000.0 );
 		}
 		else {
 			LOG_INFO( "[req %llu] slot %d %s before the first token (%.1f s after admission)\n", static_cast<unsigned long long>( rec.req_id ), s, why,
@@ -683,7 +685,21 @@ bool Generator::prefill_slot( int s, int budget ) {
 	const int n = static_cast<int>( prompt.size() );
 	if ( !slot.pf_started ) {
 		slot.pf_started = true;
-		if ( slot.req.steer_probe && cluster_.steer_enabled() ) probe_slot( s );
+		// steer_probe: the probe runs from the real prefill's state a row or two short of the prompt's end when that state can be saved and loaded
+		// back (an unedited prompt without images, long enough to be cached), so the prompt is read once; else it runs first and reads the prompt
+		// itself
+		slot.pf_probe_at = -1;
+		if ( slot.req.steer_probe && cluster_.steer_enabled() && !slot.pf_probe_done ) {
+			const int align = cluster_.snapshot_align();
+			const int at = ( n - 1 ) / align * align;
+			if ( !slot.steer_prompt && slot.req.images.empty() && n >= kPrefixMinTokens && at > 0 && cluster_.snapshot_bytes( 0, align ) > 0 ) slot.pf_probe_at = at;
+			else {
+				const auto t_probe = std::chrono::steady_clock::now();
+				probe_slot( s );
+				slot.pf_probe_done = true;
+				slot.metrics.probe_ms += std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - t_probe ).count();
+			}
+		}
 		// Prefix-cache keys: image placeholders are keyed by the image content, so the same prompt with another picture never matches
 		const std::vector<int>& key_prompt = slot.key_tokens.empty() ? prompt : slot.key_tokens;
 		// Resume from the deepest cached prefix of the prompt, else start cold (which also hands the drafter to this slot)
@@ -697,9 +713,12 @@ bool Generator::prefill_slot( int s, int budget ) {
 			}
 		}
 		slot.pf_resumed = pos;
-		LOG_INFO( "[req %llu] slot %d: %d prompt tokens, %d from the prefix cache, waited %.1f s for the slot\n", static_cast<unsigned long long>( slot.req.req_id ), s, n, pos,
-			slot.metrics.queue_ms / 1000.0 );
-		if ( slot.req.on_admit ) slot.req.on_admit( pos );
+		if ( !slot.pf_restarted ) {
+			LOG_INFO( "[req %llu] slot %d: %d prompt tokens, %d from the prefix cache, waited %.1f s for the slot\n", static_cast<unsigned long long>( slot.req.req_id ), s, n, pos,
+				slot.metrics.queue_ms / 1000.0 );
+			if ( slot.req.on_admit ) slot.req.on_admit( pos );
+		}
+		else LOG_INFO( "[req %llu] slot %d: the prompt read again after the probe, %d tokens from the prefix cache\n", static_cast<unsigned long long>( slot.req.req_id ), s, pos );
 		if ( pos == 0 ) cluster_.reset_slot( s );
 		// option keep: the prompt routes on every expert and its rows add to the counts (zeroed by the reset; a prefix-cache hit restored the
 		// counts of the rows it covers with them)
@@ -777,6 +796,35 @@ bool Generator::prefill_slot( int s, int budget ) {
 			is_cp = true;
 			cp = &c;
 			break;
+		}
+		// steer_probe from the prefill's state: the prefill stops at the probe's row, the probe runs from there and the slot goes back to that row
+		if ( slot.pf_probe_at >= 0 && !slot.pf_probe_done ) {
+			if ( pos >= slot.pf_probe_at ) {
+				slot.pf_probe_done = true;
+				const auto t_probe = std::chrono::steady_clock::now();
+				// the state at pos with the last rows of KV and taps (the drafter re-reads its last 128 from the taps after a load)
+				const int align = cluster_.snapshot_align();
+				ModelCluster::SeqSnapshot back;
+				const bool saved = cluster_.save_snapshot( s, std::max( 0, ( pos - 256 ) / align * align ), pos, &back, cluster_.has_speculator() );
+				probe_slot( s, pos );
+				const bool resumed = saved && cluster_.load_snapshot( s, back, false );
+				if ( saved ) cluster_.free_snapshot( &back );
+				slot.metrics.probe_ms += std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - t_probe ).count();
+				if ( !resumed || slot.steer_prompt ) {
+					// the gate fired with clamps on the prompt (its unedited rows are not what the request reads now), or the slot could not go
+					// back: the prefill starts over, without the probe
+					if ( !resumed ) LOG_WARN( "[steer] slot %d: the state at %d could not be %s; the prompt is read again\n", s, pos, saved ? "loaded" : "saved" );
+					slot.pf_started = false;
+					slot.pf_restarted = true;
+					return false;
+				}
+				continue;
+			}
+			if ( slot.pf_probe_at < end ) {
+				end = slot.pf_probe_at;
+				is_cp = false;
+				cp = nullptr;
+			}
 		}
 		int seg_end = end;
 		if ( budget > 0 ) seg_end = MIN( end, cluster_.span_safe_end( s, pos, pos + MAX( 1, budget - fed ) ) );
