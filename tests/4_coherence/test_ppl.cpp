@@ -18,6 +18,9 @@
 //   (the others run without adding), spreading a token budget over long sessions instead of spending it on the first ones
 //   test_ppl --prompts DIR [--select hold|train|train-a|train-b] [--sessions N]   without --calibrate: perplexity of the assistant turns of the sessions (prefix rows run without logits; chat models are
 //   not trained on system and user text, whose loss is meaningless, so only the tokens between <|im_start|>assistant and <|im_end|> after the shared prefix are scored); --select hold takes every 10th session in name order, train the rest, train-a / train-b every other session of train
+//   --think-probe (packed --prompts scoring): at the scored rows inside a <think> span, the model's probability of </think> (exact) and with
+//     --kl-teacher the teacher's (from its top K: bounds when </think> is not among them), averaged over the spans, at the rows where the span
+//     ends, at the others, and by depth into the span; how readily each ends its thinking on the same text
 //   test_ppl --model qwen4_exp --qbench qbench_prompts.md [--chunk C]   scores only the response tokens of each traced row (input as context), the
 //   quantity the checkpoint's model card reports as PPL
 // --model: qwen3_5 (the default), qwen4_exp, glm5_next, deepseek_v41 or gemma4 for that family's test checkpoint (tests/models.env), or a checkpoint directory.
@@ -33,6 +36,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -70,7 +74,7 @@ struct PosBins {
 
 int main( int argc, char** argv ) {
 	setvbuf( stdout, nullptr, _IOLBF, 0 );
-	bool calibrate = false;
+	bool calibrate = false, think_probe = false;
 	int n_tokens = 6000, chunk = 512;
 	std::string file, ids_file, nll_out, qbench, prompts_dir, topk_out, kl_teacher;
 	int seq = 0, max_sessions = 0, skip_override = 0, show_miss = 0, stride = 1, topk = 128, kl_from = 0;
@@ -84,6 +88,7 @@ int main( int argc, char** argv ) {
 		else if ( !std::strcmp( argv[i], "--chunk" ) && i + 1 < argc ) chunk = std::atoi( argv[++i] );
 		else if ( !std::strcmp( argv[i], "--qbench" ) && i + 1 < argc ) qbench = argv[++i];
 		else if ( !std::strcmp( argv[i], "--calibrate" ) ) calibrate = true;
+		else if ( !std::strcmp( argv[i], "--think-probe" ) ) think_probe = true;
 		else if ( !std::strcmp( argv[i], "--nll" ) && i + 1 < argc ) nll_out = argv[++i];
 		else if ( !std::strcmp( argv[i], "--topk-out" ) && i + 1 < argc ) topk_out = argv[++i];
 		else if ( !std::strcmp( argv[i], "--topk" ) && i + 1 < argc ) topk = std::atoi( argv[++i] );
@@ -269,6 +274,29 @@ int main( int argc, char** argv ) {
 						}
 					}
 				}
+				// --think-probe: per session, the depth into a <think> span after each position (0: outside one; the row at a position inside
+				// predicts the next token, </think> where the span ends)
+				const int think_open = think_probe ? tok.think_start_id() : -1, think_close = think_probe ? tok.think_end_id() : -1;
+				ENGINE_ASSERT( !think_probe || ( think_open >= 0 && think_close >= 0 ), "test_ppl: --think-probe needs <think> and </think> tokens" );
+				std::vector<std::vector<int>> think_depth( think_probe ? all_ids.size() : 0 );
+				for ( size_t si = 0; si < think_depth.size(); ++si ) {
+					const std::vector<int>& ids = all_ids[si];
+					think_depth[si].assign( ids.size(), 0 );
+					int d = 0;
+					for ( size_t j = 0; j < ids.size(); ++j ) {
+						if ( ids[j] == think_open ) d = 1;
+						else if ( ids[j] == think_close ) d = 0;
+						else if ( d > 0 ) ++d;
+						think_depth[si][j] = d;
+					}
+				}
+				struct ProbeSum { double n = 0, m = 0, t_lo = 0, t_hi = 0; };
+				static constexpr int kDepthEdges[] = { 64, 256, 1024 };
+				ProbeSum pr_all, pr_end, pr_bins[4];
+				struct SpanSum { ProbeSum s; int ended = 0; double end_m = 0, end_t = 0; };   // its sums, and p( </think> ) of both where it ends (if it does)
+				std::map<std::pair<int, size_t>, SpanSum> pr_span;                       // per span: (session, position of its <think>)
+				double pr_end_lm = 0.0, pr_end_lt = 0.0, pr_end_lm_hit = 0.0;
+				long pr_end_miss = 0;
 				const size_t cap = static_cast<size_t>( mc.metadata().max_seq_len );
 				std::vector<double> s_tot( all_ids.size(), 0.0 );
 				std::vector<long> s_n( all_ids.size(), 0 );
@@ -327,6 +355,8 @@ int main( int argc, char** argv ) {
 				float* d_kl = static_cast<float*>( dalloc( R * sizeof( float ) ) );
 				float* d_ear = static_cast<float*>( dalloc( R * 2 * sizeof( float ) ) );
 				int* d_top = static_cast<int*>( dalloc( R * sizeof( int ) ) );
+				int* d_ptgt = static_cast<int*>( dalloc( R * sizeof( int ) ) );     // --think-probe: </think> as every thinking row's target
+				float* d_pnll = static_cast<float*>( dalloc( R * sizeof( float ) ) );
 				(void) KM;
 				double kl_sum = 0.0, ear_sum = 0.0, ear_hi_sum = 0.0;
 				long kl_n = 0, top1_n = 0;
@@ -363,6 +393,15 @@ int main( int argc, char** argv ) {
 					}
 					engine::modules::LogitRows::score( dl, rows, V, d_tgt, tk_out, tk_out ? d_ids : nullptr, tk_out ? d_p : nullptr, tk_out ? d_tail : nullptr,
 						tk_in ? d_tids : nullptr, d_tp, d_ttail, tk_in, nullptr, d_nll, d_top, tk_in ? d_kl : nullptr, ls, tk_in ? d_ear : nullptr );
+					std::vector<int> ptgt( think_probe ? rows : 0, -1 );
+					std::vector<float> h_pnll( ptgt.size(), 0.0f );
+					if ( think_probe ) {
+						for ( int r = 0; r < rows; ++r )
+							if ( tgt[r] >= 0 && think_depth[who[r].first][who[r].second] > 0 ) ptgt[r] = think_close;
+						backend::memcpy_async( d_ptgt, ptgt.data(), rows * sizeof( int ), backend::Copy::H2D, ls );
+						engine::modules::LogitRows::score( dl, rows, V, d_ptgt, 0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, nullptr, d_pnll, nullptr, nullptr, ls );
+						backend::memcpy_async( h_pnll.data(), d_pnll, rows * sizeof( float ), backend::Copy::D2H, ls );
+					}
 					std::vector<float> h( rows ), h_kl( tk_in ? rows : 0 ), h_ear( tk_in ? 2 * rows : 0 ), h_tail( tk_out ? rows : 0 );
 					std::vector<int> h_top( rows ), h_ids( static_cast<size_t>( rows ) * tk_out );
 					std::vector<float> h_p( static_cast<size_t>( rows ) * tk_out );
@@ -395,6 +434,28 @@ int main( int argc, char** argv ) {
 							ear_hi_sum += h_ear[2 * static_cast<size_t>( r ) + 1];
 							top1_n += h_top[r] == h_tids[static_cast<size_t>( r ) * tk_in];   // the teacher's entries are larger first
 							++kl_n;
+						}
+						if ( think_probe && ptgt[r] >= 0 ) {
+							const double pm = std::exp( -static_cast<double>( h_pnll[r] ) );
+							double lo = 0.0, hi = 0.0;   // the teacher's p( </think> ): exact when among its top K, else at most its K-th entry and its tail
+							bool hit = false;
+							if ( tk_in > 0 ) {
+								const size_t b = static_cast<size_t>( r ) * tk_in;
+								for ( int e = 0; e < tk_in && !hit; ++e )
+									if ( h_tids[b + e] == think_close ) { lo = hi = h_tp[b + e]; hit = true; }
+								if ( !hit ) hi = std::min( h_tp[b + tk_in - 1], h_ttail[r] );
+							}
+							const int dep = think_depth[si][who[r].second];
+							const int bin = static_cast<int>( std::upper_bound( std::begin( kDepthEdges ), std::end( kDepthEdges ), dep - 1 ) - std::begin( kDepthEdges ) );
+							auto& sp = pr_span[{ si, who[r].second + 1 - static_cast<size_t>( dep ) }];
+							for ( ProbeSum* s : { &pr_all, &pr_bins[bin], &sp.s } ) { s->n += 1; s->m += pm; s->t_lo += lo; s->t_hi += hi; }
+							if ( tgt[r] == think_close ) { sp.ended = 1; sp.end_m = pm; sp.end_t = hit ? lo : -1.0; }
+							if ( tgt[r] == think_close ) {
+								pr_end.n += 1; pr_end.m += pm; pr_end.t_lo += lo; pr_end.t_hi += hi;
+								pr_end_lm += std::log( std::max( pm, 1e-30 ) );
+								if ( hit ) { pr_end_lt += std::log( std::max( lo, 1e-30 ) ); pr_end_lm_hit += std::log( std::max( pm, 1e-30 ) ); }
+								else ++pr_end_miss;
+							}
 						}
 					}
 				};
@@ -454,7 +515,7 @@ int main( int argc, char** argv ) {
 				}
 				for ( void* q : { static_cast<void*>( d_tgt ), static_cast<void*>( d_nll ), static_cast<void*>( d_ids ), static_cast<void*>( d_p ), static_cast<void*>( d_tail ),
 						 static_cast<void*>( d_tids ), static_cast<void*>( d_tp ), static_cast<void*>( d_ttail ), static_cast<void*>( d_kl ), static_cast<void*>( d_ear ),
-						 static_cast<void*>( d_top ) } )
+						 static_cast<void*>( d_top ), static_cast<void*>( d_ptgt ), static_cast<void*>( d_pnll ) } )
 					backend::device_free( q );
 				for ( size_t si = 0; si < all_ids.size(); ++si ) {
 					total += s_tot[si];
@@ -480,6 +541,33 @@ int main( int argc, char** argv ) {
 				if ( kl_n > 0 )
 					std::printf( "[*] against the teacher over %ld rows: KL %.5f, EAR %.4f (upper bound %.4f), top-1 agreement %.4f\n", kl_n, kl_sum / kl_n, ear_sum / kl_n,
 						ear_hi_sum / kl_n, static_cast<double>( top1_n ) / kl_n );
+				if ( think_probe && pr_all.n > 0 ) {
+					auto line = [&]( const char* what, const ProbeSum& s ) {
+						if ( s.n == 0 ) return;
+						std::printf( "[*]   %s (%.0f rows): model %.6f", what, s.n, s.m / s.n );
+						if ( kl_n > 0 ) std::printf( ", teacher %.6f-%.6f", s.t_lo / s.n, s.t_hi / s.n );
+						std::printf( "\n" );
+					};
+					const ProbeSum rest { pr_all.n - pr_end.n, pr_all.m - pr_end.m, pr_all.t_lo - pr_end.t_lo, pr_all.t_hi - pr_end.t_hi };
+					std::printf( "[*] think probe: p( </think> ) at %.0f scored rows inside <think> spans, %.0f of which end there (one end per %.1f rows)\n", pr_all.n, pr_end.n,
+						pr_all.n / std::max( pr_end.n, 1.0 ) );
+					line( "all span rows", pr_all );
+					line( "rows where the span ends", pr_end );
+					line( "the other span rows", rest );
+					const char* bin_name[4] = { "depth 0-63", "depth 64-255", "depth 256-1023", "depth 1024-" };
+					for ( int b = 0; b < 4; ++b ) line( bin_name[b], pr_bins[b] );
+					// per span: the summed p( </think> ) is the number of ends each expects over the span's rows
+					for ( const auto& [key, v] : pr_span )
+						std::printf( "[*]   span: session %d at %zu, %.0f rows, %s: expected ends model %.4f, teacher %.4f-%.4f; p at the end model %.4f, teacher %.4f\n",
+							key.first, key.second, v.s.n, v.ended ? "ends" : "open", v.s.m, v.s.t_lo, v.s.t_hi, v.end_m, v.end_t );
+					if ( pr_end.n > 0 ) {
+						std::printf( "[*]   mean log p( </think> ) where the span ends: model %.4f", pr_end_lm / pr_end.n );
+						if ( kl_n > 0 && pr_end.n > pr_end_miss )
+							std::printf( "; over the %.0f ends among the teacher's top K (%ld not): model %.4f, teacher %.4f", pr_end.n - pr_end_miss, pr_end_miss,
+								pr_end_lm_hit / ( pr_end.n - pr_end_miss ), pr_end_lt / ( pr_end.n - pr_end_miss ) );
+						std::printf( "\n" );
+					}
+				}
 				std::printf( "[*] %ld predicted tokens in %zu sessions (assistant turns only, after a prefix of %zu tokens): mean NLL %.4f, perplexity %.3f\n", n, all_ids.size(), skip,
 					total / std::max( n, 1L ), std::exp( total / std::max( n, 1L ) ) );
 				sess_bins.print( "NLL" );
@@ -487,6 +575,7 @@ int main( int argc, char** argv ) {
 				return 0;
 			}
 #endif
+			ENGINE_ASSERT( !think_probe, "test_ppl: --think-probe is in the packed --prompts scoring (CUDA; GLM or DeepSeek with glm_logit_rows over a window, several slots)" );
 #if defined( ENGINE_BACKEND_CUDA ) && ENGINE_BACKEND_CUDA == 1
 			// --topk-out / --kl-teacher on one slot's sessions in turn (the packed branch's files: int32 'KTPS', sessions, K, then per session int32 rows
 			// and per row K ids, K probabilities, the mass outside them)
@@ -1030,6 +1119,42 @@ int main( int argc, char** argv ) {
 		}
 		std::fclose( kf );
 	}
+	// --think-probe over independent --seq rows: per position the start of the <think> span it lies in (-1: none), spans only inside an
+	// assistant turn (DeepSeek <｜Assistant｜> to <｜end▁of▁sentence｜> / <｜User｜>, GLM <|assistant|> to <|user|> / <|observation|> / <|system|>;
+	// <think> text in a system prompt, user turn or tool result is no span; a row whose first tag of all is </think> starts inside one), as
+	// volta_e2e --think-term counts them; per span the model's summed p( </think> ) and the teacher's (exact where </think> is among its top K,
+	// else between 0 and its K-th entry)
+	const int think_open = think_probe ? tok.think_start_id() : -1, think_close = think_probe ? tok.think_end_id() : -1;
+	ENGINE_ASSERT( !think_probe || ( seq > 0 && kt_k > 0 && think_open >= 0 && think_close >= 0 ), "test_ppl: --think-probe with --ids / --file needs --seq, --kl-teacher and <think> tokens" );
+	std::vector<int> span_start( think_probe ? n_tokens : 0, -1 );
+	auto one_token = [&]( const char* t ) { const int v = tok.get_special_token( t ); if ( v >= 0 ) return v; const std::vector<int> e = tok.encode( t, false ); return e.size() == 1 ? e[0] : -1; };
+	const int asst = think_probe ? one_token( ds ? "<｜Assistant｜>" : glm ? "<|assistant|>" : "<|im_start|>" ) : -1;
+	std::vector<int> turn_ends;
+	if ( think_probe ) {
+		if ( ds ) turn_ends = { one_token( "<｜end▁of▁sentence｜>" ), one_token( "<｜User｜>" ), one_token( "<｜begin▁of▁sentence｜>" ) };
+		else if ( glm ) turn_ends = { one_token( "<|user|>" ), one_token( "<|observation|>" ), one_token( "<|system|>" ) };
+		else turn_ends = { tok.im_end_id() };
+	}
+	auto ends_turn = [&]( int x ) { return std::find( turn_ends.begin(), turn_ends.end(), x ) != turn_ends.end(); };
+	for ( int b = 0; think_probe && b < n_tokens; b += seq ) {
+		const int e = std::min( n_tokens, b + seq );
+		int at = -1;
+		bool turn = false;
+		for ( int i = b; i < e; ++i )
+			if ( ids[i] == think_open || ids[i] == think_close || ids[i] == asst || ends_turn( ids[i] ) ) {
+				if ( ids[i] == think_close ) at = b, turn = true;
+				break;
+			}
+		for ( int i = b; i < e; ++i ) {
+			if ( ids[i] == asst ) turn = true, at = -1;
+			else if ( ends_turn( ids[i] ) ) turn = false, at = -1;
+			else if ( ids[i] == think_open ) at = turn ? i : -1;
+			else if ( ids[i] == think_close ) at = -1;
+			span_start[i] = at;
+		}
+	}
+	struct SeqSpan { double n = 0, m = 0, lo = 0, hi = 0, n_hit = 0, m_hit = 0; int ended = 0; double end_m = 0, end_t = -1; };
+	std::map<std::pair<int, int>, SeqSpan> seq_spans;   // per (row, start)
 	double kl_sum = 0.0, ear_sum = 0.0, ear_hi_sum = 0.0;
 	size_t kl_n = 0, top1_n = 0;
 	PosBins nll_bins, kl_bins;
@@ -1048,6 +1173,7 @@ int main( int argc, char** argv ) {
 		double kl = 0.0, ear = 0.0, ear_hi = 0.0;   // against the teacher: KL, and the expected acceptance rate's lower and upper bound
 		bool has_kl = false, has_nl = false;
 		int top = 0;
+		float pm = -1.0f;   // --think-probe: the model's p( </think> ) at a thinking row (-1: not one)
 	};
 	std::vector<RowOut> outs( span );
 	for ( RowOut& o : outs ) {
@@ -1072,6 +1198,10 @@ int main( int argc, char** argv ) {
 	float* d_ear = static_cast<float*>( dev( span * 2 * sizeof( float ) ) );
 	std::vector<int> h_tgt( span ), h_ids( span * kmax ), h_top( span );
 	std::vector<float> h_p( span * kmax ), h_tail( span ), h_nll( span ), h_kl( span ), h_ear( span * 2 );
+	int* d_ptgt = static_cast<int*>( dev( span * sizeof( int ) ) );   // --think-probe: </think> as each thinking row's target
+	float* d_pnll = static_cast<float*>( dev( span * sizeof( float ) ) );
+	std::vector<int> h_ptgt( span, -1 );
+	std::vector<float> h_pnll( span, 0.0f );
 	// GLM gathers the full-vocabulary rows of a window in slices (its gather buffer holds 1024 rows); the other models a forward's rows at once
 	const int gather_rows = glm ? 1024 : span;
 	auto device_rows = [&]( int count, int off ) {
@@ -1091,6 +1221,11 @@ int main( int argc, char** argv ) {
 			const size_t dk = static_cast<size_t>( r0 ) * k, dt = static_cast<size_t>( r0 ) * kt_k;
 			engine::modules::LogitRows::score( dl, n, V, d_tgt + r0, k, d_ids + dk, d_p + dk, d_tail + r0, kt_k > 0 ? d_tids + dt : nullptr, d_tp + dt, d_ttail + r0,
 				kt_k, nullptr, d_nll + r0, d_top + r0, kt_k > 0 ? d_kl + r0 : nullptr, ls, kt_k > 0 ? d_ear + 2 * static_cast<size_t>( r0 ) : nullptr );
+			if ( think_probe ) {
+				for ( int r = 0; r < n; ++r ) h_ptgt[r0 + r] = h_tgt[r0 + r] >= 0 && span_start[o0 + r] >= 0 ? think_close : -1;
+				backend::memcpy_async( d_ptgt + r0, h_ptgt.data() + r0, n * sizeof( int ), backend::Copy::H2D, ls );
+				engine::modules::LogitRows::score( dl, n, V, d_ptgt + r0, 0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, nullptr, d_pnll + r0, nullptr, nullptr, ls );
+			}
 			backend::stream_sync( ls );   // the next slice's gather reuses the buffer
 		}
 		backend::memcpy_async( h_nll.data(), d_nll, count * sizeof( float ), backend::Copy::D2H, ls );
@@ -1104,6 +1239,7 @@ int main( int argc, char** argv ) {
 			backend::memcpy_async( h_kl.data(), d_kl, count * sizeof( float ), backend::Copy::D2H, ls );
 			backend::memcpy_async( h_ear.data(), d_ear, count * 2 * sizeof( float ), backend::Copy::D2H, ls );
 		}
+		if ( think_probe ) backend::memcpy_async( h_pnll.data(), d_pnll, count * sizeof( float ), backend::Copy::D2H, ls );
 		backend::stream_sync( ls );
 		for ( int r = 0; r < count; ++r ) {
 			RowOut& o = outs[r];
@@ -1119,6 +1255,7 @@ int main( int argc, char** argv ) {
 			o.ear_hi = h_ear[2 * static_cast<size_t>( r ) + 1];
 			o.has_nl = off + r + 1 < n_tokens;
 			o.nl = h_nll[r];
+			o.pm = think_probe && h_ptgt[r] >= 0 ? static_cast<float>( std::exp( -static_cast<double>( h_pnll[r] ) ) ) : -1.0f;
 		}
 	};
 #endif
@@ -1175,6 +1312,7 @@ int main( int argc, char** argv ) {
 		}
 		o.has_nl = off + r + 1 < n_tokens;
 		if ( o.has_nl ) o.nl = static_cast<float>( std::log( sum ) + mx - t_all[ids[off + r + 1]] );
+		o.pm = think_probe && o.has_nl && span_start[row] >= 0 ? static_cast<float>( std::exp( static_cast<double>( t_all[think_close] - mx ) ) / sum ) : -1.0f;
 	};
 	int adapt_forwards = 0;
 	for ( int off = 0; off + 1 < n_tokens; ) {
@@ -1252,6 +1390,18 @@ int main( int argc, char** argv ) {
 				++kl_n;
 				kl_bins.add( seq > 0 ? ( off + r ) % seq : off + r, o.kl );
 			}
+			if ( think_probe && o.pm >= 0.0f ) {
+				const size_t row = static_cast<size_t>( off + r );
+				double lo = 0.0, hi = 0.0;
+				bool hit = false;
+				for ( int j = 0; j < kt_k && !hit; ++j )
+					if ( kt_ids[row * kt_k + j] == think_close ) { lo = hi = kt_p[row * kt_k + j]; hit = true; }
+				if ( !hit ) hi = std::min( kt_p[row * kt_k + kt_k - 1], kt_tail[row] );
+				SeqSpan& sp = seq_spans[{ static_cast<int>( row / seq ), span_start[row] }];
+				sp.n += 1; sp.m += o.pm; sp.lo += lo; sp.hi += hi;
+				if ( hit ) { sp.n_hit += 1; sp.m_hit += o.pm; }
+				if ( ( row + 1 ) % seq != 0 && ids[row + 1] == think_close ) { sp.ended = 1; sp.end_m = o.pm; sp.end_t = hit ? lo : -1.0; }
+			}
 			if ( !o.has_nl ) continue;
 			if ( show_miss > 0 && o.nl > 10.0f && static_cast<int>( nll.size() ) % 25 == 0 ) {   // every 25th position of the badly predicted ones: the target and the model's top guess
 				std::printf( "[miss] pos %d target %d (%s) top %d (%s) nll %.1f\n", off + r + 1, ids[off + r + 1], tok.decode( { ids[off + r + 1] } ).c_str(), o.top,
@@ -1275,6 +1425,21 @@ int main( int argc, char** argv ) {
 	}
 	nll_bins.print( "NLL" );
 	if ( kl_n > 0 ) kl_bins.print( "KL" );
+	if ( think_probe && !seq_spans.empty() ) {
+		// the same span lines as the packed --prompts probe (session = the --seq row), then the totals over all span rows and over the rows
+		// whose teacher holds </think> among its top K (the rows volta_e2e --think-term counts)
+		SeqSpan all;
+		long ended = 0;
+		for ( const auto& [key, v] : seq_spans ) {
+			std::printf( "[*]   span: session %d at %d, %.0f rows, %s: expected ends model %.4f, teacher %.4f-%.4f; p at the end model %.4f, teacher %.4f\n", key.first,
+				key.second, v.n, v.ended ? "ends" : "open", v.m, v.lo, v.hi, v.end_m, v.end_t );
+			all.n += v.n; all.m += v.m; all.lo += v.lo; all.hi += v.hi; all.n_hit += v.n_hit; all.m_hit += v.m_hit;
+			ended += v.ended;
+		}
+		std::printf( "[*] think probe: %zu spans in %d-token rows (%ld end inside their row), %.0f rows: expected ends model %.2f, teacher %.2f-%.2f; over the %.0f rows "
+			"with </think> among the teacher's top %d: model %.2f, teacher %.2f (x%.3f)\n", seq_spans.size(), seq, ended, all.n, all.m, all.lo, all.hi, all.n_hit, kt_k,
+			all.m_hit, all.lo, all.lo > 0.0 ? all.m_hit / all.lo : 0.0 );
+	}
 	if ( !nll_out.empty() ) {
 		if ( FILE* f = std::fopen( nll_out.c_str(), "wb" ) ) {
 			std::fwrite( nll.data(), sizeof( float ), nll.size(), f );
