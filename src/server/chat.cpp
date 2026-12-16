@@ -785,11 +785,15 @@ void flush_output() { OutputPump::get().flush(); }
 void stop_output() { OutputPump::get().stop(); }
 bool on_output_thread() { return OutputPump::get().on_thread(); }
 
+static uint64_t random_u64() {
+	thread_local std::mt19937_64 rng( std::random_device{}() ^ static_cast<uint64_t>( std::chrono::steady_clock::now().time_since_epoch().count() ) );
+	return rng();
+}
+
 std::string random_id() {
 	static constexpr char kChars[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-	thread_local std::mt19937_64 rng( std::random_device{}() ^ static_cast<uint64_t>( std::chrono::steady_clock::now().time_since_epoch().count() ) );
 	std::string out( 24, '0' );
-	for ( char& c : out ) c = kChars[rng() % ( sizeof( kChars ) - 1 )];
+	for ( char& c : out ) c = kChars[random_u64() % ( sizeof( kChars ) - 1 )];
 	return out;
 }
 
@@ -874,7 +878,9 @@ bool start_chat( engine::runtime::Generator& gen, const ServerConfig& cfg, ChatR
 	g.temperature = req.temperature >= 0.0f ? req.temperature : cfg.default_temperature;
 	g.top_p = req.top_p >= 0.0f ? req.top_p : cfg.default_top_p;
 	g.top_k = req.top_k > 0 ? req.top_k : cfg.default_top_k;
-	g.seed = req.seed;
+	// no seed: a random one (the generator's fallback derives it from the request id, which restarts with the server, so a client's
+	// conversation would draw the same numbers again after a restart)
+	g.seed = req.seed != 0 ? req.seed : ( random_u64() | 1 );
 	g.presence_penalty = req.presence_penalty > -1000.0f ? req.presence_penalty : cfg.default_presence_penalty;
 	g.frequency_penalty = req.frequency_penalty;
 	g.repetition_penalty = req.repetition_penalty > 0.0f ? req.repetition_penalty : cfg.default_repetition_penalty;
