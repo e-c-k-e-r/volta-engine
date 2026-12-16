@@ -145,6 +145,10 @@ bool start_chat( engine::runtime::Generator& gen, const ServerConfig& cfg, ChatR
 // reference goes away); on_output_thread: the caller is that thread (a responder callback)
 void flush_output();
 bool on_output_thread();
+
+// A random id body (24 characters of [0-9A-Za-z]) for message and tool-call ids: a request counter restarts with the server, and a client
+// that keeps a conversation across restarts drops a tool call whose id its history already holds
+std::string random_id();
 // Runs every queued responder call and ends the output thread (the library, as its Engine goes: a thread left for a static destructor to join
 // at process exit would hang a Windows process); the next reply starts it again
 void stop_output();

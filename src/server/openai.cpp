@@ -288,7 +288,7 @@ public:
 	OpenAIResponder( const ChatRequest& req, ConnPtr conn, uint64_t id )
 		: conn_( std::move( conn ) ), stream_( req.stream ), include_usage_( req.include_usage ), logprobs_( req.logprobs >= 0 ), model_( req.model ), id_( id ),
 		  created_( static_cast<int64_t>( std::time( nullptr ) ) ) {
-		completion_id_ = "chatcmpl-" + std::to_string( id );
+		completion_id_ = "chatcmpl-" + random_id();
 	}
 
 	bool on_event( const OutputEvent& ev ) override {
@@ -296,7 +296,7 @@ public:
 			const size_t index = calls_.size();
 			calls_.push_back( ev.call );
 			if ( !stream_ ) return true;
-			json tc = { { "index", index }, { "id", "call_" + std::to_string( id_ ) + "_" + std::to_string( index ) }, { "type", "function" },
+			json tc = { { "index", index }, { "id", "call_" + random_id() }, { "type", "function" },
 				{ "function", { { "name", ev.call.name }, { "arguments", ev.call.arguments } } } };
 			return send_delta( { { "tool_calls", json::array( { tc } ) } } );
 		}
@@ -357,7 +357,7 @@ public:
 		if ( !calls_.empty() ) {
 			json tcs = json::array();
 			for ( size_t k = 0; k < calls_.size(); ++k ) {
-				tcs.push_back( { { "id", "call_" + std::to_string( id_ ) + "_" + std::to_string( k ) }, { "type", "function" },
+				tcs.push_back( { { "id", "call_" + random_id() }, { "type", "function" },
 					{ "function", { { "name", calls_[k].name }, { "arguments", calls_[k].arguments } } } } );
 			}
 			msg["tool_calls"] = tcs;

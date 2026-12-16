@@ -2,6 +2,7 @@
 #include "engine/runtime/options.h"
 #include "engine/core/batch.h"
 
+#include <random>
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -783,6 +784,14 @@ bool render_request_tokens( engine::runtime::Generator& gen, const ServerConfig&
 void flush_output() { OutputPump::get().flush(); }
 void stop_output() { OutputPump::get().stop(); }
 bool on_output_thread() { return OutputPump::get().on_thread(); }
+
+std::string random_id() {
+	static constexpr char kChars[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+	thread_local std::mt19937_64 rng( std::random_device{}() ^ static_cast<uint64_t>( std::chrono::steady_clock::now().time_since_epoch().count() ) );
+	std::string out( 24, '0' );
+	for ( char& c : out ) c = kChars[rng() % ( sizeof( kChars ) - 1 )];
+	return out;
+}
 
 bool start_chat( engine::runtime::Generator& gen, const ServerConfig& cfg, ChatRequest req, uint64_t request_id,
 	std::shared_ptr<Responder> responder, const ConnPtr& conn, ApiError* err ) {

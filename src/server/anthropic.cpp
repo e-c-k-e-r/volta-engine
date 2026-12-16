@@ -256,7 +256,7 @@ class AnthropicResponder : public Responder {
 public:
 	AnthropicResponder( const ChatRequest& req, ConnPtr conn, uint64_t id )
 		: conn_( std::move( conn ) ), stream_( req.stream ), model_( req.model ), id_( id ) {
-		message_id_ = "msg_" + std::to_string( id );
+		message_id_ = "msg_" + random_id();
 	}
 
 	void on_prompt( int n ) override { prompt_tokens_ = n; }
@@ -268,7 +268,8 @@ public:
 	bool on_event( const OutputEvent& ev ) override {
 		const Kind kind = ev.type == OutputEvent::Type::Reasoning ? Kind::Thinking : ev.type == OutputEvent::Type::Content ? Kind::Text : Kind::Tool;
 		if ( kind == Kind::Tool ) {
-			const std::string tid = "toolu_" + std::to_string( id_ ) + "_" + std::to_string( tool_index_++ );
+			const std::string tid = "toolu_" + random_id();
+			++tool_index_;
 			if ( !stream_ ) {
 				blocks_.push_back( { { "type", "tool_use" }, { "id", tid }, { "name", ev.call.name }, { "input", json::parse( ev.call.arguments, nullptr, false ) } } );
 				return true;
