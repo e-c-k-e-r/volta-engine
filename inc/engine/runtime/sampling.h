@@ -14,20 +14,23 @@ namespace engine::runtime {
 // recommended temperatures, and this definition is exact for the speculative acceptance below.
 static constexpr int kSampleTopK = 16;
 
-// A request's token history for the penalties: how often each token was generated, and which tokens the prompt holds
+// A request's token history for the penalties: how often each token was generated in the reply (the reasoning not counted), and
+// which tokens the prompt or the output holds
 struct TokenHistory {
-	std::vector<uint16_t> out;      // per token id: times generated (saturating)
-	std::vector<uint8_t> prompt;    // per token id: 1 if it occurs in the prompt (repetition penalty only)
-	void init( int vocab, const std::vector<int>& prompt_tokens, bool with_prompt ) {
+	std::vector<uint16_t> out;      // per token id: times generated in the reply (saturating; presence / frequency penalties)
+	std::vector<uint8_t> seen;      // per token id: 1 if it occurs in the prompt or anywhere in the output (repetition penalty only)
+	void init( int vocab, const std::vector<int>& prompt_tokens, bool with_seen ) {
 		out.assign( static_cast<size_t>( vocab ), 0 );
-		prompt.clear();
-		if ( with_prompt ) {
-			prompt.assign( static_cast<size_t>( vocab ), 0 );
-			for ( int t : prompt_tokens ) if ( t >= 0 && t < vocab ) prompt[t] = 1;
+		seen.clear();
+		if ( with_seen ) {
+			seen.assign( static_cast<size_t>( vocab ), 0 );
+			for ( int t : prompt_tokens ) if ( t >= 0 && t < vocab ) seen[t] = 1;
 		}
 	}
-	void add( int tok ) {
-		if ( tok >= 0 && static_cast<size_t>( tok ) < out.size() && out[tok] < 0xFFFF ) ++out[tok];
+	void add( int tok, bool reply ) {
+		if ( tok < 0 || static_cast<size_t>( tok ) >= out.size() ) return;
+		if ( reply && out[tok] < 0xFFFF ) ++out[tok];
+		if ( !seen.empty() ) seen[tok] = 1;
 	}
 };
 
@@ -42,17 +45,19 @@ struct SamplingParams {
 	float top_p = 1.0f;
 	int top_k = kSampleTopK;
 	uint64_t seed = 0;
-	// OpenAI presence / frequency penalties over the generated tokens, and the multiplicative repetition penalty over prompt and output
+	// OpenAI presence / frequency penalties over the reply's tokens (inside the reasoning they neither apply nor count, as with the
+	// reasoning APIs that ignore them there), and the multiplicative repetition penalty over prompt and output
 	float presence_penalty = 0.0f;
 	float frequency_penalty = 0.0f;
 	float repetition_penalty = 1.0f;
+	bool reasoning = false;     // the next token is inside the reasoning
 	const TokenHistory* history = nullptr;
 	const std::vector<LogitBias>* bias = nullptr;   // non-empty: applied over the candidates (the top kSampleTopK)
 	int logprobs = -1;          // >= 0: report each token's log-probability and this many alternatives
 	bool greedy() const { return temperature <= 0.0f; }
+	bool reply_penalties() const { return !reasoning && ( presence_penalty != 0.0f || frequency_penalty != 0.0f ); }
 	bool penalized() const {
-		return ( history != nullptr && ( presence_penalty != 0.0f || frequency_penalty != 0.0f || repetition_penalty != 1.0f ) ) ||
-			( bias != nullptr && !bias->empty() );
+		return ( history != nullptr && ( reply_penalties() || repetition_penalty != 1.0f ) ) || ( bias != nullptr && !bias->empty() );
 	}
 	// the token is chosen on the host from the top-k candidates (sampling, or greedy over penalized logits) instead of the device argmax
 	bool host() const { return !greedy() || penalized() || logprobs >= 0; }
@@ -68,7 +73,7 @@ struct SamplingParams {
 		return false;
 	}
 	bool host_step() const {
-		const bool penalties = history != nullptr && ( presence_penalty != 0.0f || frequency_penalty != 0.0f || repetition_penalty != 1.0f );
+		const bool penalties = history != nullptr && ( reply_penalties() || repetition_penalty != 1.0f );
 		return !greedy() || logprobs >= 0 || penalties || ( bias != nullptr && !bias->empty() && !bans_only() );
 	}
 };
@@ -163,19 +168,25 @@ inline void make_dist( const Candidates& c, const SamplingParams& p, double prob
 }
 
 // Apply the penalties to a row's candidates and restore the descending order. `drafted` are the tokens of the speculative block before
-// this row (they precede it in the text the row's logits condition on); n_drafted of them count as generated.
+// this row (they precede it in the text the row's logits condition on); n_drafted of them count as generated. `p.reasoning` holds for
+// the whole block: a block that starts in the reasoning and closes it leaves its reply rows without presence / frequency penalties.
 inline void penalize( Candidates& c, const SamplingParams& p, const int* drafted, int n_drafted ) {
 	if ( !p.penalized() ) return;
 	if ( p.history != nullptr ) {
 		const TokenHistory& h = *p.history;
+		const bool reply = p.reply_penalties();
 		for ( int i = 0; i < c.n; ++i ) {
 			const int id = c.ids[i];
-			int cnt = ( id >= 0 && static_cast<size_t>( id ) < h.out.size() ) ? h.out[id] : 0;
-			for ( int j = 0; j < n_drafted; ++j ) cnt += drafted[j] == id ? 1 : 0;
-			const bool in_prompt = id >= 0 && static_cast<size_t>( id ) < h.prompt.size() && h.prompt[id];
+			const bool known = id >= 0 && static_cast<size_t>( id ) < h.out.size();
+			int in_block = 0;
+			for ( int j = 0; j < n_drafted; ++j ) in_block += drafted[j] == id ? 1 : 0;
 			float l = c.logits[i];
-			if ( p.repetition_penalty != 1.0f && ( cnt > 0 || in_prompt ) ) l = l > 0.0f ? l / p.repetition_penalty : l * p.repetition_penalty;
-			l -= p.frequency_penalty * static_cast<float>( cnt ) + ( cnt > 0 ? p.presence_penalty : 0.0f );
+			if ( p.repetition_penalty != 1.0f && ( in_block > 0 || ( known && !h.seen.empty() && h.seen[id] ) ) )
+				l = l > 0.0f ? l / p.repetition_penalty : l * p.repetition_penalty;
+			if ( reply ) {
+				const int cnt = ( known ? h.out[id] : 0 ) + in_block;
+				l -= p.frequency_penalty * static_cast<float>( cnt ) + ( cnt > 0 ? p.presence_penalty : 0.0f );
+			}
 			c.logits[i] = l;
 		}
 	}

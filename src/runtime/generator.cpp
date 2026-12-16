@@ -172,6 +172,7 @@ void Generator::admit_pending() {
 		}
 		slot.sp.bias = slot.req.logit_bias.empty() ? nullptr : &slot.req.logit_bias;
 		slot.in_reasoning = slot.req.starts_in_reasoning;
+		slot.sp.reasoning = slot.in_reasoning;
 		slot.loop_mode = slot.req.loop_detect >= 0 ? slot.req.loop_detect : loop_detect_mode();
 		if ( slot.loop_mode > 0 ) {
 			slot.loop = std::make_unique<LoopDetector>();
@@ -281,7 +282,7 @@ bool Generator::emit_token( int s, int tok, const Candidates* row ) {
 	if ( slot.sp.logprobs >= 0 && row != nullptr ) slot.pending_logprobs.push_back( token_logprob( *row, tok, slot.sp.logprobs ) );
 	probe_collect( s, false );
 	slot.all_tokens.push_back( tok );
-	if ( slot.sp.history ) slot.history.add( tok );
+	if ( slot.sp.history ) slot.history.add( tok, !slot.in_reasoning );
 	slot.tokens_generated++;
 	tokens_out_.fetch_add( 1, std::memory_order_relaxed );
 	{
@@ -323,6 +324,7 @@ bool Generator::emit_token( int s, int tok, const Candidates* row ) {
 	if ( slot.in_reasoning && !eos ) {
 		if ( tok == slot.req.think_close_id ) {
 			slot.in_reasoning = false;
+			slot.sp.reasoning = false;
 			slot.soft_close = false;
 		}
 		else if ( slot.soft_close ) {
@@ -1070,6 +1072,7 @@ void Generator::apply_forced_close( int s ) {
 	if ( !slot.active || !slot.force_close ) return;
 	slot.force_close = false;
 	slot.in_reasoning = false;
+	slot.sp.reasoning = false;
 	const std::vector<int>& close = slot.req.reasoning_close;
 	if ( close.empty() || slot.current_pos + static_cast<int>( close.size() ) + pod::MAX_BATCH >= cluster_.metadata().max_seq_len ) return;
 	std::vector<int> feed = { slot.last_token };

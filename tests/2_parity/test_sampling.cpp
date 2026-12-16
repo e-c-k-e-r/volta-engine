@@ -83,8 +83,8 @@ int main() {
 	{
 		TokenHistory h;
 		h.init( 2000, { c.ids[1] }, true );
-		h.add( c.ids[0] );
-		h.add( c.ids[0] );
+		h.add( c.ids[0], true );
+		h.add( c.ids[0], true );
 		SamplingParams p{ 1.0f, 1.0f, 16, 1 };
 		p.presence_penalty = 1.5f;
 		p.frequency_penalty = 0.3f;
@@ -103,7 +103,7 @@ int main() {
 
 		// a drafted token counts as generated: penalizing with c.ids[2] drafted equals a history that generated it
 		TokenHistory h2 = h;
-		h2.add( c.ids[2] );
+		h2.add( c.ids[2], true );
 		SamplingParams p2 = p;
 		p2.history = &h2;
 		Candidates a = c, b = c;
@@ -114,6 +114,22 @@ int main() {
 		for ( int i = 0; i < a.n; ++i ) same = same && a.ids[i] == b.ids[i] && a.logits[i] == b.logits[i];
 		g_fail += same ? 0 : 1;
 		std::printf( "  %-44s %s\n", "drafted tokens count as generated", same ? "PASS" : "FAIL" );
+
+		// the reasoning: a token generated there counts for the repetition penalty only, and inside it presence / frequency do not apply
+		TokenHistory h3 = h;
+		h3.add( c.ids[2], false );
+		SamplingParams p3 = p;
+		p3.history = &h3;
+		Candidates r = c;
+		penalize( r, p3, nullptr, 0 );
+		SamplingParams p4 = p;
+		p4.reasoning = true;
+		Candidates t = c;
+		penalize( t, p4, nullptr, 0 );
+		const bool think = std::fabs( logit_of( r, c.ids[2] ) - c.logits[2] / 1.2f ) < 1e-5f && std::fabs( logit_of( r, c.ids[0] ) - want0 ) < 1e-5f &&
+			std::fabs( logit_of( t, c.ids[0] ) - c.logits[0] / 1.2f ) < 1e-5f && std::fabs( logit_of( t, c.ids[1] ) - want1 ) < 1e-5f;
+		g_fail += think ? 0 : 1;
+		std::printf( "  %-44s %s\n", "reasoning: repetition only", think ? "PASS" : "FAIL" );
 
 		// greedy over penalized rows: the draft is accepted only when it is the penalized best
 		SamplingParams g = p;
