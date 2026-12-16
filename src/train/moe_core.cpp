@@ -15,6 +15,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <map>
+#include <vector>
 
 namespace engine::train {
 
@@ -757,9 +759,56 @@ double MoeCore::vocab_loss( const float* hn, int rows, const Teacher& t, double*
 	CUDA_CHECK( cudaMemcpyAsync( h_tv.data(), tvr, TR * sizeof( float ), cudaMemcpyDeviceToHost, st ) );
 	CUDA_CHECK( cudaStreamSynchronize( st ) );
 	double total = 0.0, tv_total = 0.0;
-	for ( float v : h_kl ) total += v;
-	for ( float v : h_tv ) tv_total += v;
+	for ( size_t r = 0; r < TR; ++r ) {
+		const double w = t.row_w_host ? t.row_w_host[r] : 1.0;   // --loss-after: the context-only rows count nothing
+		total += w * h_kl[r];
+		tv_total += w * h_tv[r];
+	}
 	if ( tv_sum ) *tv_sum = tv_total;
+	if ( t.row_w != nullptr && dhn != nullptr ) {
+		q4::row_scale( gq, rows, t.tk, t.row_w, st );
+		q4::row_scale( ut, rows, 1, t.row_w, st );
+	}
+	if ( t.think_w > 0.0f && t.think_e != nullptr ) {
+		// the thinking-end term: per span the model's summed p( </think> ) Q against the teacher's P, think_w / 2 ( log Q - log P )^2; a counted
+		// row's part of its span's gradient, c = think_w ( log Q - log P ) q_e / Q times that of log q_e, joins gq and ut before kl_grad (the
+		// KL and TV weigh a token by its probability, which leaves the ~1e-3 of </think> a row nearly unweighted while its sum sets a span's length)
+		float* qe = ws.f( TR );
+		q4::think_qe( sl_, lt, rows, t.tk, t.think_e, qe, st );
+		std::vector<float> h_qe( TR ), h_c( TR, 0.0f );
+		CUDA_CHECK( cudaMemcpyAsync( h_qe.data(), qe, TR * sizeof( float ), cudaMemcpyDeviceToHost, st ) );
+		CUDA_CHECK( cudaStreamSynchronize( st ) );
+		std::map<int, std::pair<double, double>> span;   // per span Q, P
+		for ( int r = 0; r < rows; ++r )
+			if ( t.think_span[r] >= 0 ) {
+				auto& s = span[t.think_span[r]];
+				s.first += h_qe[r];
+				s.second += t.think_p[r];
+			}
+		auto log_ratio = []( const std::pair<double, double>& s ) { return std::log( std::max( s.first, 1e-30 ) ) - std::log( std::max( s.second, 1e-30 ) ); };
+		double loss = 0.0, sq = 0.0, sp = 0.0;
+		for ( const auto& [k, s] : span ) {
+			const double d = log_ratio( s );
+			loss += 0.5 * t.think_w * d * d;
+			sq += s.first;
+			sp += s.second;
+		}
+		for ( int r = 0; r < rows; ++r )
+			if ( t.think_span[r] >= 0 ) {
+				const auto& s = span[t.think_span[r]];
+				h_c[r] = static_cast<float>( t.think_w * log_ratio( s ) * h_qe[r] / std::max( s.first, 1e-30 ) );
+			}
+		if ( t.think_out ) {
+			t.think_out[0] += loss;
+			t.think_out[1] += sq;
+			t.think_out[2] += sp;
+		}
+		if ( dhn != nullptr && !span.empty() ) {
+			float* c = ws.f( TR );
+			upload( h_c.data(), TR * sizeof( float ), c );
+			q4::think_grad( sl_, lt, rows, t.tk, t.think_e, c, gq, ut, st );
+		}
+	}
 	if ( dhn == nullptr ) return total;
 	float *dhn_part = ws.fz( TR * H, st ), *dl = ws.f( TR * NC ), *sn = ws.f( TR * NC ), *sk = ws.f( TR * H );
 	for ( int c0 = v0; c0 < v1; c0 += NC ) {

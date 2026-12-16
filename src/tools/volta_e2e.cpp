@@ -54,6 +54,7 @@
 #include "engine/train/dsv41.h"
 #include "engine/train/glm5_next.h"
 #include "engine/train/qwen4_exp.h"
+#include "engine/loader/tokenizer.h"
 #include "quant/st_io.h"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -102,6 +103,9 @@ struct Args {
 	float lr = 1e-3f, lr_min = 0.1f, dense_lr = 0.1f, hc_lr = 0.1f, gains_lr = 1.0f;
 	double expert_gib = 0.0;                                   // GLM: routed experts' codes kept on each device up to this size (whole layers)
 	float tv = 0.0f;                                           // the objective ( 1 - tv ) KL + tv TV (TV: one less the acceptance rate)
+	float think = 0.0f;                                        // --think-term W: the thinking-end term's weight (GLM, DeepSeek; 0: off)
+	int loss_assistant = 0;                                    // --loss-assistant 1|2: only the rows predicting the assistant turns count (GLM, DeepSeek)
+	bool ckpt_half = false;                                    // --ckpt-half 1: the host copies of the layer inputs as FP16 rows at a power-of-two scale each
 	int reencode = -1;                                         // code updates of this layer's routed experts instead of training
 	bool reencode_feedback = false;                            // with the LDL feedback (else each tile on its own)
 	std::vector<float> reencode_steps = { 0.0f, 0.003f, 0.01f, 0.03f, 0.1f };
@@ -179,6 +183,7 @@ bool parse( int argc, char** argv, Args& a ) {
 		else if ( k == "--batch" ) a.batch = std::stoi( v );
 		else if ( k == "--seqs" ) a.seqs = std::stoi( v );
 		else if ( k == "--ckpt-host" ) a.ckpt_host = std::stoi( v );
+		else if ( k == "--ckpt-half" ) a.ckpt_half = v != "0";
 		else if ( k == "--keep" ) a.keep = std::stoi( v );
 		else if ( k == "--qsa" ) a.qsa = v != "0";
 		else if ( k == "--shuffle" ) a.shuffle = v != "0";
@@ -212,6 +217,8 @@ bool parse( int argc, char** argv, Args& a ) {
 		else if ( k == "--opt-host" ) a.opt_host = v != "0";
 		else if ( k == "--expert-gib" ) a.expert_gib = std::stod( v );
 		else if ( k == "--tv" ) a.tv = std::stof( v );
+		else if ( k == "--think-term" ) a.think = std::stof( v );
+		else if ( k == "--loss-assistant" ) a.loss_assistant = std::stoi( v );
 		else if ( k == "--adam-bits" ) a.adam_bits = std::stoi( v );
 		else if ( k == "--write" ) a.write = v != "0";
 		else if ( k == "--timing" ) a.timing = v != "0";
@@ -244,7 +251,7 @@ bool parse( int argc, char** argv, Args& a ) {
 		( a.tv > 0.0f && !a.tp ) ) {
 		LOG_ERROR( "usage: volta_e2e --model <EXL3 dir> --teacher <topk file> --out <dir> [--inputs <train_inputs file>] [--devices 0,1,2,3] [--tp 1] "
 			"[--fp16 1] [--norms 1] [--dense 0] [--dense-lr 0.1] [--router 0] [--hc 0] [--hc-lr 0.1] [--gains 0] [--gains-lr 1] [--reencode L] [--reencode-steps 0,0.003,0.01,0.03,0.1] [--reencode-feedback 0] [--steps 64] [--batch 4] [--seqs 1] [--lr 1e-3] [--warmup 2] [--lr-min 0.1] [--hold 4] [--train N] [--eval-every 16] [--write 0|1] "
-			"[--adam-bits 32|8] [--opt-host 0|1] [--tv 0] [--ckpt-host -1|0|1] [--keep -1|0|1] [--qsa 1] [--timing 0|1] [--check-trace FILE] [--model-type deepseek_v41 --index FILE]" );
+			"[--adam-bits 32|8] [--opt-host 0|1] [--tv 0] [--think-term 0] [--loss-assistant 0|1|2] [--ckpt-host -1|0|1] [--ckpt-half 0|1] [--keep -1|0|1] [--qsa 1] [--timing 0|1] [--check-trace FILE] [--model-type deepseek_v41 --index FILE]" );
 		return false;
 	}
 	return true;
@@ -262,12 +269,28 @@ struct Data {
 	int rk = 0, rl = 0;
 	std::vector<int16_t> r_ids;      // [n, rl, rk]
 	std::vector<float> r_p;          // [n, rl, rk]
-	int sequences() const { return seq > 0 ? n / seq : 0; }
+	// --think-term: per row (inside a <think> span with </think> among the teacher's top entries) that entry's index, the row's span
+	// (sequence * seq + the position of its <think>, 0 for a span the sequence starts inside) and the teacher's p( </think> ); -1 elsewhere
+	std::vector<int> think_e, think_span;
+	std::vector<float> think_p;
+	std::vector<float> row_w;        // --loss-assistant: per row 0 (context only) or 1
+
+	// per sequence: its first row, its length, its teacher file and its index there (files may hold different lengths; seq is the longest)
+	std::vector<size_t> off;
+	std::vector<int> len, file, local;
+
+	int sequences() const { return static_cast<int>( len.size() ); }
+	bool uniform() const { return std::all_of( len.begin(), len.end(), [&]( int l ) { return l == seq; } ); }
+	int rows_of( const std::vector<int>& sqs ) const {
+		int r = 0;
+		for ( int s : sqs ) r += len[s];
+		return r;
+	}
 	bool dumped() const { return !emb.empty(); }   // the inputs read from files, else made from the tokens (tq::Inputs)
 	// the tokens of the sequences sqs end to end
 	std::vector<int> tokens_of( const std::vector<int>& sqs ) const {
 		std::vector<int> t;
-		for ( int s : sqs ) t.insert( t.end(), tokens.begin() + static_cast<size_t>( s ) * seq, tokens.begin() + static_cast<size_t>( s + 1 ) * seq );
+		for ( int s : sqs ) t.insert( t.end(), tokens.begin() + off[s], tokens.begin() + off[s] + len[s] );
 		return t;
 	}
 };
@@ -276,6 +299,10 @@ struct Data {
 // sequence and layer the 16 largest router logits as probabilities (their exp less the log-sum-exp). A layer-0 record at position 0 opens
 // the next sequence; records past the model's layers (the MTP block's) are skipped
 bool read_router_teacher( const std::string& list, int layers, Data& d ) {
+	if ( !d.uniform() ) {
+		LOG_ERROR( "[volta_e2e] --router-teacher needs teacher sequences of one length" );
+		return false;
+	}
 	d.rl = layers;
 	d.rk = 16;
 	d.r_ids.assign( static_cast<size_t>( d.n ) * layers * d.rk, -1 );
@@ -343,7 +370,14 @@ bool read_teacher( const std::string& path, Data& d ) {
 		}
 	}
 	std::fclose( f );
-	return ok && d.seq > 0;
+	if ( !ok || d.seq <= 0 || d.n % d.seq != 0 ) return false;
+	for ( int i = 0; i < d.n / d.seq; ++i ) {
+		d.off.push_back( static_cast<size_t>( i ) * d.seq );
+		d.len.push_back( d.seq );
+		d.file.push_back( 0 );
+		d.local.push_back( i );
+	}
+	return true;
 }
 
 bool read_inputs( const std::string& path, int H, int flat, Data& d ) {
@@ -374,8 +408,8 @@ bool read_inputs( const std::string& path, int H, int flat, Data& d ) {
 	return true;
 }
 
-// Comma-separated teacher and inputs files, pairwise (the same text each), as one data set in their order: the held-out sequences are the
-// last file's last ones
+// Comma-separated teacher and inputs files, pairwise (the same text each), as one data set in their order; teacher files may hold sequences
+// of different lengths (without inputs files: the inputs are made from the tokens), each sequence keeping its own
 bool read_data( const std::string& teachers, const std::string& inputs, int H, int flat, Data& d ) {
 	auto split = []( const std::string& s ) {
 		std::vector<std::string> out;
@@ -403,10 +437,17 @@ bool read_data( const std::string& teachers, const std::string& inputs, int H, i
 			d = std::move( e );
 			continue;
 		}
-		if ( e.seq != d.seq || e.k != d.k || e.n % e.seq != 0 || d.n % d.seq != 0 ) {
-			LOG_ERROR( "[volta_e2e] %s: sequences of %d with top %d after %d / %d (or not whole sequences)", ts[f].c_str(), e.seq, e.k, d.seq, d.k );
+		if ( ( dumped && e.seq != d.seq ) || e.k != d.k ) {
+			LOG_ERROR( "[volta_e2e] %s: sequences of %d with top %d after %d / %d (inputs files need one length)", ts[f].c_str(), e.seq, e.k, d.seq, d.k );
 			return false;
 		}
+		for ( size_t i = 0; i < e.len.size(); ++i ) {
+			d.off.push_back( static_cast<size_t>( d.n ) + e.off[i] );
+			d.len.push_back( e.len[i] );
+			d.file.push_back( static_cast<int>( f ) );
+			d.local.push_back( static_cast<int>( i ) );
+		}
+		d.seq = std::max( d.seq, e.seq );
 		const size_t n = dumped ? static_cast<size_t>( e.n ) : 0;
 		d.tokens.insert( d.tokens.end(), e.tokens.begin(), e.tokens.end() );
 		d.ids.insert( d.ids.end(), e.ids.begin(), e.ids.end() );
@@ -450,14 +491,17 @@ size_t seq_rows( const uint16_t* src, size_t cols, int T, const std::vector<int>
 	return o;
 }
 
-// The teacher's rows of the sequences sqs, end to end
+// The teacher's rows of the sequences sqs, end to end (each its own length)
 void seq_teacher( const Data& d, int T, const std::vector<int>& sqs, int* ids, float* p, float* tail, cudaStream_t st ) {
-	const size_t k = static_cast<size_t>( d.k ), TR = static_cast<size_t>( T );
+	(void) T;
+	const size_t k = static_cast<size_t>( d.k );
+	size_t o = 0;
 	for ( size_t i = 0; i < sqs.size(); ++i ) {
-		const size_t base = static_cast<size_t>( sqs[i] ) * TR, o = i * TR;
+		const size_t base = d.off[sqs[i]], TR = static_cast<size_t>( d.len[sqs[i]] );
 		CUDA_CHECK( cudaMemcpyAsync( ids + o * k, d.ids.data() + base * k, TR * k * sizeof( int ), cudaMemcpyHostToDevice, st ) );
 		CUDA_CHECK( cudaMemcpyAsync( p + o * k, d.p.data() + base * k, TR * k * sizeof( float ), cudaMemcpyHostToDevice, st ) );
 		CUDA_CHECK( cudaMemcpyAsync( tail + o, d.tail.data() + base, TR * sizeof( float ), cudaMemcpyHostToDevice, st ) );
+		o += TR;
 	}
 }
 
@@ -580,16 +624,47 @@ std::map<int, std::map<int, std::vector<float>>> read_glm_trace( const std::stri
 // input pre beside its input streams; the backward's dpre beside dx), hands the model the tokens for its Engram lookups and the teacher's
 // picks of compressed entries (sel) for each pass's rows
 template <class M, class C>
-int train_tp( const Args& a, const C& cfg, const Data& d, const engine::train::Embedding* emb_tab = nullptr, const ds::Selections* sel = nullptr ) {
+int train_tp( const Args& a, const C& cfg, const Data& d, const engine::train::Embedding* emb_tab = nullptr, const std::vector<ds::Selections>* sels = nullptr ) {
 	constexpr bool flash = std::is_same_v<M, tq::Model>;   // Flash-Next: its own inputs, routers, gains, code updates
 	constexpr bool lagged = std::is_same_v<M, ds::Model>;  // DeepSeek-V4.1-Flash: the lagged pre and the picks
-	const int n = static_cast<int>( a.devices.size() ), T = d.seq, S = d.sequences(), train_n = S - a.hold, H = cfg.hidden, hc = cfg.hc, flat = hc * H;
+	const int n = static_cast<int>( a.devices.size() ), T = d.seq, S = d.sequences(), H = cfg.hidden, hc = cfg.hc, flat = hc * H;
+	// held out: the last --hold sequences of each teacher file (at least one of each file trains); trained on: the others in order
+	std::vector<int> train_list, hold_list;
+	{
+		std::map<int, std::vector<int>> by_file;
+		for ( int s = 0; s < S; ++s ) by_file[d.file[s]].push_back( s );
+		for ( const auto& [f, v] : by_file ) {
+			const int h = std::min( a.hold, static_cast<int>( v.size() ) - 1 );
+			for ( size_t i = 0; i < v.size(); ++i ) ( static_cast<int>( i ) + h >= static_cast<int>( v.size() ) ? hold_list : train_list ).push_back( v[i] );
+		}
+		if ( !d.row_w.empty() ) {
+			// --loss-assistant: a sequence without a row that counts (a slice inside a tool result or a prompt) would cost a pass for nothing
+			auto counts = [&]( int s ) {
+				for ( int i = 0; i < d.len[s]; ++i ) if ( d.row_w[d.off[s] + i] > 0.0f ) return true;
+				return false;
+			};
+			const size_t t0 = train_list.size(), h0 = hold_list.size();
+			for ( std::vector<int>* l : { &train_list, &hold_list } ) l->erase( std::remove_if( l->begin(), l->end(), [&]( int s ) { return !counts( s ); } ), l->end() );
+			LOG_INFO( "[volta_e2e] --loss-assistant: %zu of %zu training and %zu of %zu held-out sequences have rows that count (the others left out)",
+				train_list.size(), t0, hold_list.size(), h0 );
+		}
+	}
+	const int train_n = static_cast<int>( train_list.size() );
 	const int train_used = a.train > 0 ? std::min( a.train, train_n ) : train_n;
-	if ( T % n != 0 ) {
-		LOG_ERROR( "[volta_e2e] %d-token sequences do not split over %d ranks", T, n );
+	for ( int l : d.len )
+		if ( l % n != 0 ) {
+			LOG_ERROR( "[volta_e2e] %d-token sequences do not split over %d ranks", l, n );
+			return 1;
+		}
+	if ( !d.uniform() && a.seqs != 1 ) {
+		LOG_ERROR( "[volta_e2e] teacher sequences of different lengths run one a pass (--seqs 1)" );
 		return 1;
 	}
-	const int P = a.seqs, R = P * T, Rl = R / n;   // a pass's sequences and rows (all, the rank's)
+	if ( hold_list.empty() || train_n < 1 ) {
+		LOG_ERROR( "[volta_e2e] %d sequences: none held out or none to train on", S );
+		return 1;
+	}
+	const int P = a.seqs, R = P * T, Rl = R / n;   // a pass's sequences and rows at most (all, the rank's)
 	// the layer inputs in host memory past 4 GiB of them a device (--ckpt-host -1); the kept sublayer outputs only within 2 GiB (--keep -1)
 	const double in_bytes = static_cast<double>( cfg.layers ) * Rl * flat * sizeof( float ), kept_bytes = 2.0 * cfg.layers * Rl * H * sizeof( float );
 	const bool ckpt_host = a.ckpt_host < 0 ? in_bytes > 4.0 * ( 1 << 30 ) : a.ckpt_host > 0;
@@ -705,6 +780,10 @@ int train_tp( const Args& a, const C& cfg, const Data& d, const engine::train::E
 		CUDA_CHECK( cudaMalloc( &t_ids, static_cast<size_t>( R ) * d.k * sizeof( int ) ) );
 		CUDA_CHECK( cudaMalloc( &t_p, static_cast<size_t>( R ) * d.k * sizeof( float ) ) );
 		CUDA_CHECK( cudaMalloc( &t_tail, static_cast<size_t>( R ) * sizeof( float ) ) );
+		int* t_think = nullptr;   // --think-term: the index of </think> among each row's top entries (Data::think_e of a pass's rows)
+		if ( a.think > 0.0f ) CUDA_CHECK( cudaMalloc( &t_think, static_cast<size_t>( R ) * sizeof( int ) ) );
+		float* t_w = nullptr;     // --loss-assistant: the pass's row weights (Data::row_w)
+		if ( !d.row_w.empty() ) CUDA_CHECK( cudaMalloc( &t_w, static_cast<size_t>( R ) * sizeof( float ) ) );
 		// Every layer's input for the backward: on the device, or with ckpt_host in pinned host memory, a layer's input copied out on a side
 		// stream while the layer runs (two device buffers taking turns) and copied back ahead of its backward. DeepSeek: every layer's input pre
 		// (pre_ck[L]; pre_ck[0] unused: layer 0 collapses with the identity) and the last layer's output pre on the device
@@ -713,8 +792,24 @@ int train_tp( const Args& a, const C& cfg, const Data& d, const engine::train::E
 		float* cbuf[2] = { nullptr, nullptr };
 		cudaStream_t cst = nullptr;
 		cudaEvent_t ev_in[2], ev_cp[2], ev_free[2];
+		// --ckpt-half: the host copies as FP16 rows (ckh) with each row's inverse scale (ckr), staged through hbuf / rbuf on the device
+		const bool half_ck = ckpt_host && a.ckpt_half;
+		std::vector<void*> ckh( half_ck ? cfg.layers : 0, nullptr );
+		std::vector<float*> ckr( half_ck ? cfg.layers : 0, nullptr );
+		void* hbuf[2] = { nullptr, nullptr };
+		float* rbuf[2] = { nullptr, nullptr };
 		if ( ckpt_host ) {
-			for ( float*& c : ckpt ) CUDA_CHECK( cudaMallocHost( &c, rows_l * sizeof( float ) ) );
+			if ( half_ck ) {
+				for ( int L = 0; L < cfg.layers; ++L ) {
+					CUDA_CHECK( cudaMallocHost( &ckh[L], rows_l * 2 ) );
+					CUDA_CHECK( cudaMallocHost( &ckr[L], static_cast<size_t>( Rl ) * sizeof( float ) ) );
+				}
+				for ( int i = 0; i < 2; ++i ) {
+					CUDA_CHECK( cudaMalloc( &hbuf[i], rows_l * 2 ) );
+					CUDA_CHECK( cudaMalloc( &rbuf[i], static_cast<size_t>( Rl ) * sizeof( float ) ) );
+				}
+			}
+			else for ( float*& c : ckpt ) CUDA_CHECK( cudaMallocHost( &c, rows_l * sizeof( float ) ) );
 			for ( float*& b : cbuf ) CUDA_CHECK( cudaMalloc( &b, rows_l * sizeof( float ) ) );
 			CUDA_CHECK( cudaStreamCreateWithFlags( &cst, cudaStreamNonBlocking ) );
 			for ( int i = 0; i < 2; ++i ) for ( cudaEvent_t* e : { &ev_in[i], &ev_cp[i], &ev_free[i] } ) CUDA_CHECK( cudaEventCreateWithFlags( e, cudaEventDisableTiming ) );
@@ -745,7 +840,14 @@ int train_tp( const Args& a, const C& cfg, const Data& d, const engine::train::E
 				CUDA_CHECK( cudaStreamSynchronize( st ) );
 				if constexpr ( lagged ) {
 					m->set_tokens( ids.data(), static_cast<int>( ids.size() ) );
-					if ( r == 0 ) dropped_total += sel->read( sqs, picks );
+					if ( r == 0 ) {
+						std::vector<int> loc;
+						for ( int q : sqs ) {
+							ENGINE_ASSERT( d.file[q] == d.file[sqs[0]], "volta_e2e: a pass's sequences from different teacher files" );
+							loc.push_back( d.local[q] );
+						}
+						dropped_total += ( *sels )[d.file[sqs[0]]].read( loc, picks );
+					}
 					bar.wait();
 					m->set_selection( picks.data(), static_cast<int>( ids.size() ) );
 					bar.wait();   // every rank copied them before rank 0 reads the next pass's
@@ -810,7 +912,7 @@ int train_tp( const Args& a, const C& cfg, const Data& d, const engine::train::E
 						std::fclose( f );
 					}
 				}
-				const int s0 = train_n, Tl = T / n;
+				const int s0 = hold_list[0], Tl = T / n;
 				inputs( { s0 }, T, Tl );
 				for ( int h = 0; h < hc; ++h ) tq::copy_cols( emb, H, 0, x, flat, h * H, Tl, H, false, st );
 				std::vector<float> host( static_cast<size_t>( Tl ) * flat );
@@ -864,7 +966,12 @@ int train_tp( const Args& a, const C& cfg, const Data& d, const engine::train::E
 				}
 				for ( float* p : { x, dx, dy, emb, t_p, t_tail } ) cudaFree( p );
 				for ( float* c : ckpt ) ckpt_host ? cudaFreeHost( c ) : cudaFree( c );
+				for ( void* h : ckh ) cudaFreeHost( h );
+				for ( float* h : ckr ) cudaFreeHost( h );
+				for ( int i = 0; i < 2; ++i ) { if ( hbuf[i] ) cudaFree( hbuf[i] ); if ( rbuf[i] ) cudaFree( rbuf[i] ); }
 				cudaFree( t_ids );
+				if ( t_think ) cudaFree( t_think );
+				if ( t_w ) cudaFree( t_w );
 				cudaFree( staging );
 				bar.wait();   // every rank done with the communicators before any model goes
 				return;
@@ -872,12 +979,37 @@ int train_tp( const Args& a, const C& cfg, const Data& d, const engine::train::E
 		}
 		// Sequences sqs (up to --seqs) in one pass: the forward over all layers (saving each layer's input), the KL head, optionally the backward
 		double tv_acc = 0.0;   // the head's total variation summed since the last reset (one less the acceptance rate, per token)
+		double think_acc[3] = { 0.0, 0.0, 0.0 };   // --think-term since the last reset: the term, the model's and the teacher's summed p( </think> )
+		double rows_acc = 0.0;                     // the rows that count (--loss-assistant) since the last reset: the per-token denominators
 		auto run = [&]( const std::vector<int>& sqs, bool train ) -> double {
-			const int c = static_cast<int>( sqs.size() ), Rc = c * T, Rcl = Rc / n;
+			const int c = static_cast<int>( sqs.size() ), Rc = d.rows_of( sqs ), Rcl = Rc / n;
 			inputs( sqs, Rc, Rcl );
 			routing_targets( sqs );
 			// the teacher's rows before the layers (after them a copy of the next pass's codes may hold the copy engine)
 			seq_teacher( d, T, sqs, t_ids, t_p, t_tail, st );
+			std::vector<int> b_e, b_span;   // --think-term: the pass's rows of Data::think_*
+			std::vector<float> b_p;
+			if ( a.think > 0.0f ) {
+				b_e.resize( Rc );
+				b_span.resize( Rc );
+				b_p.resize( Rc );
+				for ( int i = 0, dst = 0; i < c; dst += d.len[sqs[i]], ++i ) {
+					const size_t src = d.off[sqs[i]];
+					const int L = d.len[sqs[i]];
+					std::copy_n( d.think_e.begin() + src, L, b_e.begin() + dst );
+					std::copy_n( d.think_span.begin() + src, L, b_span.begin() + dst );
+					std::copy_n( d.think_p.begin() + src, L, b_p.begin() + dst );
+				}
+				CUDA_CHECK( cudaMemcpyAsync( t_think, b_e.data(), static_cast<size_t>( Rc ) * sizeof( int ), cudaMemcpyHostToDevice, st ) );
+			}
+			std::vector<float> b_w;   // --loss-assistant: the pass's rows of Data::row_w
+			if ( t_w ) {
+				b_w.resize( Rc );
+				for ( int i = 0, dst = 0; i < c; dst += d.len[sqs[i]], ++i ) std::copy_n( d.row_w.begin() + d.off[sqs[i]], d.len[sqs[i]], b_w.begin() + dst );
+				CUDA_CHECK( cudaMemcpyAsync( t_w, b_w.data(), static_cast<size_t>( Rc ) * sizeof( float ), cudaMemcpyHostToDevice, st ) );
+				for ( float w : b_w ) rows_acc += w;
+			}
+			else rows_acc += Rc;
 			const size_t xb = static_cast<size_t>( Rcl ) * flat * sizeof( float );
 			float* x0 = ckpt_host ? cbuf[0] : x;
 			for ( int h = 0; h < hc; ++h ) tq::copy_cols( emb, H, 0, x0, flat, h * H, Rcl, H, false, st );
@@ -888,7 +1020,17 @@ int train_tp( const Args& a, const C& cfg, const Data& d, const engine::train::E
 					continue;
 				}
 				float *in = cbuf[L & 1], *out = cbuf[( L + 1 ) & 1];
-				if ( train ) {
+				if ( train && half_ck ) {
+					// FP16 rows of the input into hbuf (once the copy out of the layer before the last has left it), copied out on the side stream
+					if ( L >= 2 ) CUDA_CHECK( cudaStreamWaitEvent( st, ev_cp[L & 1], 0 ) );
+					engine::train::rows_to_half( in, nullptr, Rcl, flat, hbuf[L & 1], rbuf[L & 1], st );
+					CUDA_CHECK( cudaEventRecord( ev_in[L & 1], st ) );
+					CUDA_CHECK( cudaStreamWaitEvent( cst, ev_in[L & 1], 0 ) );
+					CUDA_CHECK( cudaMemcpyAsync( ckh[L], hbuf[L & 1], static_cast<size_t>( Rcl ) * flat * 2, cudaMemcpyDeviceToHost, cst ) );
+					CUDA_CHECK( cudaMemcpyAsync( ckr[L], rbuf[L & 1], static_cast<size_t>( Rcl ) * sizeof( float ), cudaMemcpyDeviceToHost, cst ) );
+					CUDA_CHECK( cudaEventRecord( ev_cp[L & 1], cst ) );
+				}
+				else if ( train ) {
 					if ( L >= 1 ) CUDA_CHECK( cudaStreamWaitEvent( st, ev_cp[( L + 1 ) & 1], 0 ) );   // out was the previous layer's input: copied out
 					CUDA_CHECK( cudaEventRecord( ev_in[L & 1], st ) );
 					CUDA_CHECK( cudaStreamWaitEvent( cst, ev_in[L & 1], 0 ) );
@@ -903,6 +1045,17 @@ int train_tp( const Args& a, const C& cfg, const Data& d, const engine::train::E
 			t.p = t_p;
 			t.tail = t_tail;
 			t.tk = d.k;
+			if ( a.think > 0.0f ) {
+				t.think_e = t_think;
+				t.think_span = b_span.data();
+				t.think_p = b_p.data();
+				t.think_w = a.think;
+				t.think_out = think_acc;
+			}
+			if ( t_w ) {
+				t.row_w = t_w;
+				t.row_w_host = b_w.data();
+			}
 			double tv = 0.0;
 			const double kl = head( xf, Rc, t, train, &tv );
 			tv_acc += tv;
@@ -918,13 +1071,22 @@ int train_tp( const Args& a, const C& cfg, const Data& d, const engine::train::E
 			for ( int i = 0; i < 2; ++i ) CUDA_CHECK( cudaEventRecord( ev_free[i], st ) );
 			auto fetch = [&]( int L ) {
 				CUDA_CHECK( cudaStreamWaitEvent( cst, ev_free[L & 1], 0 ) );
-				CUDA_CHECK( cudaMemcpyAsync( cbuf[L & 1], ckpt[L], xb, cudaMemcpyHostToDevice, cst ) );
+				if ( half_ck ) {
+					CUDA_CHECK( cudaMemcpyAsync( hbuf[L & 1], ckh[L], static_cast<size_t>( Rcl ) * flat * 2, cudaMemcpyHostToDevice, cst ) );
+					CUDA_CHECK( cudaMemcpyAsync( rbuf[L & 1], ckr[L], static_cast<size_t>( Rcl ) * sizeof( float ), cudaMemcpyHostToDevice, cst ) );
+				}
+				else CUDA_CHECK( cudaMemcpyAsync( cbuf[L & 1], ckpt[L], xb, cudaMemcpyHostToDevice, cst ) );
 				CUDA_CHECK( cudaEventRecord( ev_in[L & 1], cst ) );
 			};
 			fetch( cfg.layers - 1 );
 			for ( int L = cfg.layers - 1; L >= 0; --L ) {
 				if ( L >= 1 ) fetch( L - 1 );
 				CUDA_CHECK( cudaStreamWaitEvent( st, ev_in[L & 1], 0 ) );
+				if ( half_ck ) {
+					// the FP32 input back from its FP16 rows and their scales
+					tq::half_to_float( hbuf[L & 1], cbuf[L & 1], static_cast<size_t>( Rcl ) * flat, st );
+					engine::train::scale_rows( cbuf[L & 1], rbuf[L & 1], Rcl, flat, st );
+				}
 				backward( L, cbuf[L & 1], dx, dy, Rc, c );
 				CUDA_CHECK( cudaEventRecord( ev_free[L & 1], st ) );
 				std::swap( dx, dy );
@@ -932,7 +1094,7 @@ int train_tp( const Args& a, const C& cfg, const Data& d, const engine::train::E
 			return kl;
 		};
 		// with the routing teacher, the routing KL per token and layer of the last held-out pass (rank 0)
-		double ho_router = 0.0, ho_shared = 0.0, tr_shared = 0.0, ho_tv = 0.0;
+		double ho_router = 0.0, ho_shared = 0.0, tr_shared = 0.0, ho_tv = 0.0, ho_think[3] = { 0.0, 0.0, 0.0 }, ho_n = 1.0;   // ho_n: the held-out rows that count
 		// the routing KL since the last call (Flash-Next's routing teacher), and the share of the teacher's experts picked into sh
 		auto router_kl = [&]( double* sh ) -> double {
 			if constexpr ( !flash ) return 0.0;
@@ -943,17 +1105,32 @@ int train_tp( const Args& a, const C& cfg, const Data& d, const engine::train::E
 			double kl = 0.0;
 			router_kl( nullptr );
 			tv_acc = 0.0;
-			for ( int s0 = train_n; s0 < S; s0 += P ) {
+			rows_acc = 0.0;
+			for ( double& v : think_acc ) v = 0.0;
+			for ( size_t h0 = 0; h0 < hold_list.size(); h0 += P ) {
 				std::vector<int> sqs;
-				for ( int sq = s0; sq < std::min( S, s0 + P ); ++sq ) sqs.push_back( sq );
+				for ( size_t h = h0; h < std::min( hold_list.size(), h0 + static_cast<size_t>( P ) ); ++h ) sqs.push_back( hold_list[h] );
 				kl += run( sqs, false );
 			}
 			ho_router = router_kl( &ho_shared ) / ( static_cast<double>( a.hold ) * T * std::max( r_layers_n, 1 ) );
-			ho_tv = tv_acc / ( static_cast<double>( a.hold ) * T );
-			return kl / ( static_cast<double>( a.hold ) * T );
+			ho_n = std::max( rows_acc, 1.0 );
+			ho_tv = tv_acc / ho_n;
+			for ( int i = 0; i < 3; ++i ) ho_think[i] = think_acc[i];
+			return kl / ho_n;
 		};
-		// the objective the steps take (--tv w: ( 1 - w ) KL + w TV), which picks the best values
-		auto objective = [&]( double kl, double tv ) { return ( 1.0 - a.tv ) * kl + a.tv * tv; };
+		// the objective the steps take (--tv w: ( 1 - w ) KL + w TV, with --think-term its term per token), which picks the best values
+		auto objective = [&]( double kl, double tv, double think ) { return ( 1.0 - a.tv ) * kl + a.tv * tv + think; };
+		// --think-term: the term per token and the model's summed p( </think> ) over the spans against the teacher's
+		auto think_note = [&]( const double* v, double tokens ) {
+			std::string s;
+			if ( a.think > 0.0f ) {
+				char b[128];
+				std::snprintf( b, sizeof( b ), ", thinking ends %.4f per token (expected ends %.1f, the teacher's %.1f: x%.3f)", v[0] / tokens, v[1], v[2],
+					v[2] > 0.0 ? v[1] / v[2] : 0.0 );
+				s = b;
+			}
+			return s;
+		};
 		auto routing_note = [&]( double v, double sh ) {
 			std::string s;
 			if ( routing ) {
@@ -965,9 +1142,10 @@ int train_tp( const Args& a, const C& cfg, const Data& d, const engine::train::E
 		};
 		const auto th0 = std::chrono::steady_clock::now();
 		const double kl0 = held_out();
-		double my_best = objective( kl0, ho_tv );
+		double my_best = objective( kl0, ho_tv, ho_think[0] / ho_n );
 		if ( r == 0 ) {
-			LOG_INFO( "[volta_e2e] held-out KL before tuning %.6f per token, EAR %.4f%s (%.1f s)", kl0, 1.0 - ho_tv, routing_note( ho_router, ho_shared ).c_str(),
+			LOG_INFO( "[volta_e2e] held-out KL before tuning %.6f per token, EAR %.4f%s%s (%.1f s)", kl0, 1.0 - ho_tv, routing_note( ho_router, ho_shared ).c_str(),
+				think_note( ho_think, ho_n ).c_str(),
 				std::chrono::duration<double>( std::chrono::steady_clock::now() - th0 ).count() );
 			if ( dropped_total > 0 ) LOG_WARN( "[volta_e2e] %ld picks of the index file name compressed entries their position cannot see (dropped)", dropped_total );
 		}
@@ -980,7 +1158,7 @@ int train_tp( const Args& a, const C& cfg, const Data& d, const engine::train::E
 			m->zero_grads();
 			for ( int s0 = 0; s0 < train_used; s0 += P ) {
 				std::vector<int> sqs;
-				for ( int sq = s0; sq < std::min( train_used, s0 + P ); ++sq ) sqs.push_back( sq );
+				for ( int sq = s0; sq < std::min( train_used, s0 + P ); ++sq ) sqs.push_back( train_list[sq] );
 				run( sqs, true );
 			}
 			const double rho = m->reencode_prepare( a.reencode_feedback );
@@ -990,7 +1168,7 @@ int train_tp( const Args& a, const C& cfg, const Data& d, const engine::train::E
 				double kl = 0.0;
 				for ( int s0 = 0; s0 < tn; s0 += P ) {
 					std::vector<int> sqs;
-					for ( int sq = s0; sq < std::min( tn, s0 + P ); ++sq ) sqs.push_back( sq );
+					for ( int sq = s0; sq < std::min( tn, s0 + P ); ++sq ) sqs.push_back( train_list[sq] );
 					kl += run( sqs, false );
 				}
 				return kl / ( static_cast<double>( tn ) * T );
@@ -1030,14 +1208,16 @@ int train_tp( const Args& a, const C& cfg, const Data& d, const engine::train::E
 			m->zero_grads();
 			double kl = 0.0;
 			tv_acc = 0.0;
+			rows_acc = 0.0;
+			for ( double& v : think_acc ) v = 0.0;
 			for ( int b = 0; b < a.batch; b += P ) {
 				std::vector<int> sqs;
-				for ( int i = b; i < std::min( a.batch, b + P ); ++i ) sqs.push_back( order.at( used++ ) );
+				for ( int i = b; i < std::min( a.batch, b + P ); ++i ) sqs.push_back( train_list[order.at( used++ )] );
 				kl += run( sqs, !a.router_calib );   // router calibration: forward passes (the routers' gradient comes with them)
 			}
-			const double tr_tv = tv_acc / ( static_cast<double>( a.batch ) * T );
+			const double tr_n = std::max( rows_acc, 1.0 ), tr_tv = tv_acc / tr_n;   // (rows_acc: the batch's rows that count)
 			o.lr = lr_at( a, step );
-			m->adam( o, step, 1.0f / ( static_cast<float>( a.batch ) * T ) );
+			m->adam( o, step, static_cast<float>( 1.0 / tr_n ) );
 			if ( step == 1 ) {
 				// the memory by component once the workspace has seen a whole step, in rank order
 				const double G = 1073741824.0;
@@ -1062,16 +1242,18 @@ int train_tp( const Args& a, const C& cfg, const Data& d, const engine::train::E
 			}
 			const double tr_router = router_kl( &tr_shared ) / ( static_cast<double>( a.batch ) * T * std::max( r_layers_n, 1 ) );
 			if ( r == 0 )
-				LOG_INFO( "[volta_e2e] step %d: train KL %.6f per token, EAR %.4f%s, lr %.3g, %.1f s", step, kl / ( static_cast<double>( a.batch ) * T ), 1.0 - tr_tv,
-					routing_note( tr_router, tr_shared ).c_str(), o.lr, std::chrono::duration<double>( std::chrono::steady_clock::now() - ts ).count() );
+				LOG_INFO( "[volta_e2e] step %d: train KL %.6f per token, EAR %.4f%s%s, lr %.3g, %.1f s", step, kl / tr_n, 1.0 - tr_tv,
+					routing_note( tr_router, tr_shared ).c_str(), think_note( think_acc, tr_n ).c_str(), o.lr,
+					std::chrono::duration<double>( std::chrono::steady_clock::now() - ts ).count() );
 			if ( step % a.eval_every == 0 || step == a.steps ) {
 				const bool was = a.timing;
 				if ( was ) m->set_timing( false );
-				const double hkl = held_out(), ho = objective( hkl, ho_tv );
+				const double hkl = held_out(), ho = objective( hkl, ho_tv, ho_think[0] / ho_n );
 				if ( was ) m->set_timing( true );
 				if ( r == 0 )
-					LOG_INFO( "[volta_e2e] step %d: held-out KL %.6f per token, EAR %.4f%s (objective %.6f, best %.6f at step %d)", step, hkl, 1.0 - ho_tv,
-						routing_note( ho_router, ho_shared ).c_str(), ho, std::min( ho, my_best ), ho < my_best ? step : my_step );
+					LOG_INFO( "[volta_e2e] step %d: held-out KL %.6f per token, EAR %.4f%s%s (objective %.6f, best %.6f at step %d)", step, hkl, 1.0 - ho_tv,
+						routing_note( ho_router, ho_shared ).c_str(), think_note( ho_think, ho_n ).c_str(), ho, std::min( ho, my_best ),
+						ho < my_best ? step : my_step );
 				if ( ho < my_best ) {
 					my_best = ho;
 					my_step = step;
@@ -1086,10 +1268,15 @@ int train_tp( const Args& a, const C& cfg, const Data& d, const engine::train::E
 		}
 		for ( float* p : { x, dx, dy, emb, pk, pv, t_p, t_tail, r_p, r_tail, dp_a, dp_b } ) if ( p ) cudaFree( p );
 		if ( r_ids ) cudaFree( r_ids );
+		if ( t_think ) cudaFree( t_think );
+		if ( t_w ) cudaFree( t_w );
 		cudaFree( t_ids );
 		if ( staging ) cudaFree( staging );
 		for ( float* p : pre_ck ) if ( p ) cudaFree( p );
 		for ( float* c : ckpt ) ckpt_host ? cudaFreeHost( c ) : cudaFree( c );
+		for ( void* h : ckh ) cudaFreeHost( h );
+		for ( float* h : ckr ) cudaFreeHost( h );
+		for ( int i = 0; i < 2; ++i ) { if ( hbuf[i] ) cudaFree( hbuf[i] ); if ( rbuf[i] ) cudaFree( rbuf[i] ); }
 		if ( ckpt_host ) {
 			for ( float* b : cbuf ) cudaFree( b );
 			for ( int i = 0; i < 2; ++i ) for ( cudaEvent_t e : { ev_in[i], ev_cp[i], ev_free[i] } ) cudaEventDestroy( e );
@@ -1118,6 +1305,9 @@ int train_tp( const Args& a, const C& cfg, const Data& d, const engine::train::E
 
 // GLM-5.3-Flash's and DeepSeek-V4.1-Flash's checks (tensor parallel, the scales and norms trained: no small dense tensors, routers, tile
 // gains or code updates; with checks false no --check-* either) and their teacher
+bool think_rows( const Args& a, Data& d );
+bool loss_rows( const Args& a, Data& d );
+
 bool moe_teacher( const Args& a, const char* name, bool checks, int hidden, int hc, Data& d ) {
 	if ( !a.inputs.empty() || !a.router_teacher.empty() || a.reencode >= 0 || a.dense || a.router || a.hc || a.gains || a.route_cand > 0 || a.router_calib ||
 		( !checks && ( !a.check_trace.empty() || !a.check_routes.empty() ) ) ) {
@@ -1137,6 +1327,134 @@ bool moe_teacher( const Args& a, const char* name, bool checks, int hidden, int 
 		LOG_ERROR( "[volta_e2e] %d sequences of %d tokens: %d held out leave none for training (or none held out)", d.sequences(), d.seq, a.hold );
 		return false;
 	}
+	return ( a.think <= 0.0f || think_rows( a, d ) ) && ( !a.loss_assistant || loss_rows( a, d ) );
+}
+
+// The chat format's turn tags: an assistant turn's opening tag and the tokens that end it, the sequence start (DeepSeek: <｜Assistant｜> to
+// <｜end▁of▁sentence｜> or <｜User｜>; GLM: <|assistant|> to <|user|>, <|observation|> or <|system|>)
+struct TurnTags {
+	int open = -1, bos = -1;
+	std::vector<int> ends;
+	bool ends_turn( int x ) const { return std::find( ends.begin(), ends.end(), x ) != ends.end(); }
+};
+bool turn_tags( const engine::loader::Tokenizer& tok, TurnTags& t ) {
+	auto id = [&]( const char* name ) {
+		int v = tok.get_special_token( name );
+		if ( v < 0 ) {
+			const std::vector<int> e = tok.encode( name, false );
+			if ( e.size() == 1 ) v = e[0];
+		}
+		return v;
+	};
+	t.open = id( "<｜Assistant｜>" );
+	if ( t.open >= 0 ) t.ends = { id( "<｜end▁of▁sentence｜>" ), id( "<｜User｜>" ) };
+	else {
+		t.open = id( "<|assistant|>" );
+		t.ends = { id( "<|user|>" ), id( "<|observation|>" ), id( "<|system|>" ) };
+	}
+	t.bos = id( "<｜begin▁of▁sentence｜>" );
+	if ( t.bos < 0 ) t.bos = id( "[gMASK]" );
+	return t.open >= 0 && std::find( t.ends.begin(), t.ends.end(), -1 ) == t.ends.end();
+}
+
+// --think-term: the rows of the teacher's thinking spans (Data::think_*): per sequence, inside an assistant turn, the rows after a <think> up
+// to the row whose next token is </think>, each counted where the teacher's top entries hold </think>. <think> and </think> elsewhere (the
+// literal text of a system prompt, a user turn or a tool result) are not spans; a slice whose first tag of all is </think> starts inside one
+bool think_rows( const Args& a, Data& d ) {
+	engine::loader::Tokenizer tok;
+	TurnTags tags;
+	if ( !tok.load( a.model.c_str() ) || tok.think_start_id() < 0 || tok.think_end_id() < 0 || !turn_tags( tok, tags ) ) {
+		LOG_ERROR( "[volta_e2e] --think-term: %s has no <think> and </think> tokens or no assistant turn tags", a.model.c_str() );
+		return false;
+	}
+	const int open = tok.think_start_id(), close = tok.think_end_id(), K = d.k;
+	const size_t N = static_cast<size_t>( d.n );
+	d.think_e.assign( N, -1 );
+	d.think_span.assign( N, -1 );
+	d.think_p.assign( N, 0.0f );
+	long counted = 0, missing = 0, ends = 0;
+	std::map<int, int> spans;
+	for ( int s = 0; s < d.sequences(); ++s ) {
+		const size_t b = d.off[s];
+		const int T = d.len[s];
+		int start = -1;
+		bool turn = false;   // inside an assistant turn
+		for ( int i = 0; i < T; ++i ) {
+			const int x = d.tokens[b + i];
+			if ( x == open || x == close || x == tags.open || x == tags.bos || tags.ends_turn( x ) ) {
+				if ( x == close ) start = 0, turn = true;
+				break;
+			}
+		}
+		for ( int i = 0; i < T; ++i ) {
+			const int x = d.tokens[b + i];
+			if ( x == tags.open ) turn = true, start = -1;
+			else if ( x == tags.bos || tags.ends_turn( x ) ) turn = false, start = -1;
+			else if ( x == open ) start = turn ? i : -1;
+			else if ( x == close ) start = -1;
+			if ( start < 0 ) continue;
+			const size_t row = b + i;
+			int e = -1;
+			for ( int j = 0; j < K && e < 0; ++j ) if ( d.ids[row * K + j] == close ) e = j;
+			if ( e < 0 ) { ++missing; continue; }
+			d.think_e[row] = e;
+			d.think_span[row] = static_cast<int>( b ) + start;
+			d.think_p[row] = d.p[row * K + e];
+			++counted;
+			++spans[static_cast<int>( b ) + start];
+			if ( i + 1 < T && d.tokens[b + i + 1] == close ) ++ends;
+		}
+	}
+	LOG_INFO( "[volta_e2e] --think-term %.3g: %ld rows in %zu thinking spans (%ld of which end in the sequence), %ld more without </think> among the "
+		"teacher's top %d", a.think, counted, spans.size(), ends, missing, K );
+	return true;
+}
+
+// --loss-assistant (Data::row_w): only the rows whose next token lies in an assistant turn count (from the token after the turn's opening tag
+// through the token that ends it, as test_ppl --prompts scores), the model's own text; the system prompt, user turns and tool results only
+// give those rows their context (the model never writes them, and their high entropy would carry most of the loss). 1: nothing before a
+// row's first BOS counts (a session that began before the row, cut from a stream of sessions, lacks its start there); 2: such a session's turns
+// count too, from the first assistant tag in the row (its earlier context is missing, as in the 2048-token Stage C rows that trained e2e12) DeepSeek's turns run from
+// <｜Assistant｜> to <｜end▁of▁sentence｜> or <｜User｜>, GLM's from <|assistant|> to <|user|>, <|observation|> or <|system|>; a sequence starts outside one
+bool loss_rows( const Args& a, Data& d ) {
+	engine::loader::Tokenizer tok;
+	TurnTags tags;
+	if ( !tok.load( a.model.c_str() ) || !turn_tags( tok, tags ) ) {
+		LOG_ERROR( "[volta_e2e] --loss-assistant: %s has no tokenizer with DeepSeek or GLM assistant tags", a.model.c_str() );
+		return false;
+	}
+	const int open = tags.open, bos = tags.bos;
+	const std::vector<int>& ends = tags.ends;
+	long no_bos = 0;
+	d.row_w.assign( static_cast<size_t>( d.n ), 0.0f );
+	long counted = 0, none = 0;
+	for ( int s = 0; s < d.sequences(); ++s ) {
+		const size_t b = d.off[s];
+		const int T = d.len[s];
+		bool inside = false, started = bos < 0 || a.loss_assistant == 2;
+		long here = 0;
+		for ( int j = 0; j < T; ++j ) {
+			const int x = d.tokens[b + j];
+			if ( x == bos ) {
+				started = true;   // a session starts: everything before it in the row is context only
+				inside = false;
+				continue;
+			}
+			if ( !started ) continue;
+			if ( inside ) {
+				// token j is the model's: the row before it, which predicts it, counts
+				if ( j > 0 ) { d.row_w[b + j - 1] = 1.0f; ++here; }
+				if ( std::find( ends.begin(), ends.end(), x ) != ends.end() ) inside = false;
+			}
+			else if ( x == open ) inside = true;
+		}
+		counted += here;
+		none += here == 0;
+		no_bos += !started;
+	}
+	LOG_INFO( "[volta_e2e] --loss-assistant %d: %ld of %d rows predict assistant-turn tokens%s and count (%.1f%%), %ld sequences without any (%ld without a BOS)",
+		a.loss_assistant, counted, d.n, a.loss_assistant == 2 ? " (from a row's first assistant tag)" : " of a session that starts in their row",
+		100.0 * counted / std::max( d.n, 1 ), none, no_bos );
 	return true;
 }
 
@@ -1149,9 +1467,8 @@ int train_glm( const Args& a ) {
 	}
 	Data d;
 	if ( !moe_teacher( a, "GLM-5.3-Flash", true, cfg.hidden, cfg.hc, d ) ) return 1;
-	const int S = d.sequences(), train_n = S - a.hold;
-	LOG_INFO( "[volta_e2e] GLM-5.3-Flash: %d sequences of %d tokens (%d held out, %d of the others trained on), teacher top %d", S, d.seq, a.hold,
-		a.train > 0 ? std::min( a.train, train_n ) : train_n, d.k );
+	LOG_INFO( "[volta_e2e] GLM-5.3-Flash: %d sequences of up to %d tokens (the last %d of each teacher file held out), teacher top %d", d.sequences(), d.seq,
+		a.hold, d.k );
 	g5::Embedding emb;
 	if ( !emb.open( a.model ) || emb.hidden() != cfg.hidden ) {
 		LOG_ERROR( "[volta_e2e] %s: no token embeddings", a.model.c_str() );
@@ -1173,22 +1490,37 @@ int train_dsv41( const Args& a ) {
 		LOG_ERROR( "[volta_e2e] DeepSeek-V4.1-Flash needs --index FILE: the teacher pass's index_dump" );
 		return 1;
 	}
-	const int S = d.sequences(), train_n = S - a.hold;
-	ds::Selections sel;
-	if ( !sel.open( a.index, cfg, d.seq ) ) return 1;
-	if ( sel.rows() < S ) {
-		LOG_ERROR( "[volta_e2e] %s holds the picks of %d rows, the teacher %d", a.index.c_str(), sel.rows(), S );
+	// one index file per teacher file (comma-separated, the same order), each opened at its file's sequence length
+	std::vector<std::string> idx;
+	for ( size_t p0 = 0; p0 <= a.index.size(); ) {
+		const size_t e = std::min( a.index.find( ',', p0 ), a.index.size() );
+		if ( e > p0 ) idx.push_back( a.index.substr( p0, e - p0 ) );
+		p0 = e + 1;
+	}
+	const int files = d.file.empty() ? 0 : *std::max_element( d.file.begin(), d.file.end() ) + 1;
+	if ( static_cast<int>( idx.size() ) != files ) {
+		LOG_ERROR( "[volta_e2e] %zu index files for %d teacher files", idx.size(), files );
 		return 1;
 	}
-	if ( sel.rows() > S ) LOG_WARN( "[volta_e2e] %s holds the picks of %d rows, the teacher %d: the first %d used", a.index.c_str(), sel.rows(), S, S );
-	LOG_INFO( "[volta_e2e] DeepSeek-V4.1-Flash: %d sequences of %d tokens (%d held out, %d of the others trained on), teacher top %d", S, d.seq, a.hold,
-		a.train > 0 ? std::min( a.train, train_n ) : train_n, d.k );
+	std::vector<ds::Selections> sels( files );
+	for ( int f = 0; f < files; ++f ) {
+		int count = 0, len = 0;
+		for ( int s = 0; s < d.sequences(); ++s ) if ( d.file[s] == f ) { ++count; len = d.len[s]; }
+		if ( !sels[f].open( idx[f], cfg, len ) ) return 1;
+		if ( sels[f].rows() < count ) {
+			LOG_ERROR( "[volta_e2e] %s holds the picks of %d rows, its teacher %d", idx[f].c_str(), sels[f].rows(), count );
+			return 1;
+		}
+	}
+	const int S = d.sequences();
+	LOG_INFO( "[volta_e2e] DeepSeek-V4.1-Flash: %d sequences of up to %d tokens in %d teacher files (the last %d of each held out), teacher top %d", S, d.seq,
+		files, a.hold, d.k );
 	ds::Embedding emb;
 	if ( !emb.open( a.model ) || emb.hidden() != cfg.hidden ) {
 		LOG_ERROR( "[volta_e2e] %s: no token embeddings", a.model.c_str() );
 		return 1;
 	}
-	return train_tp<ds::Model>( a, cfg, d, &emb, &sel );
+	return train_tp<ds::Model>( a, cfg, d, &emb, &sels );
 }
 #endif
 
@@ -1242,6 +1574,10 @@ int main( int argc, char** argv ) {
 		return 1;
 #endif
 	}
+	if ( a.think > 0.0f || a.loss_assistant ) {
+		LOG_ERROR( "[volta_e2e] --think-term and --loss-assistant are in the GLM-5.3-Flash and DeepSeek-V4.1-Flash heads" );
+		return 2;
+	}
 	tq::Config cfg;
 	if ( !cfg.read( a.model ) ) {
 		LOG_ERROR( "[volta_e2e] %s: no config.json", a.model.c_str() );
@@ -1249,7 +1585,7 @@ int main( int argc, char** argv ) {
 	}
 	const int H = cfg.hidden, hc = cfg.hc, flat = hc * H;
 	Data d;
-	if ( !read_data( a.teacher, a.inputs, H, flat, d ) ) {
+	if ( !read_data( a.teacher, a.inputs, H, flat, d ) || !d.uniform() ) {
 		LOG_ERROR( "[volta_e2e] cannot read the teacher (%s) or the inputs (%s)", a.teacher.c_str(), a.inputs.c_str() );
 		return 1;
 	}

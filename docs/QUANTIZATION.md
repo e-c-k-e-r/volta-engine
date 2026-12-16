@@ -395,8 +395,8 @@ per-channel scales with its scale and input gradients, a row-weighted squared-er
 `volta_e2e --model <EXL3 dir> --teacher <file> --out <dir> [--inputs <file>] [--devices 0,1,2,3] [--tp 1] [--fp16 1] [--norms 1] [--dense 0] [--dense-lr 0.1]
 [--router 0] [--route-cand 0] [--hc 0] [--hc-lr 0.1] [--gains 0] [--gains-lr 1] [--reencode L] [--reencode-steps 0,0.003,0.01,0.03,0.1] [--reencode-feedback 0]
 [--router-teacher FILES] [--router-kl 0] [--router-kl-layers A-B] [--router-margin 0] [--router-calib 0] [--steps 64] [--batch 4] [--seqs 1] [--shuffle 0]
-[--lr 1e-3] [--warmup 2] [--lr-min 0.1] [--hold 4] [--train N] [--eval-every 16] [--adam-bits 32|8] [--opt-host 0|1] [--ckpt-host -1|0|1] [--keep -1|0|1]
-[--qsa 1] [--write 0|1] [--timing 0|1] [--check-inputs N] [--check-trace FILE] [--check-routes FILE] [--model-type deepseek_v41 --index FILE]` tunes a Flash-Next EXL3 checkpoint (and GLM-5.3-Flash and DeepSeek-V4.1-Flash ones, below) end to end by Adam on
+[--lr 1e-3] [--warmup 2] [--lr-min 0.1] [--hold 4] [--train N] [--eval-every 16] [--adam-bits 32|8] [--opt-host 0|1] [--ckpt-host -1|0|1] [--ckpt-half 0|1]
+[--keep -1|0|1] [--loss-assistant 0|1|2] [--think-term 0] [--qsa 1] [--write 0|1] [--timing 0|1] [--check-inputs N] [--check-trace FILE] [--check-routes FILE] [--model-type deepseek_v41 --index FILE]` tunes a Flash-Next EXL3 checkpoint (and GLM-5.3-Flash and DeepSeek-V4.1-Flash ones, below) end to end by Adam on
 KL( teacher || model ) over token sequences.
 
 * **What is tuned.** Every EXL3 tensor's input and output scales (log deltas on the checkpoint's) and the norms' weights (additive deltas: the
@@ -447,8 +447,9 @@ KL( teacher || model ) over token sequences.
 * **Long sequences.** Past the attention's QSA budget (2048 tokens) the training form selects keys as the engine does (the indexer's queries and
   pooled keys with the engine's FP16 roundings, the best 512 pools plus the incomplete tail per row, held fixed like the routing; `--qsa 0`: dense
   attention at every length), the attention runs in blocks of 1024 query rows, `--ckpt-host` keeps the saved layer inputs in pinned host memory
-  (copied out on a side stream while a layer runs and back a layer ahead of its backward; -1, the default: past 4 GiB of them) and `--keep` the
-  sublayer outputs kept from the forward (-1: within 2 GiB, else recomputed in the backward).
+  (copied out on a side stream while a layer runs and back a layer ahead of its backward; -1, the default: past 4 GiB of them), `--ckpt-half 1`
+  stores those host copies as FP16 rows at a power-of-two scale each (half the pinned memory; rows of 16K tokens on DeepSeek need it) and `--keep`
+  the sublayer outputs kept from the forward (-1: within 2 GiB, else recomputed in the backward).
 * **Data.** The teacher comes from the reference model on the text (`test_ppl --model qwen4_exp --file TEXT --seq S --tokens N --chunk 512 --topk-out FILE`: the
   top K tokens of every position and the mass outside them); the model's own inputs (its token embeddings and the PLE layer's n-gram rows) are made
   from the teacher file's tokens as the engine makes them (`engine::train::qwen4_exp::Inputs`; with `--tp 1`), or read from `--inputs` files of
@@ -484,6 +485,15 @@ KL( teacher || model ) over token sequences.
   picks of compressed entries the attention holds fixed; a compressed KV source's entries are differentiated in the source layer only (the layers
   that reuse them read them detached). The output links the shards it leaves unchanged (the Engram tables). `--expert-gib` as GLM's;
   `--check-trace` is GLM's only. `test_train_dsv41_layer` checks a layer against central differences ([TESTS.md](TESTS.md)).
+* **Chat sessions (GLM, DeepSeek).** `--loss-assistant 1` counts only the rows that predict an assistant turn's tokens (from the token after its
+  opening tag through the token that ends it); the system prompt, user turns and tool results run as context. With 1 a row counts only after a BOS in
+  its sequence, so a session that began before the sequence (a slice cut from a stream) is context only; 2 also counts such a slice's turns from its
+  first assistant tag. Sequences without a counted row are left out of training and the held-out set, and the per-token figures and Adam's
+  gradient scale use the counted rows. `--teacher` and `--index` take comma-separated lists of files of different sequence lengths (one index file
+  per teacher file; `--seqs 1`), the last `--hold` sequences of each file held out, so full-context agentic sessions train beside shorter rows.
+  `--think-term W` adds, per thinking span inside an assistant turn, W / 2 ( log Q - log P )^2 for the model's summed probability of the end of
+  thinking Q over the span's rows against the teacher's P (the rows where `</think>` is among the teacher's top entries): a token the KL and TV weigh
+  by its small per-row probability sets a span's length through its sum. The logs give the term and the two sums.
 
 ## Qwen4-35B-A3B
 

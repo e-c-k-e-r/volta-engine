@@ -222,6 +222,13 @@ void kl_lse_combine( const float* m_all, const float* s_all, int ranks, int rows
 // dlogit of a chunk (overwrites dl): exp( logit - lt ) ut for the columns outside the top, gq at the teacher's ids
 void kl_grad( const float* logits, int rows, int nc, int c0, const float* lt, const float* ut, const int* ids, const float* gq, int tk, float* dl,
 	backend::stream_t stream );
+// The thinking-end term (Teacher::think_*): qe [rows] = the model's probability of the top entry e [row] (0 where e < 0), from the gathered
+// top logits sl and lt (kl_finish's); think_grad adds c [r] times the gradient of that probability's log (1[j = e] - q_j over the top entries,
+// - q_tail to ut) to gq and ut ahead of kl_grad
+void think_qe( const float* sl, const float* lt, int rows, int tk, const int* e, float* qe, backend::stream_t stream );
+void think_grad( const float* sl, const float* lt, int rows, int tk, const int* e, const float* c, float* gq, float* ut, backend::stream_t stream );
+// a [rows, cols] *= w [rows] (each row by its weight)
+void row_scale( float* a, int rows, int cols, const float* w, backend::stream_t stream );
 // Routing with the selection given (ids [rows, k]): w = softmax over the logits at those ids
 void router_given( const float* logits, const int* ids, int rows, int experts, int k, float* w, backend::stream_t stream );
 // out = x * y * s, elementwise
@@ -277,6 +284,19 @@ struct Teacher {
 	const float* p = nullptr;     // [rows, tk]
 	const float* tail = nullptr;  // [rows]
 	int tk = 0;
+	// The thinking-end term (GLM, DeepSeek; volta_e2e --think-term): per thinking span the model's summed p( </think> ) over the span's rows
+	// against the teacher's, think_w / 2 ( log Q - log P )^2. think_e [rows] (device): the index of </think> among the row's top entries (-1:
+	// not a counted row); think_span [rows] and think_p [rows] (host): the row's span (-1: none) and the teacher's p( </think> ) there;
+	// think_out (host, added to): the term, sum Q and sum P over the spans
+	const int* think_e = nullptr;
+	const int* think_span = nullptr;
+	const float* think_p = nullptr;
+	float think_w = 0.0f;
+	double* think_out = nullptr;
+	// volta_e2e --loss-after: a weight per row (device and host, [rows]; null: every row 1), 0 for the rows that only give context; their
+	// gradients are scaled by it and the KL and TV sums weighted (GLM, DeepSeek)
+	const float* row_w = nullptr;
+	const float* row_w_host = nullptr;
 };
 
 class Model {

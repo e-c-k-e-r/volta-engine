@@ -1228,6 +1228,39 @@ __global__ void k_kl_finish( const float* m, const float* s, const float* sl, co
 	}
 }
 
+// The full LSE of a row from its gathered top logits and the log of the rest (lt, kl_finish's), as k_kl_finish forms it
+__device__ __forceinline__ float think_lse( const float* sl, float ltr, int tk ) {
+	float mx = ltr;
+	for ( int j = 0; j < tk; ++j ) mx = fmaxf( mx, sl[j] );
+	float sum = ltr > -INFINITY ? expf( ltr - mx ) : 0.0f;
+	for ( int j = 0; j < tk; ++j ) sum += expf( sl[j] - mx );
+	return mx + logf( sum );
+}
+
+__global__ void k_row_scale( float* a, int rows, int cols, const float* w ) {
+	Q4E_LOOP( i, (size_t) rows * cols ) a[i] *= w[i / cols];
+}
+
+// One thread per row: the probability of the top entry e [r]
+__global__ void k_think_qe( const float* sl, const float* lt, int rows, int tk, const int* e, float* qe ) {
+	Q4E_LOOP( r, (size_t) rows ) {
+		const int er = e[r];
+		qe[r] = er < 0 ? 0.0f : expf( sl[r * tk + er] - think_lse( sl + r * tk, lt[r], tk ) );
+	}
+}
+
+// One thread per row: c [r] ( 1[j = e] - q_j ) into the top entries' gradients, - c [r] q_tail into the tail's
+__global__ void k_think_grad( const float* sl, const float* lt, int rows, int tk, const int* e, const float* c, float* gq, float* ut ) {
+	Q4E_LOOP( r, (size_t) rows ) {
+		const int er = e[r];
+		const float cr = c[r];
+		if ( er < 0 || cr == 0.0f ) continue;
+		const float lse = think_lse( sl + r * tk, lt[r], tk );
+		for ( int j = 0; j < tk; ++j ) gq[r * tk + j] += cr * ( ( j == er ? 1.0f : 0.0f ) - expf( sl[r * tk + j] - lse ) );
+		if ( lt[r] > -INFINITY ) ut[r] -= cr * expf( lt[r] - lse );
+	}
+}
+
 __global__ void k_kl_lse_combine( const float* m_all, const float* s_all, int ranks, int rows, float* m, float* s ) {
 	Q4E_LOOP( r, (size_t) rows ) {
 		float mx = -INFINITY;
@@ -1622,6 +1655,18 @@ void kl_grad( const float* logits, int rows, int nc, int c0, const float* lt, co
 	backend::stream_t stream ) {
 	k_kl_grad_all<<<blocks_for( (size_t) rows * nc ), 256, 0, cu( stream )>>>( logits, rows, nc, lt, ut, dl );
 	k_kl_grad_top<<<blocks_for( (size_t) rows * tk ), 256, 0, cu( stream )>>>( rows, nc, c0, ids, gq, tk, dl );
+}
+
+void row_scale( float* a, int rows, int cols, const float* w, backend::stream_t stream ) {
+	k_row_scale<<<blocks_for( (size_t) rows * cols ), 256, 0, cu( stream )>>>( a, rows, cols, w );
+}
+
+void think_qe( const float* sl, const float* lt, int rows, int tk, const int* e, float* qe, backend::stream_t stream ) {
+	k_think_qe<<<blocks_for( rows ), 256, 0, cu( stream )>>>( sl, lt, rows, tk, e, qe );
+}
+
+void think_grad( const float* sl, const float* lt, int rows, int tk, const int* e, const float* c, float* gq, float* ut, backend::stream_t stream ) {
+	k_think_grad<<<blocks_for( rows ), 256, 0, cu( stream )>>>( sl, lt, rows, tk, e, c, gq, ut );
 }
 
 void mul_scaled( const float* x, const float* y, float s, float* out, size_t n, backend::stream_t stream ) {
