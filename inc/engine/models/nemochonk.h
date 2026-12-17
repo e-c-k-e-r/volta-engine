@@ -77,17 +77,19 @@ struct NemoChonkBlock {
 	pod::TensorView mix_norm, sc_norm, ffn_norm;
 	// Gated DeltaProduct (this rank's heads): [q | k | v] rows of the input projection, the output gate, the out projection (input rows), the convolution,
 	// the decay / beta rows, A_log, dt_bias and the gated norm's weight
-	pod::LinearWeight qkv, z, wo;
+	pod::LinearWeight qkvz, qkv, z, wo;   // qkv and z: row ranges of qkvz
 	pod::TensorView conv_w, gates_w, A_log, dt_bias, o_norm;
 	// sparse MQA (this rank's query heads; K and V of the one KV head on every rank) and the indexer (replicated)
 	pod::LinearWeight wq, wk, wv;
 	pod::LinearWeight iq, ik, iw;
 	pod::TensorView iq_norm_w, iq_norm_b, ik_norm_w, ik_norm_b;
-	// latent MoE: router (transposed) and its bias, the latent projections and norm, this rank's routed experts, the shared expert's slices
-	pod::TensorView router, router_bias, lat_norm;
-	pod::LinearWeight down, up;
+	// latent MoE: router (transposed) and its bias, the latent down projection and norm, the routed experts' slices, the shared expert's w1
+	// slice, and ffn_out: the shared expert's w2 slice beside this rank's input columns of the latent up projection ([H, shared / tp + latent / tp]),
+	// so the shared expert's update and the routed experts' come out of one GEMV and leave in one all-reduce
+	pod::TensorView router, router_rows, router_bias, lat_norm;   // router: [H, E] (prefill rows), router_rows: [E, H] (decode rows)
+	pod::LinearWeight down;
 	pod::MoELayerWeights experts;
-	pod::LinearWeight sh_w1, sh_w2;
+	pod::LinearWeight sh_w1, ffn_out;
 	// dense FFN
 	pod::LinearWeight w1, w2;
 };
@@ -143,10 +145,19 @@ private:
 	// One block over streams [m, ns, H] (the trunk's wide residual, or the MTP head's single stream); tag >= 0 names its trace records
 	void block_forward( const NemoChonkBlock& b, float* streams, int ns, int m, int tag, backend::stream_t stream );
 	void reduce( pod::TensorView& y, int m, backend::stream_t stream );
+	// A write of the streams waits for the next read (one wide_site launch for both): defer() keeps it, site() runs it (rows upd_row0 .. of its
+	// updates against streams, which the caller offsets) with the read(s)
+	void defer( const engine::modules::NemoChonk::WideWrite& wr, const backend::half_t* upd, const backend::half_t* upd2 );
+	void site( float* streams, int ns, int m, int upd_row0, const engine::modules::NemoChonk::WideRead& rd, const backend::half_t* w, backend::half_t* out,
+		const engine::modules::NemoChonk::WideRead& rd2, const backend::half_t* w2, backend::half_t* out2, backend::stream_t stream );
+	// out = x . w; a narrow (under 2048 columns) dense FP16 weight at up to 8 rows takes the split-k GEMV
+	void linear( const pod::TensorView& x, const pod::LinearWeight& w, pod::TensorView& out, backend::stream_t stream );
+	// Several projections of the same rows x [m, k]: up to 8 rows of dense FP16 weights in one launch (dflash_f16_rows), else a GEMV each
+	void multi_linear( const backend::half_t* x, int m, int k, const pod::LinearWeight* const* w, backend::half_t* const* out, int count, backend::stream_t stream );
 	void gdp_forward( const NemoChonkBlock& b, int m, backend::stream_t stream );      // xin_ -> this rank's partial update in y_
 	void attn_forward( const NemoChonkBlock& b, int m, backend::stream_t stream );     // xin_ -> this rank's partial update in y_
 	void indexer( const NemoChonkBlock& b, int m, backend::stream_t stream );          // xin_ -> the attention's selection (sel_idx_, sel_n_)
-	void moe_routed( const NemoChonkBlock& b, int m, backend::stream_t stream );       // sc_ -> this rank's partial latent sum in lat_out_
+	void moe_routed( const NemoChonkBlock& b, int m, backend::half_t* lat, backend::stream_t stream );   // sc_ -> this rank's partial latent sum [m, latent]
 	void head_forward( int m, backend::stream_t stream );
 	size_t copy_rows( int slot_id, int from, int tokens, char* host, bool to_host, backend::stream_t stream );   // the snapshot's KV and index-key rows
 	void trace_rows( int tag, const void* dev, bool f32, int cols, int m, backend::stream_t stream );
@@ -156,6 +167,12 @@ private:
 	std::vector<NemoChonkBlock> blocks_;
 	int gdp_layers_ = 0, attn_layers_ = 0;
 	engine::modules::NemoChonk::WideRead final_read_;
+	struct PendingWrite {
+		engine::modules::NemoChonk::WideWrite wr;
+		const backend::half_t* upd = nullptr;
+		const backend::half_t* upd2 = nullptr;
+	};
+	PendingWrite pending_;
 	pod::TensorView final_norm_;
 	pod::LinearWeight lm_head_;
 
@@ -169,8 +186,9 @@ private:
 	// this rank's shares
 	int gdp_heads_ = 0, gdp_ch_ = 0, gdp_v_ = 0;   // GDP heads, conv channels ([q | k | v] widths), value width
 	int q_heads_ = 0;
-	int experts_local_ = 0;
+	int expert_inter_ = 0;   // this rank's slice of every routed expert's intermediate width
 	int sh_inter_ = 0, ffn_inter_ = 0;
+	int lat_k_ = 0;          // this rank's columns of the latent (the up projection's input share)
 
 	// recurrent state: GDP [slots, gdp layers, heads, dv, dk] fp32 and conv history [slots, gdp layers, channels, 3] fp32
 	struct State {
@@ -202,14 +220,16 @@ private:
 	pod::TensorView embed_rows_;    // [R, H] fp16
 	pod::TensorView streams_;       // [R, streams, H] fp32
 	pod::TensorView xin_, sc_, fin_;   // [R, H] fp16: the mixer's, the shortcut's and the FFN's normed inputs
-	pod::TensorView y_, y2_, routed_;  // [R, H] fp16: the mixer's update, the FFN's (shared / dense) update, the routed experts' output
+	pod::TensorView y_, y2_;        // fp16: the mixer's update [R, H] (then a shortcut MoE's latent [m, latent] right after the m rows), the FFN's
+	pod::TensorView ffn_in_;        // [R, shared slice + latent / tp] fp16: the shared expert's activation beside this rank's normed latent columns
 	pod::TensorView inter_;         // [R, max( shared, dense ) slice] fp16
-	pod::TensorView qkv_, conv_out_, z_, gout_;   // GDP
+	pod::TensorView qkv_, conv_out_, gout_;   // GDP
 	float* g_ = nullptr;
 	float* beta_ = nullptr;
 	pod::TensorView q_, k_, v_, att_;   // attention
 	pod::TensorView iq_, iq_in_, ik_, iw_;   // indexer
 	pod::TensorView lat_in_, lat_out_, lat_n_;   // latent MoE
+	float* logits_r_ = nullptr;                   // [R, E] fp32: the router's logits at decode rows
 	int* topk_idx_ = nullptr;
 	backend::half_t* topk_w_ = nullptr;
 	pod::MoEScratch moe_scratch_{};

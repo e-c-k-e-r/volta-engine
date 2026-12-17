@@ -28,9 +28,11 @@ struct NemoChonk {
 	// out [rows, hidden] fp16 = RMSNorm( read( streams ) ) * w, and the same with the second read into out2 when out2 is not null
 	static void wide_read( const float* streams, const WideRead& rd, const backend::half_t* w, backend::half_t* out, const WideRead& rd2, const backend::half_t* w2,
 		backend::half_t* out2, int rows, int hidden, int ns, float eps, backend::stream_t stream = nullptr );
-	// streams = write( streams, upd + upd2 ) (upd2 may be null; the updates [rows, *_stride] fp16)
-	static void wide_write( float* streams, const WideWrite& wr, const backend::half_t* upd, int upd_stride, const backend::half_t* upd2, int upd2_stride, int rows,
-		int hidden, int ns, backend::stream_t stream = nullptr );
+	// The site between two sublayers in one pass over the streams: streams = write( streams, upd + upd2 ) when upd is not null (upd2 may be null; the
+	// updates [rows, *_stride] fp16), then out = RMSNorm( read( streams ) ) * w when out is not null, and the second read into out2 when that is not null
+	static void wide_site( float* streams, const WideWrite& wr, const backend::half_t* upd, int upd_stride, const backend::half_t* upd2, int upd2_stride,
+		const WideRead& rd, const backend::half_t* w, backend::half_t* out, const WideRead& rd2, const backend::half_t* w2, backend::half_t* out2, int rows, int hidden,
+		int ns, float eps, backend::stream_t stream = nullptr );
 
 	// Gated DeltaProduct gates of x [rows, hidden] (fp16): w [(heads + heads * nh), hidden] fp16 the decay rows then the beta rows (head-major, nh a head);
 	// g [rows, heads] = max( -exp( A_log ) * softplus( x . w_decay + dt_bias ), lower ) (lower <= -1e30: none), beta [rows, heads * nh] = sigmoid( x . w_beta )
@@ -49,6 +51,12 @@ struct NemoChonk {
 
 	// x = relu( c * tanh( x / c ) )^2 over n fp16 values (the input rounded to fp16 first, as a projection's output is)
 	static void relu2( backend::half_t* x, size_t n, float c, backend::stream_t stream = nullptr );
+
+	// relu2's activation of in [rows, cols] into columns 0 .. cols - 1 of out [rows, out_stride]
+	static void relu2_rows( const backend::half_t* in, backend::half_t* out, int rows, int cols, int out_stride, float c, backend::stream_t stream = nullptr );
+	// Columns c0 .. c0 + n - 1 of RMSNorm( x ) * w (x [rows, cols] fp16, the module RMSNorm's sums, so the same bits) into out [rows, out_stride]
+	static void rms_norm_slice( const backend::half_t* x, const backend::half_t* w, backend::half_t* out, int rows, int cols, int c0, int n, int out_stride, float eps,
+		backend::stream_t stream = nullptr );
 
 	// out [rows, cols] fp16 = LayerNorm( x ) * w + b (fp16 in, statistics in fp32)
 	static void layer_norm( const backend::half_t* x, const backend::half_t* w, const backend::half_t* b, backend::half_t* out, int rows, int cols, float eps,

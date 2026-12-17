@@ -231,6 +231,14 @@ void dflash2_topk_merge(
 	backend::stream_t stream = nullptr
 );
 
+// FP16 GEMV for decode rows over a narrow weight (out[m, n] = sum_k w[n, k] * x[m, k], m <= 8, k % 1024 == 0): S = 4 warps a column, each a
+// contiguous quarter of k with all of its loads issued at once, their sums added in warp order (a row's sums do not depend on m). Keeps a few
+// thousand warps in flight where dflash_f16_gemv_nt's one warp a column leaves a narrow weight's loads latency-bound; another order of sums
+void dflash_f16_gemv_splitk( const backend::half_t* w, const backend::half_t* x, backend::half_t* out, int m, int n, int k, backend::stream_t stream = nullptr );
+// The same sums kept in FP32 (router logits)
+void dflash_f16_gemv_splitk_f32( const backend::half_t* w, const backend::half_t* x, float* out, int m, int n, int k, backend::stream_t stream = nullptr );
+bool dflash_f16_gemv_splitk_ok( int m, int k );
+
 // Plain FP16 GEMV, out[m, n] = sum_k w[n, k] * x[m, k], for up to 8 rows. The drafter's conv kernel
 // projections and the selector's hidden projection are plain FP16 in the checkpoint, not trellis.
 void dflash_f16_gemv_nt(

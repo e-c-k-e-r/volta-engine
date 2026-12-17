@@ -74,6 +74,19 @@ pod::TensorView load_router_t( engine::loader::SafeTensorsRepo& repo, const char
 	return tv;
 }
 
+// The router [E, H] as stored, in FP16 (the decode rows' split-k logits)
+pod::TensorView load_router_rows( engine::loader::SafeTensorsRepo& repo, const char* name, pod::MemoryArena& arena ) {
+	std::vector<float> f;
+	const pod::SafeTensorMeta* m = repo.find( name );
+	if ( m == nullptr || m->ndim != 2 || !host_floats( repo, name, f ) ) return pod::TensorView{};
+	std::vector<backend::half_t> t( f.size() );
+	for ( size_t i = 0; i < f.size(); ++i ) t[i] = backend::from_float_half( f[i] );
+	int shape[2] = { static_cast<int>( m->shape[0] ), static_cast<int>( m->shape[1] ) };
+	pod::TensorView tv = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, shape, 2 );
+	if ( tv.data != nullptr ) backend::memcpy_sync( tv.data, t.data(), t.size() * sizeof( backend::half_t ), backend::Copy::H2D );
+	return tv;
+}
+
 pod::TensorView view2( void* p, pod::DType t, int rows, int cols ) { return pod::make_tensor_2d( p, t, rows, cols ); }
 
 } // namespace
@@ -255,8 +268,9 @@ bool NemoChonkPipeline::init( int device_id, pod::MemoryArena& arena, engine::co
 	gdp_ch_ = gdp_heads_ * ( c.gdp_dk + c.gdp_nh * ( c.gdp_dk + c.gdp_dv ) );
 	gdp_v_ = gdp_heads_ * c.gdp_dv;
 	q_heads_ = c.n_heads / tp_;
-	experts_local_ = c.num_experts / tp_;
+	expert_inter_ = c.expert_hidden / tp_;
 	sh_inter_ = c.expert_hidden * c.shared_experts / tp_;
+	lat_k_ = c.latent / tp_;
 	ffn_inter_ = c.ffn_hidden / tp_;
 	lm_shard_real_cols_ = c.vocab_size / tp_;
 	lm_shard_cols_ = lm_shard_real_cols_ + ( 256 - lm_shard_real_cols_ % 256 ) % 256;
@@ -301,13 +315,12 @@ bool NemoChonkPipeline::init( int device_id, pod::MemoryArena& arena, engine::co
 	xin_ = t16( R, H );
 	sc_ = t16( R, H );
 	fin_ = t16( R, H );
-	y_ = t16( R, H );
+	y_ = t16( R, H + c.latent );
 	y2_ = t16( R, H );
-	routed_ = t16( R, H );
+	ffn_in_ = t16( R, sh_inter_ + lat_k_ );
 	inter_ = t16( R, std::max( sh_inter_, ffn_inter_ ) );
-	qkv_ = t16( R, gdp_ch_ );
+	qkv_ = t16( R, gdp_ch_ + gdp_v_ );   // [m, q | k | v] then the output gate's [m, gdp_v_] (one row: side by side)
 	conv_out_ = t16( R, gdp_ch_ );
-	z_ = t16( R, gdp_v_ );
 	gout_ = t16( R, gdp_v_ );
 	g_ = static_cast<float*>( engine::core::arena_alloc( arena, static_cast<size_t>( R ) * gdp_heads_ * sizeof( float ) ) );
 	beta_ = static_cast<float*>( engine::core::arena_alloc( arena, static_cast<size_t>( R ) * gdp_heads_ * c.gdp_nh * sizeof( float ) ) );
@@ -322,10 +335,11 @@ bool NemoChonkPipeline::init( int device_id, pod::MemoryArena& arena, engine::co
 	lat_in_ = t16( R, c.latent );
 	lat_out_ = t16( R, c.latent );
 	lat_n_ = t16( R, c.latent );
+	logits_r_ = static_cast<float*>( engine::core::arena_alloc( arena, static_cast<size_t>( 8 ) * c.num_experts * sizeof( float ) ) );
 	topk_idx_ = static_cast<int*>( engine::core::arena_alloc( arena, static_cast<size_t>( R ) * c.top_k * sizeof( int ) ) );
 	topk_w_ = static_cast<backend::half_t*>( engine::core::arena_alloc( arena, static_cast<size_t>( R ) * c.top_k * sizeof( backend::half_t ) ) );
 	moe_scratch_ = pod::MoEScratch{};
-	moe_scratch_.fp4_ws = engine::core::arena_alloc( arena, engine::modules::FP4MoE::scratch_bytes( c.top_k, c.latent, c.expert_hidden ) );
+	moe_scratch_.fp4_ws = engine::core::arena_alloc( arena, engine::modules::FP4MoE::scratch_bytes( c.top_k, c.latent, expert_inter_ ) );
 	hfin_ = t16( R, H );
 	if ( mtp_on_ ) {
 		mtp_emb_ = t16( R, H );
@@ -432,6 +446,37 @@ bool NemoChonkPipeline::load_weights( const char* model_dir, backend::stream_t s
 		*out_rows = static_cast<int>( total );
 		return base;
 	};
+	// This rank's input columns of several linears (an [n, k_i] weight each, the same n, loaded as dense FP16) side by side: one [n, sum k_i / tp]
+	// FP16 linear, whose product with the inputs placed side by side is the sum of theirs. The parts load above the combined matrix and their space
+	// is freed again
+	auto cols_concat = [&]( const std::vector<std::string>& bases ) -> pod::LinearWeight {
+		int n = -1, kt = 0;
+		for ( const auto& b : bases ) {
+			const std::string wn = b + ".weight";
+			const pod::SafeTensorMeta* m = repo.find( wn.c_str() );
+			if ( m == nullptr || m->ndim != 2 || m->shape[1] % tp != 0 || ( n >= 0 && m->shape[0] != n ) ) {
+				miss( wn.c_str() );
+				return pod::LinearWeight{};
+			}
+			n = static_cast<int>( m->shape[0] );
+			kt += static_cast<int>( m->shape[1] / tp );
+		}
+		const size_t pitch = static_cast<size_t>( kt ) * sizeof( backend::half_t );
+		char* base = static_cast<char*>( engine::core::arena_alloc( *arena_, static_cast<size_t>( n ) * pitch, 256 ) );
+		const size_t mark = arena_->offset_bytes;
+		size_t off = 0;
+		for ( const auto& b : bases ) {
+			const pod::LinearWeight w = load_row( b.c_str() );
+			if ( !w.is_valid() ) return pod::LinearWeight{};
+			ENGINE_ASSERT( w.type == pod::QuantType::FP16 && w.w0.shape[1] == n, "NemoChonkPipeline: a column-concatenated part must load as dense FP16" );
+			const size_t kb = static_cast<size_t>( w.w0.shape[0] ) * sizeof( backend::half_t );
+			backend::memcpy2d_async( base + off, pitch, w.w0.data, kb, kb, static_cast<size_t>( n ), backend::Copy::D2D, stream );
+			off += kb;
+		}
+		backend::stream_sync( stream );
+		arena_->offset_bytes = mark;
+		return pod::LinearWeight::make_fp16( view2( base, pod::DType::FP16, kt, n ) );
+	};
 	auto wide_read = [&]( const char* name, NemoChonk::WideRead& rd ) {
 		std::vector<float> f;
 		if ( !host_floats( repo, name, f ) || static_cast<int>( f.size() ) != c.streams ) { miss( name ); return; }
@@ -477,12 +522,15 @@ bool NemoChonkPipeline::load_weights( const char* model_dir, backend::stream_t s
 		b.mix_norm = dense( at( mpre, "attention_norm.weight" ) );
 		if ( !b.attn ) {
 			int rows = 0;
-			const std::vector<std::string> qkv = { mpre + ".attention.wq.weight", mpre + ".attention.wk.weight", mpre + ".attention.wv.weight" };
-			if ( void* p = rows_concat( qkv, H, &rows ) ) {
-				ENGINE_ASSERT( rows == gdp_ch_, "NemoChonkPipeline: the GDP projection rows do not match the heads" );
-				b.qkv = pod::LinearWeight::make_fp16( view2( p, pod::DType::FP16, H, rows ) );
+			// [q | k | v | output gate] rows: one GEMV at a decode row, the [q | k | v] and gate row ranges apart at more rows (the same sums)
+			const std::vector<std::string> qkvz = { mpre + ".attention.wq.weight", mpre + ".attention.wk.weight", mpre + ".attention.wv.weight",
+				mpre + ".attention.wo_gate.weight" };
+			if ( void* p = rows_concat( qkvz, H, &rows ) ) {
+				ENGINE_ASSERT( rows == gdp_ch_ + gdp_v_, "NemoChonkPipeline: the GDP projection rows do not match the heads" );
+				b.qkvz = pod::LinearWeight::make_fp16( view2( p, pod::DType::FP16, H, rows ) );
+				b.qkv = pod::LinearWeight::make_fp16( view2( p, pod::DType::FP16, H, gdp_ch_ ) );
+				b.z = pod::LinearWeight::make_fp16( view2( static_cast<backend::half_t*>( p ) + static_cast<size_t>( gdp_ch_ ) * H, pod::DType::FP16, H, gdp_v_ ) );
 			}
-			b.z = load_col( at( mpre, "attention.wo_gate" ) );
 			b.wo = load_row( at( mpre, "attention.wo" ) );
 			const std::vector<std::string> conv = { mpre + ".attention.q_conv1d.weight", mpre + ".attention.k_conv1d.weight", mpre + ".attention.v_conv1d.weight" };
 			if ( void* p = rows_concat( conv, 4, &rows ) ) b.conv_w = view2( p, pod::DType::FP16, rows, 4 );
@@ -522,28 +570,31 @@ bool NemoChonkPipeline::load_weights( const char* model_dir, backend::stream_t s
 		}
 		b.router = load_router_t( repo, at( fpre, "gate.weight" ), *arena_ );
 		if ( !b.router.data ) miss( at( fpre, "gate.weight" ) );
+		b.router_rows = load_router_rows( repo, at( fpre, "gate.weight" ), *arena_ );
+		if ( !b.router_rows.data ) miss( at( fpre, "gate.weight" ) );
 		b.router_bias = repo.load( at( fpre, "router_biases" ), *arena_, stream, pod::DType::FP32 );
 		if ( !b.router_bias.data ) miss( at( fpre, "router_biases" ) );
 		b.down = load_full( at( fpre, "routed_expert_down_proj" ) );
-		b.up = load_full( at( fpre, "routed_expert_up_proj" ) );
 		b.lat_norm = dense( at( fpre, "routed_expert_norm.weight" ) );
 		b.sh_w1 = load_col( at( fpre, "shared_experts.w1" ) );
-		b.sh_w2 = load_row( at( fpre, "shared_experts.w2" ) );
-		// this rank's routed experts, MXFP4 as the checkpoint stores them
+		b.ffn_out = cols_concat( { fpre + ".shared_experts.w2", fpre + ".routed_expert_up_proj" } );
+		// the routed experts, MXFP4 as the checkpoint stores them: every rank holds this rank's slice of every expert's intermediate width (up its
+		// output rows, down its input columns), so a route runs on every rank at a quarter of the bytes and the ranks' latent partials meet in the
+		// all-reduce (whole experts a rank would leave the rank with the most of a token's routes to finish last)
 		pod::MoELayerWeights& ex = b.experts;
 		ex.type = pod::QuantType::MXFP4;
-		ex.num_local_experts = experts_local_;
+		ex.num_local_experts = c.num_experts;
 		ex.num_experts = c.num_experts;
 		ex.top_k = c.top_k;
 		ex.act = 1;
 		const size_t before = arena_->offset_bytes;
-		for ( int e = 0; e < experts_local_; ++e ) {
-			const int ge = rank_ * experts_local_ + e;
-			std::snprintf( nm, sizeof( nm ), "%s.experts.%d.w1", fpre.c_str(), ge );
-			ex.up[e] = repo.load_mxfp4( nm, *arena_, 1, 0, -1, stream );
+		const int i0 = rank_ * expert_inter_;
+		for ( int e = 0; e < c.num_experts; ++e ) {
+			std::snprintf( nm, sizeof( nm ), "%s.experts.%d.w1", fpre.c_str(), e );
+			ex.up[e] = repo.load_mxfp4( nm, *arena_, 1, i0, expert_inter_, stream );
 			if ( !ex.up[e].is_valid() ) miss( nm );
-			std::snprintf( nm, sizeof( nm ), "%s.experts.%d.w2", fpre.c_str(), ge );
-			ex.down[e] = repo.load_mxfp4( nm, *arena_, 1, 0, -1, stream );
+			std::snprintf( nm, sizeof( nm ), "%s.experts.%d.w2", fpre.c_str(), e );
+			ex.down[e] = repo.load_mxfp4( nm, *arena_, 0, i0, expert_inter_, stream );
 			if ( !ex.down[e].is_valid() ) miss( nm );
 		}
 		expert_bytes += arena_->offset_bytes - before;
@@ -622,6 +673,22 @@ void NemoChonkPipeline::reduce( pod::TensorView& y, int m, backend::stream_t str
 	}
 }
 
+void NemoChonkPipeline::defer( const NemoChonk::WideWrite& wr, const backend::half_t* upd, const backend::half_t* upd2 ) {
+	ENGINE_ASSERT( pending_.upd == nullptr, "NemoChonkPipeline::defer: a write is already waiting" );
+	pending_.wr = wr;
+	pending_.upd = upd;
+	pending_.upd2 = upd2;
+}
+
+void NemoChonkPipeline::site( float* streams, int ns, int m, int upd_row0, const NemoChonk::WideRead& rd, const backend::half_t* w, backend::half_t* out,
+	const NemoChonk::WideRead& rd2, const backend::half_t* w2, backend::half_t* out2, backend::stream_t stream ) {
+	const int H = config_.dim;
+	const size_t off = static_cast<size_t>( upd_row0 ) * H;
+	NemoChonk::wide_site( streams, pending_.wr, pending_.upd != nullptr ? pending_.upd + off : nullptr, H, pending_.upd2 != nullptr ? pending_.upd2 + off : nullptr, H,
+		rd, w, out, rd2, w2, out2, m, H, ns, config_.norm_eps, stream );
+	pending_ = PendingWrite{};
+}
+
 void NemoChonkPipeline::trace_rows( int tag, const void* dev, bool f32, int cols, int m, backend::stream_t stream ) {
 	const std::string& path = runtime::options().trace_layers;
 	if ( path.empty() || rank_ != 0 ) return;
@@ -637,15 +704,48 @@ void NemoChonkPipeline::trace_rows( int tag, const void* dev, bool f32, int cols
 	std::fclose( f );
 }
 
+void NemoChonkPipeline::linear( const pod::TensorView& x, const pod::LinearWeight& w, pod::TensorView& out, backend::stream_t stream ) {
+	const int m = x.shape[0], k = x.shape[1];
+	if ( w.type == pod::QuantType::FP16 && w.w0.shape[1] < 2048 && engine::spec::dflash_f16_gemv_splitk_ok( m, k ) ) {
+		engine::spec::dflash_f16_gemv_splitk( w.w0.ptr<const backend::half_t>(), x.ptr<const backend::half_t>(), out.ptr<backend::half_t>(), m, w.w0.shape[1], k, stream );
+		return;
+	}
+	engine::modules::Linear::forward( x, w, out, stream );
+}
+
+void NemoChonkPipeline::multi_linear( const backend::half_t* x, int m, int k, const pod::LinearWeight* const* w, backend::half_t* const* out, int count,
+	backend::stream_t stream ) {
+	bool rows = m <= 8 && count <= engine::spec::kDFlashRowsMax && k % 8 == 0;
+	for ( int i = 0; i < count && rows; ++i ) rows = w[i]->type == pod::QuantType::FP16;
+	if ( rows ) {
+		engine::spec::DFlashRowsProj pr[engine::spec::kDFlashRowsMax];
+		for ( int i = 0; i < count; ++i ) pr[i] = { w[i]->w0.ptr<const backend::half_t>(), out[i], w[i]->w0.shape[1] };
+		engine::spec::dflash_f16_rows( pr, count, x, m, k, false, stream );
+		return;
+	}
+	pod::TensorView xv = view2( const_cast<backend::half_t*>( x ), pod::DType::FP16, m, k );
+	for ( int i = 0; i < count; ++i ) {
+		pod::TensorView o = view2( out[i], pod::DType::FP16, m, w[i]->w0.shape[1] );
+		engine::modules::Linear::forward( xv, *w[i], o, stream );
+	}
+}
+
 void NemoChonkPipeline::gdp_forward( const NemoChonkBlock& b, int m, backend::stream_t stream ) {
 	const NemoChonkConfig& c = config_;
 	const int H = c.dim;
 	const bool seq = m > pod::MAX_BATCH && !per_row_;
 	pod::TensorView x = view2( xin_.data, pod::DType::FP16, m, H );
 	pod::TensorView qkv = view2( qkv_.data, pod::DType::FP16, m, gdp_ch_ );
-	pod::TensorView z = view2( z_.data, pod::DType::FP16, m, gdp_v_ );
-	engine::modules::Linear::forward( x, b.qkv, qkv, stream );
-	engine::modules::Linear::forward( x, b.z, z, stream );
+	backend::half_t* zp = qkv_.ptr<backend::half_t>() + static_cast<size_t>( m == 1 ? 1 : m ) * gdp_ch_;
+	if ( m == 1 ) {
+		pod::TensorView qz = view2( qkv_.data, pod::DType::FP16, 1, gdp_ch_ + gdp_v_ );
+		engine::modules::Linear::forward( x, b.qkvz, qz, stream );
+	}
+	else {
+		pod::TensorView z = view2( zp, pod::DType::FP16, m, gdp_v_ );
+		engine::modules::Linear::forward( x, b.qkv, qkv, stream );
+		engine::modules::Linear::forward( x, b.z, z, stream );
+	}
 	NemoChonk::gdp_gates( xin_.ptr<const backend::half_t>(), b.gates_w.ptr<const backend::half_t>(), b.A_log.ptr<const backend::half_t>(), b.dt_bias.ptr<const backend::half_t>(),
 		c.gdp_lower, g_, beta_, gdp_heads_, c.gdp_nh, H, m, stream );
 	float* hist = state_.conv + static_cast<size_t>( b.idx ) * gdp_ch_ * 3;
@@ -663,7 +763,7 @@ void NemoChonkPipeline::gdp_forward( const NemoChonkBlock& b, int m, backend::st
 	engine::modules::GDN::l2_norm_heads( src, gdp_heads_ * ( 1 + c.gdp_nh ) / 2, c.gdp_dk, stream, false, m, static_cast<size_t>( gdp_ch_ ) );
 	NemoChonk::gdp_rows( st, src.ptr<const backend::half_t>(), static_cast<size_t>( gdp_ch_ ), g_, beta_, gout_.ptr<backend::half_t>(), gdp_heads_, c.gdp_nh, c.gdp_dk, c.gdp_dv, m,
 		d_rows_, state_.slot_gdp, gdp_snap, state_.slot_gdp, snap_rows, state_.d_snap_on, stream );
-	NemoChonk::gdp_gated_norm( gout_.ptr<backend::half_t>(), z_.ptr<const backend::half_t>(), b.o_norm.ptr<const backend::half_t>(), gdp_heads_, c.gdp_dv, c.norm_eps, m, stream );
+	NemoChonk::gdp_gated_norm( gout_.ptr<backend::half_t>(), zp, b.o_norm.ptr<const backend::half_t>(), gdp_heads_, c.gdp_dv, c.norm_eps, m, stream );
 	pod::TensorView o = view2( gout_.data, pod::DType::FP16, m, gdp_v_ );
 	pod::TensorView y = view2( y_.data, pod::DType::FP16, m, H );
 	engine::modules::Linear::forward( o, b.wo, y, stream );
@@ -672,9 +772,6 @@ void NemoChonkPipeline::gdp_forward( const NemoChonkBlock& b, int m, backend::st
 void NemoChonkPipeline::indexer( const NemoChonkBlock& b, int m, backend::stream_t stream ) {
 	const NemoChonkConfig& c = config_;
 	const int H = c.dim;
-	pod::TensorView x = view2( xin_.data, pod::DType::FP16, m, H );
-	pod::TensorView ik = view2( ik_.data, pod::DType::FP16, m, c.idx_dim );
-	engine::modules::Linear::forward( x, b.ik, ik, stream );
 	backend::half_t* keys = idx_keys_ + static_cast<size_t>( b.idx ) * c.max_seq * c.idx_dim;
 	NemoChonk::index_keys( ik_.ptr<const backend::half_t>(), b.ik_norm_w.ptr<const backend::half_t>(), b.ik_norm_b.ptr<const backend::half_t>(), c.idx_eps, keys, idx_slot_,
 		c.idx_dim, m, d_rows_, stream );
@@ -682,9 +779,7 @@ void NemoChonkPipeline::indexer( const NemoChonkBlock& b, int m, backend::stream
 		c.idx_eps, stream );
 	pod::TensorView qi = view2( iq_in_.data, pod::DType::FP16, m, H );
 	pod::TensorView iq = view2( iq_.data, pod::DType::FP16, m, c.idx_heads * c.idx_dim );
-	pod::TensorView iw = view2( iw_.data, pod::DType::FP16, m, c.idx_heads );
-	engine::modules::Linear::forward( qi, b.iq, iq, stream );
-	engine::modules::Linear::forward( x, b.iw, iw, stream );
+	linear( qi, b.iq, iq, stream );
 	const float scale = 1.0f / std::sqrt( static_cast<float>( c.idx_dim ) * c.idx_heads );
 	for ( int r0 = 0; r0 < m; r0 += kIdxRows ) {
 		const int n = std::min( kIdxRows, m - r0 );
@@ -703,9 +798,12 @@ void NemoChonkPipeline::attn_forward( const NemoChonkBlock& b, int m, backend::s
 	pod::TensorView k = view2( k_.data, pod::DType::FP16, m, hd );
 	pod::TensorView v = view2( v_.data, pod::DType::FP16, m, hd );
 	pod::TensorView att = view2( att_.data, pod::DType::FP16, m, q_heads_ * hd );
-	engine::modules::Linear::forward( x, b.wq, q, stream );
-	engine::modules::Linear::forward( x, b.wk, k, stream );
-	engine::modules::Linear::forward( x, b.wv, v, stream );
+	{   // q, k, v and the indexer's key and head weights from the same rows
+		const pod::LinearWeight* w[5] = { &b.wq, &b.wk, &b.wv, &b.ik, &b.iw };
+		backend::half_t* out[5] = { q_.ptr<backend::half_t>(), k_.ptr<backend::half_t>(), v_.ptr<backend::half_t>(), ik_.ptr<backend::half_t>(),
+			iw_.ptr<backend::half_t>() };
+		multi_linear( xin_.ptr<const backend::half_t>(), m, H, w, out, 5, stream );
+	}
 	const pod::KVRef kv = kv_pool_.ref();
 	const size_t slot_stride = kv_pool_.slot_stride_elems;
 	engine::modules::Attention::store_kv_cache( kv, k, v, slot_stride, b.idx, d_rows_, m, 1, hd, c.max_seq, stream );
@@ -714,8 +812,6 @@ void NemoChonkPipeline::attn_forward( const NemoChonkBlock& b, int m, backend::s
 	const bool sparse = !seq || key_hint_ > c.idx_topk;
 	if ( sparse ) indexer( b, m, stream );
 	else {
-		pod::TensorView ik = view2( ik_.data, pod::DType::FP16, m, c.idx_dim );
-		engine::modules::Linear::forward( x, b.ik, ik, stream );
 		NemoChonk::index_keys( ik_.ptr<const backend::half_t>(), b.ik_norm_w.ptr<const backend::half_t>(), b.ik_norm_b.ptr<const backend::half_t>(), c.idx_eps,
 			idx_keys_ + static_cast<size_t>( b.idx ) * c.max_seq * c.idx_dim, idx_slot_, c.idx_dim, m, d_rows_, stream );
 	}
@@ -729,16 +825,19 @@ void NemoChonkPipeline::attn_forward( const NemoChonkBlock& b, int m, backend::s
 	engine::modules::Linear::forward( att, b.wo, y, stream );
 }
 
-void NemoChonkPipeline::moe_routed( const NemoChonkBlock& b, int m, backend::stream_t stream ) {
+void NemoChonkPipeline::moe_routed( const NemoChonkBlock& b, int m, backend::half_t* lat, backend::stream_t stream ) {
 	const NemoChonkConfig& c = config_;
 	const int H = c.dim;
 	pod::TensorView sc = view2( sc_.data, pod::DType::FP16, m, H );
-	engine::modules::MoERouter::route_topk( sc, b.router, b.router_bias, topk_idx_, topk_w_, H, c.num_experts, c.top_k, c.routed_scale, stream, m );
+	if ( engine::spec::dflash_f16_gemv_splitk_ok( m, H ) ) {   // decode rows: split-k logits, then the selection on one slice
+		engine::spec::dflash_f16_gemv_splitk_f32( b.router_rows.ptr<const backend::half_t>(), sc_.ptr<const backend::half_t>(), logits_r_, m, c.num_experts, H, stream );
+		engine::modules::MoERouter::select_topk( logits_r_, b.router_bias, topk_idx_, topk_w_, c.num_experts, c.top_k, c.routed_scale, m, stream );
+	}
+	else engine::modules::MoERouter::route_topk( sc, b.router, b.router_bias, topk_idx_, topk_w_, H, c.num_experts, c.top_k, c.routed_scale, stream, m );
 	pod::TensorView lin = view2( lat_in_.data, pod::DType::FP16, m, c.latent );
-	engine::modules::Linear::forward( sc, b.down, lin, stream );
-	pod::TensorView lout = view2( lat_out_.data, pod::DType::FP16, m, c.latent );
-	const int e_beg = rank_ * experts_local_;
-	engine::modules::MoE::forward( lin, b.experts, topk_idx_, topk_w_, lout, e_beg, e_beg + experts_local_, moe_scratch_, c.clamp, stream );
+	linear( sc, b.down, lin, stream );
+	pod::TensorView lout = view2( lat, pod::DType::FP16, m, c.latent );
+	engine::modules::MoE::forward( lin, b.experts, topk_idx_, topk_w_, lout, 0, c.num_experts, moe_scratch_, c.clamp, stream );
 }
 
 void NemoChonkPipeline::block_forward( const NemoChonkBlock& b, float* st, int ns, int m, int tag, backend::stream_t stream ) {
@@ -746,46 +845,51 @@ void NemoChonkPipeline::block_forward( const NemoChonkBlock& b, float* st, int n
 	const int H = c.dim;
 	const NemoChonk::WideRead none{};
 	const bool moe = b.ffn == 'E', shortcut = moe && b.shortcut;
-	// the mixer's input and (the shortcut MoE) the routed experts' input, both from the streams before the mixer
-	NemoChonk::wide_read( st, b.mix_read, b.mix_norm.ptr<const backend::half_t>(), xin_.ptr<backend::half_t>(), shortcut ? b.sc_read : none,
-		shortcut ? b.sc_norm.ptr<const backend::half_t>() : nullptr, shortcut ? sc_.ptr<backend::half_t>() : nullptr, m, H, ns, c.norm_eps, stream );
+	// a shortcut MoE's partial latent goes right after the mixer's m rows of y_, so one all-reduce sums both
+	backend::half_t* lat = shortcut ? y_.ptr<backend::half_t>() + static_cast<size_t>( m ) * H : lat_out_.ptr<backend::half_t>();
+	// the mixer's input and (the shortcut MoE) the routed experts' input, both from the streams before the mixer (the previous sublayer's write of
+	// the streams runs in the same launch)
+	site( st, ns, m, 0, b.mix_read, b.mix_norm.ptr<const backend::half_t>(), xin_.ptr<backend::half_t>(), shortcut ? b.sc_read : none,
+		shortcut ? b.sc_norm.ptr<const backend::half_t>() : nullptr, shortcut ? sc_.ptr<backend::half_t>() : nullptr, stream );
 	if ( tag >= 0 ) trace_rows( 100 + tag, xin_.data, false, H, m, stream );
-	if ( shortcut ) moe_routed( b, m, stream );
+	if ( shortcut ) moe_routed( b, m, lat, stream );
 	if ( b.attn ) attn_forward( b, m, stream );
 	else gdp_forward( b, m, stream );
-	pod::TensorView y = view2( y_.data, pod::DType::FP16, m, H );
+	pod::TensorView y = view2( y_.data, pod::DType::FP16, m, shortcut ? H + c.latent : H );
 	reduce( y, m, stream );
 	if ( tag >= 0 ) trace_rows( 200 + tag, y_.data, false, H, m, stream );
-	NemoChonk::wide_write( st, b.mix_write, y_.ptr<const backend::half_t>(), H, nullptr, 0, m, H, ns, stream );
+	defer( b.mix_write, y_.ptr<const backend::half_t>(), nullptr );
 	if ( b.ffn == 0 ) return;
-	NemoChonk::wide_read( st, b.ffn_read, b.ffn_norm.ptr<const backend::half_t>(), fin_.ptr<backend::half_t>(), none, nullptr, nullptr, m, H, ns, c.norm_eps, stream );
+	site( st, ns, m, 0, b.ffn_read, b.ffn_norm.ptr<const backend::half_t>(), fin_.ptr<backend::half_t>(), none, nullptr, nullptr, stream );
 	if ( moe && !shortcut ) {   // the routed experts read the FFN's input
 		backend::memcpy_async( sc_.data, fin_.data, static_cast<size_t>( m ) * H * sizeof( backend::half_t ), backend::Copy::D2D, stream );
-		moe_routed( b, m, stream );
+		moe_routed( b, m, lat, stream );
+		pod::TensorView lv = view2( lat, pod::DType::FP16, m, c.latent );
+		reduce( lv, m, stream );
 	}
 	pod::TensorView fin = view2( fin_.data, pod::DType::FP16, m, H );
-	const pod::LinearWeight& w1 = moe ? b.sh_w1 : b.w1;
-	const pod::LinearWeight& w2 = moe ? b.sh_w2 : b.w2;
-	const int inter = moe ? sh_inter_ : ffn_inter_;
-	pod::TensorView in = view2( inter_.data, pod::DType::FP16, m, inter );
-	engine::modules::Linear::forward( fin, w1, in, stream );
-	NemoChonk::relu2( inter_.ptr<backend::half_t>(), static_cast<size_t>( m ) * inter, c.clamp, stream );
 	pod::TensorView y2 = view2( y2_.data, pod::DType::FP16, m, H );
-	engine::modules::Linear::forward( in, w2, y2, stream );
-	reduce( y2, m, stream );
 	if ( moe ) {
-		pod::TensorView lout = view2( lat_out_.data, pod::DType::FP16, m, c.latent );
-		reduce( lout, m, stream );
-		pod::TensorView ln = view2( lat_n_.data, pod::DType::FP16, m, c.latent );
-		engine::modules::RMSNorm::forward( lout, b.lat_norm, ln, c.norm_eps, 0.0f, stream );
-		pod::TensorView rt = view2( routed_.data, pod::DType::FP16, m, H );
-		engine::modules::Linear::forward( ln, b.up, rt, stream );
+		// the shared expert's activation beside this rank's columns of the normed latent, through the shared expert's w2 and the latent up
+		// projection's share in one GEMV: this rank's part of both updates
+		const int kw = sh_inter_ + lat_k_;
+		pod::TensorView in = view2( inter_.data, pod::DType::FP16, m, sh_inter_ );
+		linear( fin, b.sh_w1, in, stream );
+		NemoChonk::relu2_rows( inter_.ptr<const backend::half_t>(), ffn_in_.ptr<backend::half_t>(), m, sh_inter_, kw, c.clamp, stream );
+		NemoChonk::rms_norm_slice( lat, b.lat_norm.ptr<const backend::half_t>(), ffn_in_.ptr<backend::half_t>() + sh_inter_, m, c.latent, rank_ * lat_k_, lat_k_, kw,
+			c.norm_eps, stream );
+		pod::TensorView fi = view2( ffn_in_.data, pod::DType::FP16, m, kw );
+		engine::modules::Linear::forward( fi, b.ffn_out, y2, stream );
 	}
-	NemoChonk::wide_write( st, b.ffn_write, y2_.ptr<const backend::half_t>(), H, moe ? routed_.ptr<const backend::half_t>() : nullptr, H, m, H, ns, stream );
-	if ( tag >= 0 ) {
-		trace_rows( 300 + tag, y2_.data, false, H, m, stream );   // the FFN's update: the shared expert's (or the dense FFN's) part, then the routed experts'
-		if ( moe ) trace_rows( 400 + tag, routed_.data, false, H, m, stream );
+	else {
+		pod::TensorView in = view2( inter_.data, pod::DType::FP16, m, ffn_inter_ );
+		engine::modules::Linear::forward( fin, b.w1, in, stream );
+		NemoChonk::relu2( inter_.ptr<backend::half_t>(), static_cast<size_t>( m ) * ffn_inter_, c.clamp, stream );
+		engine::modules::Linear::forward( in, b.w2, y2, stream );
 	}
+	reduce( y2, m, stream );
+	defer( b.ffn_write, y2_.ptr<const backend::half_t>(), nullptr );
+	if ( tag >= 0 ) trace_rows( 300 + tag, y2_.data, false, H, m, stream );   // the FFN's update (an MoE's: shared and routed experts together)
 }
 
 void NemoChonkPipeline::forward_body( int m, backend::stream_t stream ) {
@@ -801,13 +905,16 @@ void NemoChonkPipeline::forward_body( int m, backend::stream_t stream ) {
 void NemoChonkPipeline::head_forward( int m, backend::stream_t stream ) {
 	const NemoChonkConfig& c = config_;
 	const int H = c.dim, ns = c.streams;
-	if ( lm_mode_ == pod::BatchRows::LOGITS_NONE && !mtp_on_ ) return;
+	if ( lm_mode_ == pod::BatchRows::LOGITS_NONE && !mtp_on_ ) {   // the last write's streams are not read
+		pending_ = PendingWrite{};
+		return;
+	}
 	const int first = lm_mode_ == pod::BatchRows::LOGITS_LAST ? m - 1 : 0;
 	const int n = lm_mode_ == pod::BatchRows::LOGITS_LAST ? 1 : m;
 	const int r0 = mtp_on_ ? 0 : first, rn = mtp_on_ ? m : n;
 	const NemoChonk::WideRead none{};
-	NemoChonk::wide_read( streams_.ptr<const float>() + static_cast<size_t>( r0 ) * ns * H, final_read_, final_norm_.ptr<const backend::half_t>(),
-		hfin_.ptr<backend::half_t>() + static_cast<size_t>( r0 ) * H, none, nullptr, nullptr, rn, H, ns, c.norm_eps, stream );
+	site( streams_.ptr<float>() + static_cast<size_t>( r0 ) * ns * H, ns, rn, r0, final_read_, final_norm_.ptr<const backend::half_t>(),
+		hfin_.ptr<backend::half_t>() + static_cast<size_t>( r0 ) * H, none, nullptr, nullptr, stream );
 	if ( lm_mode_ == pod::BatchRows::LOGITS_NONE ) return;
 	trace_rows( 900, hfin_.ptr<backend::half_t>() + static_cast<size_t>( first ) * H, false, H, n, stream );
 	pod::TensorView hin = view2( hfin_.ptr<backend::half_t>() + static_cast<size_t>( first ) * H, pod::DType::FP16, n, H );
@@ -862,7 +969,7 @@ void NemoChonkPipeline::mtp_step( const pod::BatchRows& rows, const int* tokens,
 	NemoChonk::WideRead one{};
 	one.f[0] = 1.0f;
 	backend::half_t* out = mtp_x_.ptr<backend::half_t>();
-	NemoChonk::wide_read( mtp_stream_, one, mtp_norm_.ptr<const backend::half_t>(), out, NemoChonk::WideRead{}, nullptr, nullptr, m, H, 1, c.norm_eps, stream );
+	site( mtp_stream_, 1, m, 0, one, mtp_norm_.ptr<const backend::half_t>(), out, NemoChonk::WideRead{}, nullptr, nullptr, stream );
 	// the last row is the next chained step's hidden and gives the draft logits
 	backend::memcpy_async( mtp_chain_, reinterpret_cast<const char*>( out ) + static_cast<size_t>( m - 1 ) * row, row, backend::Copy::D2D, stream );
 	if ( logits_last ) {

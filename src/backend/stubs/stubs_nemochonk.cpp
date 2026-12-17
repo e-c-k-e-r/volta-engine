@@ -15,9 +15,9 @@ ENGINE_STUB void NemoChonk::wide_read( const float*, const WideRead&, const back
 	__builtin_unreachable();
 }
 
-ENGINE_STUB void NemoChonk::wide_write( float*, const WideWrite&, const backend::half_t*, int, const backend::half_t*, int, int, int, int, backend::stream_t ) {
-	ENGINE_UNSUPPORTED( "NemoChonk::wide_write" );
-	__builtin_unreachable();
+ENGINE_STUB void NemoChonk::wide_site( float*, const WideWrite&, const backend::half_t*, int, const backend::half_t*, int, const WideRead&, const backend::half_t*,
+	backend::half_t*, const WideRead&, const backend::half_t*, backend::half_t*, int, int, int, float, backend::stream_t ) {
+	ENGINE_UNSUPPORTED( "NemoChonk::wide_site" );
 }
 
 ENGINE_STUB void NemoChonk::gdp_gates( const backend::half_t*, const backend::half_t*, const backend::half_t*, const backend::half_t*, float, float*, float*, int, int, int, int,
@@ -40,6 +40,14 @@ ENGINE_STUB void NemoChonk::gdp_gated_norm( backend::half_t*, const backend::hal
 ENGINE_STUB void NemoChonk::relu2( backend::half_t*, size_t, float, backend::stream_t ) {
 	ENGINE_UNSUPPORTED( "NemoChonk::relu2" );
 	__builtin_unreachable();
+}
+
+ENGINE_STUB void NemoChonk::relu2_rows( const backend::half_t*, backend::half_t*, int, int, int, float, backend::stream_t ) {
+	ENGINE_UNSUPPORTED( "NemoChonk::relu2_rows" );
+}
+
+ENGINE_STUB void NemoChonk::rms_norm_slice( const backend::half_t*, const backend::half_t*, backend::half_t*, int, int, int, int, int, float, backend::stream_t ) {
+	ENGINE_UNSUPPORTED( "NemoChonk::rms_norm_slice" );
 }
 
 ENGINE_STUB void NemoChonk::layer_norm( const backend::half_t*, const backend::half_t*, const backend::half_t*, backend::half_t*, int, int, float, backend::stream_t ) {

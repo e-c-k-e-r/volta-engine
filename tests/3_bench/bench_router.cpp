@@ -1,6 +1,7 @@
 // Flash-Next decode router: time of MoERouter::route_softmax_topk (logits + softmax/top-k select) for 1..8 rows over 48 distinct weight
 // copies (cycled so the L2 does not hold them), the way a decode step meets 48 layers. GLM=1: GLM's sigmoid router (route_topk); DS=1:
-// DeepSeek-V4.1's sqrt-softplus router (DSV4::route, hidden 5120, 384 experts, top 6); Q4=1: Qwen4-35B-A3B's (hidden 2048, 256 experts, top 8).
+// DeepSeek-V4.1's sqrt-softplus router (DSV4::route, hidden 5120, 384 experts, top 6); Q4=1: Qwen4-35B-A3B's (hidden 2048, 256 experts, top 8); NC=1:
+// NemoChonk's sigmoid router (hidden 3072, 512 experts, top 10).
 // CHECK=n: no timing; n random inputs a row count, one hash over every row's experts and weights (compare the paths' hashes across runs, e.g.
 // router_fused on and off); TIES=1 makes the weights and inputs small integers, so equal logits (ties to the lowest expert) are common;
 // DUMP=1 (with CHECK) prints every row's experts / weight bits, for a diff of two runs. SHARED=n (with Q4): n random inputs a row count, every
@@ -20,10 +21,12 @@
 
 int main( int argc, char** argv ) {
 	setvbuf( stdout, nullptr, _IOLBF, 0 );
-	const bool glm = std::getenv( "GLM" ) != nullptr;   // GLM: sigmoid scores with a selection bias (route_topk)
+	const bool nc = std::getenv( "NC" ) != nullptr;   // NemoChonk (Mistral 5 Nano): the sigmoid router at hidden 3072, 512 experts, top 10
+	const bool glm = std::getenv( "GLM" ) != nullptr || nc;   // GLM: sigmoid scores with a selection bias (route_topk)
 	const bool ds = std::getenv( "DS" ) != nullptr;
 	const bool q4 = std::getenv( "Q4" ) != nullptr;   // Qwen4-35B-A3B's softmax router: hidden 2048, 256 experts, top 8
-	const int H = ds ? 5120 : glm ? 4096 : q4 ? 2048 : 2560, E = ds ? 384 : glm ? 288 : q4 ? 256 : 512, K = ds ? 6 : glm ? 8 : q4 ? 8 : 10, LAYERS = 48;
+	const int H = ds ? 5120 : nc ? 3072 : glm ? 4096 : q4 ? 2048 : 2560, E = ds ? 384 : nc ? 512 : glm ? 288 : q4 ? 256 : 512;
+	const int K = ds ? 6 : nc ? 10 : glm ? 8 : q4 ? 8 : 10, LAYERS = 48;
 	CUDA_CHECK( cudaSetDevice( 0 ) );
 	cudaStream_t stream;
 	CUDA_CHECK( cudaStreamCreate( &stream ) );

@@ -118,6 +118,20 @@ struct MoERouter {
 		int counts_stride = 0
 	);
 
+	// route_topk's selection and weights from logits computed elsewhere (FP32 [rows, num_experts]): sigmoid scores, the top_k of the scores plus
+	// e_score_bias, the chosen experts' raw scores over their sum times routed_scaling_factor
+	static void select_topk(
+		const float* logits,
+		const pod::TensorView& e_score_bias,   // FP32 [num_experts] (or none)
+		int* d_topk_indices,
+		backend::half_t* d_topk_weights,
+		int num_experts,
+		int top_k,
+		float routed_scaling_factor,
+		int rows,
+		backend::stream_t stream = nullptr
+	);
+
 	// The NVFP4 experts' dispatch (nvfp4_disp_ints layout) of this rank's experts [min_expert, min_expert + num_local), built inside a softmax
 	// router call that can (CUDA, decode rows): built tells MoE::forward it is ready (nv_disp_ready) so the expert pass skips its own
 	struct Dispatch {

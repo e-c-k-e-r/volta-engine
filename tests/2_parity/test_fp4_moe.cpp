@@ -49,7 +49,7 @@ double dot( const Expert& ex, int p, int r, int k, const float* x ) {
 	return acc;
 }
 
-bool run_case( int hidden, int inter, int global, int local, int first, int top_k, int rows, float act_limit, std::mt19937& rng ) {
+bool run_case( int hidden, int inter, int global, int local, int first, int top_k, int rows, float act_limit, std::mt19937& rng, bool gated = true ) {
 	std::uniform_int_distribution<int> byte( 0, 255 ), expo( 127 - 10, 127 - 6 );
 	std::uniform_real_distribution<float> unit( -1.0f, 1.0f ), wdist( 0.05f, 0.3f );
 	std::vector<Expert> ex( local );
@@ -94,7 +94,8 @@ bool run_case( int hidden, int inter, int global, int local, int first, int top_
 	}
 	const void* const* d_table = static_cast<const void* const*>( put( table.data(), table.size() * sizeof( void* ) ) );
 	engine::modules::FP4ExpertTable t;
-	t.gate_c = reinterpret_cast<const uint8_t* const*>( d_table + 0 * local ); t.gate_s = reinterpret_cast<const uint8_t* const*>( d_table + 1 * local );
+	t.gate_c = gated ? reinterpret_cast<const uint8_t* const*>( d_table + 0 * local ) : nullptr;
+	t.gate_s = gated ? reinterpret_cast<const uint8_t* const*>( d_table + 1 * local ) : nullptr;
 	t.up_c = reinterpret_cast<const uint8_t* const*>( d_table + 2 * local );   t.up_s = reinterpret_cast<const uint8_t* const*>( d_table + 3 * local );
 	t.down_c = reinterpret_cast<const uint8_t* const*>( d_table + 4 * local ); t.down_s = reinterpret_cast<const uint8_t* const*>( d_table + 5 * local );
 	t.num_local = local;
@@ -136,6 +137,12 @@ bool run_case( int hidden, int inter, int global, int local, int first, int top_
 			if ( e < 0 || e >= local ) continue;
 			++heat_ref[e];
 			for ( int i = 0; i < inter; ++i ) {
+				if ( !gated ) {   // NemoChonk's relu( c tanh( u / c ) )^2, c = act_limit
+					const double u = h16( dot( ex[e], 1, i, hidden, xf.data() ) );
+					const double cl = std::max( act_limit * std::tanh( u / act_limit ), 0.0 );
+					a[i] = h16( cl * cl );
+					continue;
+				}
 				double g = h16( dot( ex[e], 0, i, hidden, xf.data() ) ), u = h16( dot( ex[e], 1, i, hidden, xf.data() ) );
 				if ( act_limit > 0.0f ) {
 					g = std::min( g, static_cast<double>( act_limit ) );
@@ -159,8 +166,8 @@ bool run_case( int hidden, int inter, int global, int local, int first, int top_
 	const double rel = std::sqrt( e2 / std::max( r2, 1e-30 ) );
 	const bool heat_ok = heat == heat_ref;
 	const bool ok = rel < 2e-3 && worst < 5e-3 && heat_ok;
-	std::printf( "  hidden %d inter %d, experts %d..%d of %d, top %d, %4d rows, clamp %.1f: rel rms %.2e (worst row %.2e), heat %s  %s\n", hidden, inter, first,
-		first + local - 1, global, top_k, rows, act_limit, rel, worst, heat_ok ? "ok" : "WRONG", ok ? "PASS" : "FAIL" );
+	std::printf( "  %s hidden %d inter %d, experts %d..%d of %d, top %d, %4d rows, clamp %.1f: rel rms %.2e (worst row %.2e), heat %s  %s\n", gated ? "gated" : "relu2",
+		hidden, inter, first, first + local - 1, global, top_k, rows, act_limit, rel, worst, heat_ok ? "ok" : "WRONG", ok ? "PASS" : "FAIL" );
 	return ok;
 }
 
@@ -290,6 +297,8 @@ int main( int argc, char** argv ) {
 	ok = run_case( 5120, 2304, 16, 8, 4, 6, 9, 0.5f, rng ) && ok;
 	// a chunk over two passes of 1024 rows (32-route items), narrower
 	ok = run_case( 1024, 512, 32, 8, 8, 6, 1100, 0.0f, rng ) && ok;
+	// NemoChonk's non-gated experts (latent 768, 4096 wide, the relu2 clamp 16), 32 of 128 at decode rows, a verify block and a chunk
+	for ( int rows : { 1, 3, 4, 16, 40 } ) ok = run_case( 768, 4096, 128, 32, 32, 10, rows, 16.0f, rng, false ) && ok;
 	std::printf( "%s\n", ok ? "PASS" : "FAIL" );
 	return ok ? 0 : 1;
 }

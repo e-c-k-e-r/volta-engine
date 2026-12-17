@@ -356,7 +356,10 @@ build/volta_server --config configs/deepseek_v41.json
   weights. Vocabulary 262144 (Tekken). CUDA only; `tp` 1, 2 or 4.
 * Weights: Mistral's release as it is (`mistralai/NemoChonk-Nano-95B-A7B-Preview`: `params.json`, `consolidated-*.safetensors`, `tekken.json`, no
   `config.json`). The routed experts stay MXFP4 (e2m1 codes, an E8M0 scale per 32 values) and run in `FP4MoE`; every other weight is BF16, converted
-  to FP16 at load (the attention and FFN weights' MXFP8 training scales are not applied). 13.4 GiB a GPU at `tp` 4.
+  to FP16 at load (the attention and FFN weights' MXFP8 training scales are not applied). 13.3 GiB a GPU at `tp` 4.
+* Tensor parallel: every rank holds its slice of every routed expert's intermediate width (a token's ten routes run on every rank at a quarter of the
+  bytes), the latent's partial sums go to the all-reduce of the mixer's update (one reduce for both), and the shared expert's down projection sits
+  beside the rank's input columns of the latent up projection, so the shared and the routed experts' updates come out of one GEMV.
 * Caches: the K and V of the one KV head and the indexer's 128-wide key of every attention layer in FP16, a full copy on every rank (10 KB per token of a
   slot); the Gated DeltaProduct state in FP32 (24 MiB a slot, split over the ranks). Prefix-cache snapshots hold the state and the KV and index-key
   rows of their positions.

@@ -5,6 +5,23 @@
 
 namespace engine::spec {
 
+ENGINE_STUB void dflash_f16_rows( const DFlashRowsProj*, int, const backend::half_t*, int, int, bool, backend::stream_t ) {
+	ENGINE_UNSUPPORTED( "dflash_f16_rows" );
+	__builtin_unreachable();
+}
+
+ENGINE_STUB bool dflash_f16_gemv_splitk_ok( int, int ) { return false; }
+
+ENGINE_STUB void dflash_f16_gemv_splitk( const backend::half_t*, const backend::half_t*, backend::half_t*, int, int, int, backend::stream_t ) {
+	ENGINE_UNSUPPORTED( "dflash_f16_gemv_splitk" );
+	__builtin_unreachable();
+}
+
+ENGINE_STUB void dflash_f16_gemv_splitk_f32( const backend::half_t*, const backend::half_t*, float*, int, int, int, backend::stream_t ) {
+	ENGINE_UNSUPPORTED( "dflash_f16_gemv_splitk_f32" );
+	__builtin_unreachable();
+}
+
 #if !defined( ENGINE_BACKEND_VULKAN )   // Vulkan: mod_spec.cpp
 ENGINE_STUB void dflash2_topk_shard(
 	const backend::half_t* logits, int rows, int row_stride, int columns, int k, float* values, int* indices, int index_offset,

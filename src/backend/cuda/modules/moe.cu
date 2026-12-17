@@ -964,6 +964,13 @@ void MoERouter::route_topk(
 	);
 }
 
+void MoERouter::select_topk( const float* logits, const pod::TensorView& e_score_bias, int* d_topk_indices, half* d_topk_weights, int num_experts, int top_k,
+	float routed_scaling_factor, int rows, cudaStream_t stream ) {
+	ENGINE_ASSERT( rows >= 1 && top_k <= 16 && num_experts <= ROUTER_MAX_EXPERTS, "MoERouter::select_topk: rows / top_k / num_experts out of range" );
+	router_select_kernel<<<dim3( rows ), dim3( ( num_experts + 31 ) / 32 * 32 ), 0, stream>>>( logits, e_score_bias.ptr<const float>(), nullptr, nullptr, 0, nullptr,
+		d_topk_indices, d_topk_weights, num_experts, top_k, routed_scaling_factor, 1, nullptr, 0, nullptr, nullptr, 0 );
+}
+
 namespace {
 // router_mma_softmax_kernel's shapes (the decode rows of the fused router: up to 8 a launch, 9 to 16 in two, a row routed as it is alone)
 bool fused_router_ok( int rows, int hidden_size, int num_experts, int top_k ) {
