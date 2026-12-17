@@ -29,6 +29,7 @@ public:
 	// eos_token_id, when text_config has none)
 	bool read_num( const char* key, float* out ) const;
 	bool read_int( const char* key, int* out ) const;
+	bool read_str( const char* key, std::string* out ) const;   // a string (also a top-level field when text_config has none)
 
 	// False when the file is unreadable or any expect failed
 	bool ok() const { return ok_; }

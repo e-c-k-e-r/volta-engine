@@ -73,8 +73,10 @@ struct GatedResidual {
 	static void shared_gate( const backend::half_t* x, const backend::half_t* w, float* gate, int rows, int hidden, backend::stream_t stream );
 	static void add_sigmoid_gated( backend::half_t* y, const backend::half_t* s, const backend::half_t* x, const backend::half_t* w, int rows, int hidden, backend::stream_t stream );
 
-	// out[r * hc + s, :] = fp16( x[r, s, :] * rsqrt(mean(x^2) + eps) * (1 + w[s, :]) ): the per-stream grouped RMS norm (the MTP head's hidden input)
-	static void stream_norm( const float* x, const backend::half_t* w, backend::half_t* out, int rows, int hidden, int hc, float eps, backend::stream_t stream );
+	// The MTP head's hidden input: out = fp16( x * rsqrt(mean(x^2) + eps) * (1 + w) ) over a row's hc x hidden stack x [rows, hc, hidden] (w [hc, hidden]),
+	// the mean taken over the whole stack, or with per_stream over each stream on its own
+	static void stack_norm( const float* x, const backend::half_t* w, backend::half_t* out, int rows, int hidden, int hc, float eps, bool per_stream,
+		backend::stream_t stream );
 
 	// streams[r, s, :] = h[r * hc + s, :] + e[r, :]  (the embedding branch broadcast into every stream)
 	static void add_broadcast( const backend::half_t* h, const backend::half_t* e, float* streams, int rows, int hidden, int hc, backend::stream_t stream );

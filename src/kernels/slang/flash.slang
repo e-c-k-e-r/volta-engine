@@ -253,19 +253,20 @@ void gr_sigmoid_gated(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, unif
 	}
 }
 
-struct GrStreamNormParams { float* x; half* w; half* out_; int hidden; int hc; float eps; };
+struct GrStackNormParams { float* x; half* w; half* out_; int width; int groups; float eps; };
 
+// Group per (row, group): one RMS norm over `width` values, a row's whole hc x hidden stack (one group) or one of its streams (hc groups)
 [shader("compute")]
 [numthreads(256, 1, 1)]
-void gr_stream_norm(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uniform GrStreamNormParams p) {
+void gr_stack_norm(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uniform GrStackNormParams p) {
 	let t = int(tid.x);
-	let r = int(gid.x);
-	let s = int(gid.y);
-	let base = (int64_t(r) * p.hc + s) * p.hidden;
+	let g = int(gid.y);
+	let base = (int64_t(gid.x) * p.groups + g) * p.width;
+	let wb = int64_t(g) * p.width;
 	float sq = 0.0f;
-	for (int d = t; d < p.hidden; d += 256) sq += p.x[base + d] * p.x[base + d];
-	let inv = rsqrt(gsum(t, 256, sq) / p.hidden + p.eps);
-	for (int d = t; d < p.hidden; d += 256) p.out_[base + d] = half(p.x[base + d] * inv * (1.0f + float(p.w[int64_t(s) * p.hidden + d])));
+	for (int d = t; d < p.width; d += 256) sq += p.x[base + d] * p.x[base + d];
+	let inv = rsqrt(gsum(t, 256, sq) / p.width + p.eps);
+	for (int d = t; d < p.width; d += 256) p.out_[base + d] = half(p.x[base + d] * inv * (1.0f + float(p.w[wb + d])));
 }
 
 struct GrBroadcastParams { half* h; half* e; float* streams; int hidden; int hc; };

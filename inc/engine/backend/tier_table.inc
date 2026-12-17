@@ -117,7 +117,7 @@ ENGINE_TIER_ENTRY( GatedResidual, init_streams, CudaSm70, "CPU: plain C++ (gated
 ENGINE_TIER_ENTRY( GatedResidual, mix_prenormed, CudaSm70, "CUDA only: the mix after CollectiveRing::all_reduce_gated_norm" )
 ENGINE_TIER_ENTRY( GatedResidual, mix, CudaSm70, "CPU: plain C++ (gated_residual.cpp); Vulkan: flash.slang (3 to 16 rows: the gate split along K, its weights read once for every row)" )
 ENGINE_TIER_ENTRY( GatedResidual, mix_reference, CudaSm70, "CUDA only: the row-tile kernels whatever the row count (test_gr_decode's reference)" )
-ENGINE_TIER_ENTRY( GatedResidual, stream_norm, CudaSm70, "CPU: plain C++ (gated_residual.cpp); Vulkan: flash.slang" )
+ENGINE_TIER_ENTRY( GatedResidual, stack_norm, CudaSm70, "CPU: plain C++ (gated_residual.cpp); Vulkan: flash.slang" )
 ENGINE_TIER_ENTRY( GatedResidual, add_broadcast, CudaSm70, "CPU: plain C++ (gated_residual.cpp); Vulkan: flash.slang" )
 ENGINE_TIER_ENTRY( GatedResidual, shared_gate, CudaSm70, "CUDA only: the shared expert's gate, applied inside CollectiveRing::all_reduce_gated_norm" )
 ENGINE_TIER_ENTRY( GatedResidual, add_sigmoid_gated, CudaSm70, "CPU: plain C++ (gated_residual.cpp); Vulkan: flash.slang" )

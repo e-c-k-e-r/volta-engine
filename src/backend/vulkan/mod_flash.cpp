@@ -129,9 +129,11 @@ void GatedResidual::add_sigmoid_gated( backend::half_t* y, const backend::half_t
 	vki::launch( "gr_sigmoid_gated", p, stream, rows );
 }
 
-void GatedResidual::stream_norm( const float* x, const backend::half_t* w, backend::half_t* out, int rows, int hidden, int hc, float eps, backend::stream_t stream ) {
-	vki::GrStreamNormParams p{ vki::dp( x ), vki::dp( w ), vki::dp( out ), hidden, hc, eps };
-	vki::launch( "gr_stream_norm", p, stream, rows, hc );
+void GatedResidual::stack_norm( const float* x, const backend::half_t* w, backend::half_t* out, int rows, int hidden, int hc, float eps, bool per_stream,
+	backend::stream_t stream ) {
+	const int groups = per_stream ? hc : 1;
+	vki::GrStackNormParams p{ vki::dp( x ), vki::dp( w ), vki::dp( out ), per_stream ? hidden : hidden * hc, groups, eps };
+	vki::launch( "gr_stack_norm", p, stream, rows, groups );
 }
 
 void GatedResidual::add_broadcast( const backend::half_t* h, const backend::half_t* e, float* streams, int rows, int hidden, int hc, backend::stream_t stream ) {

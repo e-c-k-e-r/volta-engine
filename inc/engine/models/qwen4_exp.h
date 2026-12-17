@@ -66,6 +66,9 @@ struct Qwen4ExpConfig {
 	int max_slots = 2;
 	float rms_norm_eps = 1e-6f;
 	float rope_theta = 10000000.0f;
+	// The MTP head's pre_fc_norm_hidden over each stream on its own (Flash-Next), or over a row's whole stream stack (Qwen4-35B-A3B, as the reference
+	// implementations do for both): each model's head drafts more accepted tokens with its form
+	bool mtp_stream_norm = true;
 
 	int gdn_qk() const { return linear_num_k_heads * linear_head_dim; }   // q (and k) rows of the GDN input projection: 2048 on Flash-Next
 	int gdn_v() const { return linear_num_v_heads * linear_head_dim; }    // v (and z) rows: 6144

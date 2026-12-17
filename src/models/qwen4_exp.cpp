@@ -95,6 +95,8 @@ bool check_layout( const char* model_dir, Qwen4ExpConfig& c, bool log ) {
 	k.read_int( "moe_intermediate_size", &c.moe_intermediate );
 	k.read_int( "shared_expert_intermediate_size", &c.shared_intermediate );
 	k.read_int( "ple_embed_dim", &c.ple_embed_dim );
+	std::string type;
+	c.mtp_stream_norm = !( k.read_str( "model_type", &type ) && type.rfind( "qwen4_moe", 0 ) == 0 );
 	c.linear_channels = ( 2 * c.linear_num_k_heads + c.linear_num_v_heads ) * c.linear_head_dim;
 	k.expect_int( "num_hidden_layers", c.num_layers );
 	k.expect_int( "hidden_size", c.hidden_size );
@@ -2986,7 +2988,7 @@ void Qwen4ExpPipeline::mtp_body( int m, int hidden_mode, int hist_row0, const in
 	hessian( config_.num_layers + 1, 0, xe.data, H, m, stream );
 	engine::modules::Linear::forward( xe, mtp_fc_embedding_, e2, stream );
 
-	// 2. hidden branch: per-stream norm, fc_hidden on every stream
+	// 2. hidden branch: the norm (per stream, or over each row's whole stack), fc_hidden on every stream
 	const float* src = nullptr;
 	switch ( hidden_mode ) {
 		case 0: src = streams_.ptr<const float>(); break;
@@ -3001,8 +3003,8 @@ void Qwen4ExpPipeline::mtp_body( int m, int hidden_mode, int hist_row0, const in
 	}
 	for ( int r0 = 0; r0 < m; r0 += 128 ) {   // chunks of at most 512 stream rows
 		const int n = MIN( 128, m - r0 );
-		engine::modules::GatedResidual::stream_norm( src + static_cast<size_t>( r0 ) * hc * H, mtp_pre_norm_hidden_.ptr<const backend::half_t>(),
-			mtp_hn_.ptr<backend::half_t>(), n, H, hc, config_.rms_norm_eps, stream );
+		engine::modules::GatedResidual::stack_norm( src + static_cast<size_t>( r0 ) * hc * H, mtp_pre_norm_hidden_.ptr<const backend::half_t>(),
+			mtp_hn_.ptr<backend::half_t>(), n, H, hc, config_.rms_norm_eps, config_.mtp_stream_norm, stream );
 		pod::TensorView hn = pod::make_tensor_2d( mtp_hn_.data, pod::DType::FP16, n * hc, H );
 		hessian( config_.num_layers + 1, 1, hn.data, H, n * hc, stream );
 		pod::TensorView h2 = pod::make_tensor_2d( mtp_h2_.ptr<backend::half_t>() + static_cast<size_t>( r0 ) * hc * H, pod::DType::FP16, n * hc, H );

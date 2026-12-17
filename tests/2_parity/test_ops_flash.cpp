@@ -203,11 +203,13 @@ void test_gated_residual() {
 		GatedResidual::apply( xa, post2, y, R, H, HC, nullptr );
 		emit( "gr_apply", dlf( xa, static_cast<size_t>( R ) * FLAT ) );
 	}
-	// per-stream grouped norm, broadcast add, sigmoid-gated add
+	// stack norm, broadcast add, sigmoid-gated add
 	{
 		half_t* out = zeros<half_t>( static_cast<size_t>( R ) * FLAT );
-		GatedResidual::stream_norm( xs, norm_w, out, R, H, HC, eps, nullptr );
-		emit( "gr_stream_norm", dl( out, static_cast<size_t>( R ) * FLAT ) );
+		GatedResidual::stack_norm( xs, norm_w, out, R, H, HC, eps, false, nullptr );
+		emit( "gr_stack_norm", dl( out, static_cast<size_t>( R ) * FLAT ) );
+		GatedResidual::stack_norm( xs, norm_w, out, R, H, HC, eps, true, nullptr );
+		emit( "gr_stack_norm_streams", dl( out, static_cast<size_t>( R ) * FLAT ) );
 		half_t* hh = up( rh( rng, static_cast<size_t>( R ) * FLAT, 1.0f ) );
 		half_t* ee = up( rh( rng, static_cast<size_t>( R ) * H, 1.0f ) );
 		float* st = zeros<float>( static_cast<size_t>( R ) * FLAT );

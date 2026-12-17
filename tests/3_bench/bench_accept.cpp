@@ -4,6 +4,9 @@
 //   bench_accept [--model qwen3_5 | glm5_next | DIR] [--nothink] [--tokens N] [--prompts K] [--temp T]   (T > 0 samples, top_p 0.95)
 //   bench_accept --model <gemma4 | qwen4_exp dir> --draft <dir> ...   (another target and drafter; Gemma 4 prompts use its turn format, Qwen4-35B-A3B
 //   its chat template)
+//   bench_accept --model <qwen4_exp dir> --mtp ...   (the model's MTP head instead of a drafter; no per-position table)
+//   bench_accept ... --joint N   (greedy, N prompts at a time speculating together in joint rounds; tok/s is their combined rate, --profile adds the
+//   joint rounds' stage times)
 #include "engine/runtime/test_driver.h"
 #include "engine/loader/tokenizer.h"
 #include "engine/loader/chat_template.h"
@@ -20,10 +23,14 @@ int main( int argc, char** argv ) {
 	float temp = 0.0f;
 	std::vector<float> depths = { -1.0f };   // --depths a,b,c: the survival threshold of the depth policy for each pass (-1 = the whole block)
 	const char* draft_dir = nullptr;
+	bool mtp = false;
+	int joint = 1;
 	for ( int i = 1; i < argc; ++i ) {
 		if ( !std::strcmp( argv[i], "--model" ) && i + 1 < argc ) ++i;
 		else if ( !std::strcmp( argv[i], "--draft" ) && i + 1 < argc ) draft_dir = argv[++i];
 		else if ( !std::strcmp( argv[i], "--nothink" ) ) think = false;
+		else if ( !std::strcmp( argv[i], "--mtp" ) ) mtp = true;
+		else if ( !std::strcmp( argv[i], "--joint" ) && i + 1 < argc ) joint = std::max( 1, std::atoi( argv[++i] ) );
 		else if ( !std::strcmp( argv[i], "--tokens" ) && i + 1 < argc ) n_tokens = std::atoi( argv[++i] );
 		else if ( !std::strcmp( argv[i], "--prompts" ) && i + 1 < argc ) n_prompts = std::atoi( argv[++i] );
 		else if ( !std::strcmp( argv[i], "--temp" ) && i + 1 < argc ) temp = static_cast<float>( std::atof( argv[++i] ) );
@@ -51,7 +58,7 @@ int main( int argc, char** argv ) {
 
 	const test::TestModel tm = test::model_arg( argc, argv, "qwen3_5" );
 	const bool glm = tm.is( "glm5_next" ), gemma = tm.is( "gemma4" ), qwen4 = tm.is( "qwen4_exp" );
-	ENGINE_ASSERT( tm.is( "qwen3_5" ) || glm || ( ( gemma || qwen4 ) && draft_dir ), "bench_accept: --model qwen3_5, glm5_next, or gemma4 / qwen4_exp with --draft" );
+	ENGINE_ASSERT( tm.is( "qwen3_5" ) || glm || ( ( gemma || qwen4 ) && ( draft_dir || mtp ) ), "bench_accept: --model qwen3_5, glm5_next, or gemma4 / qwen4_exp with --draft or --mtp" );
 	const char* dir = tm.dir.c_str();
 	engine::loader::Tokenizer tok;
 	ENGINE_ASSERT( tok.load( dir ), "tokenizer load failed" );
@@ -62,19 +69,17 @@ int main( int argc, char** argv ) {
 	ClusterConfig cfg;
 	cfg.model_type = tm.type;
 	cfg.model_dir = dir;
-	cfg.draft_model_dir = draft_dir ? draft_dir : ( glm ? test::GLM_DRAFT_DIR : test::QWEN_DRAFT_DIR );
+	cfg.speculate = true;
+	if ( !mtp ) cfg.draft_model_dir = draft_dir ? draft_dir : ( glm ? test::GLM_DRAFT_DIR : test::QWEN_DRAFT_DIR );
 	ENGINE_ASSERT( mc.init( cfg ), "ModelCluster init failed" );
-	mc.warm_graphs( 8 );
-	mc.spec().set_diag( true );
+	ENGINE_ASSERT( mc.has_speculator(), "bench_accept: no speculator" );
+	mc.warm_graphs( joint > 1 ? 16 : 8 );   // joint rounds verify up to 16 rows
+	if ( !mtp ) mc.spec().set_diag( true );
 	for ( int i = 1; i < argc; ++i ) {
-		if ( !std::strcmp( argv[i], "--profile" ) ) mc.spec().set_profile( true );
+		if ( !std::strcmp( argv[i], "--profile" ) && !mtp ) mc.spec().set_profile( true );
 	}
 
-	for ( const float depth : depths ) {
-	std::printf( "\n--- depth threshold %.2f ---\n", depth );
-	int rounds = 0, proposed = 0, accepted = 0, produced = 0;
-	double ms = 0.0;
-	for ( int pi = 0; pi < total && pi < n_prompts; ++pi ) {
+	auto build_ids = [&]( int pi ) {
 		std::vector<int> ids;
 		if ( gemma ) {
 			// <bos><|turn>user\n{prompt}<turn|>\n<|turn>model\n
@@ -96,6 +101,10 @@ int main( int argc, char** argv ) {
 				opts.reasoning_effort = "xhigh";
 				text = chat.render( msg, opts );
 			}
+			if ( text.empty() && qwen4_tpl && !think ) {   // Qwen4-35B-A3B takes thinking off only with the effort "off"
+				opts.reasoning_effort = "off";
+				text = chat.render( msg, opts );
+			}
 			ENGINE_ASSERT( !text.empty(), "bench_accept: the chat template rejected the prompt" );
 			ids = tok.encode( text, false );
 		}
@@ -108,6 +117,34 @@ int main( int argc, char** argv ) {
 				: std::vector<int>{ 248046, 198, 248045, 74455, 198, 248068, 271, 248069, 271 };
 			ids.insert( ids.end(), tail.begin(), tail.end() );
 		}
+		return ids;
+	};
+	auto report = [&]( int pi, const test::GenStats& st ) {
+		std::printf( "  prompt %d: %3zu tokens, %2d rounds, acceptance %3d/%3d (%.0f%%), %.1f tok/s | \"%.50s\"\n", pi,
+			st.tokens.size(), st.rounds, st.accepted, st.proposed, st.proposed ? 100.0 * st.accepted / st.proposed : 0.0,
+			st.decode_tok_s(), tok.decode( std::vector<int>( st.tokens.begin(), st.tokens.begin() + MIN( 24, static_cast<int>( st.tokens.size() ) ) ) ).c_str() );
+	};
+
+	for ( const float depth : depths ) {
+	std::printf( "\n--- depth threshold %.2f ---\n", depth );
+	int rounds = 0, proposed = 0, accepted = 0, produced = 0;
+	double ms = 0.0;
+	for ( int pi = 0; pi < total && pi < n_prompts; pi += joint ) {
+		if ( joint > 1 ) {
+			std::vector<std::vector<int>> group;
+			for ( int j = pi; j < pi + joint && j < total && j < n_prompts; ++j ) group.push_back( build_ids( j ) );
+			const std::vector<test::GenStats> sts = test::generate_joint( mc, group, n_tokens );
+			for ( size_t j = 0; j < sts.size(); ++j ) {
+				report( pi + static_cast<int>( j ), sts[j] );
+				rounds += sts[j].rounds;
+				proposed += sts[j].proposed;
+				accepted += sts[j].accepted;
+				produced += static_cast<int>( sts[j].tokens.size() ) - 1;
+			}
+			ms += sts[0].decode_ms;   // the group's wall time, once
+			continue;
+		}
+		const std::vector<int> ids = build_ids( pi );
 		test::GenStats st;
 		if ( temp <= 0.0f ) {
 			st = test::generate( mc, ids, n_tokens, true, 0, 0, depth );
@@ -139,9 +176,7 @@ int main( int argc, char** argv ) {
 			}
 			st.decode_ms = test::ms_since( t0 );
 		}
-		std::printf( "  prompt %d: %3zu tokens, %2d rounds, acceptance %3d/%3d (%.0f%%), %.1f tok/s | \"%.50s\"\n", pi,
-			st.tokens.size(), st.rounds, st.accepted, st.proposed, st.proposed ? 100.0 * st.accepted / st.proposed : 0.0,
-			st.decode_tok_s(), tok.decode( std::vector<int>( st.tokens.begin(), st.tokens.begin() + MIN( 24, static_cast<int>( st.tokens.size() ) ) ) ).c_str() );
+		report( pi, st );
 		rounds += st.rounds;
 		proposed += st.proposed;
 		accepted += st.accepted;
@@ -152,14 +187,16 @@ int main( int argc, char** argv ) {
 		think ? "thinking" : "no-think", rounds, accepted, proposed, proposed ? 100.0 * accepted / proposed : 0.0,
 		rounds ? static_cast<double>( produced ) / rounds : 0.0, ms > 0.0 ? produced * 1000.0 / ms : 0.0 );
 	}
-	const auto& d = mc.spec().diag();
-	std::printf( "  pos |  seen | best==target | target in top-16 | walk==target\n" );
-	for ( int k = 0; k < 7; ++k ) {
-		if ( d.seen[k] == 0 ) continue;
-		std::printf( "   %d  | %5d | %5.1f%%       | %5.1f%%           | %5.1f%%\n", k, d.seen[k],
-			100.0 * d.top1[k] / d.seen[k], 100.0 * d.in_topk[k] / d.seen[k], 100.0 * d.walk[k] / d.seen[k] );
+	if ( !mtp ) {
+		const auto& d = mc.spec().diag();
+		std::printf( "  pos |  seen | best==target | target in top-16 | walk==target\n" );
+		for ( int k = 0; k < 7; ++k ) {
+			if ( d.seen[k] == 0 ) continue;
+			std::printf( "   %d  | %5d | %5.1f%%       | %5.1f%%           | %5.1f%%\n", k, d.seen[k],
+				100.0 * d.top1[k] / d.seen[k], 100.0 * d.in_topk[k] / d.seen[k], 100.0 * d.walk[k] / d.seen[k] );
+		}
+		mc.spec().profile_dump();
 	}
-	mc.spec().profile_dump();
 	mc.shutdown();
 	return 0;
 }

@@ -102,6 +102,14 @@ bool ConfigCheck::read_num( const char* key, float* out ) const {
 	return true;
 }
 
+bool ConfigCheck::read_str( const char* key, std::string* out ) const {
+	const nlohmann::json* j = impl_->at( key );
+	if ( j == nullptr ) j = impl_->at( key, true );
+	if ( j == nullptr || !j->is_string() ) return false;
+	*out = j->get<std::string>();
+	return true;
+}
+
 bool ConfigCheck::read_int( const char* key, int* out ) const {
 	const nlohmann::json* j = impl_->at( key );
 	if ( j == nullptr ) j = impl_->at( key, true );

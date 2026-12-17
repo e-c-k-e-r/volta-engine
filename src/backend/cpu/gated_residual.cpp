@@ -164,14 +164,16 @@ void GatedResidual::add_sigmoid_gated( backend::half_t* y, const backend::half_t
 	}
 }
 
-void GatedResidual::stream_norm( const float* x, const backend::half_t* w, backend::half_t* out, int rows, int hidden, int hc, float eps, backend::stream_t ) {
-	for ( int i = 0; i < rows * hc; ++i ) {
-		const int s = i % hc;
-		const size_t base = static_cast<size_t>( i ) * hidden;
+void GatedResidual::stack_norm( const float* x, const backend::half_t* w, backend::half_t* out, int rows, int hidden, int hc, float eps, bool per_stream,
+	backend::stream_t ) {
+	const int groups = per_stream ? hc : 1, width = per_stream ? hidden : hidden * hc;
+	for ( int i = 0; i < rows * groups; ++i ) {
+		const size_t base = static_cast<size_t>( i ) * width;
+		const backend::half_t* wg = w + static_cast<size_t>( i % groups ) * width;
 		float sq = 0.0f;
-		for ( int d = 0; d < hidden; ++d ) sq += x[base + d] * x[base + d];
-		const float inv = 1.0f / std::sqrt( sq / hidden + eps );
-		for ( int d = 0; d < hidden; ++d ) out[base + d] = f2h( x[base + d] * inv * ( 1.0f + h2f( w[static_cast<size_t>( s ) * hidden + d] ) ) );
+		for ( int d = 0; d < width; ++d ) sq += x[base + d] * x[base + d];
+		const float inv = 1.0f / std::sqrt( sq / width + eps );
+		for ( int d = 0; d < width; ++d ) out[base + d] = f2h( x[base + d] * inv * ( 1.0f + h2f( wg[d] ) ) );
 	}
 }
 

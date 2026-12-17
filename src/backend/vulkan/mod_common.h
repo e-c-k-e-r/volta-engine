@@ -197,7 +197,7 @@ struct GrGateReduceParams { uint64_t partials, t_out, post; int rank, hc, output
 struct GrUpMixParams { uint64_t normed, up, t_in, mixed; int hidden, hc, rank, rows; };
 struct GrApplyParams { uint64_t x, post, y; int hidden, hc; };
 struct GrSigGatedParams { uint64_t y, sh, x, w; int hidden; };
-struct GrStreamNormParams { uint64_t x, w, out_; int hidden, hc; float eps; };
+struct GrStackNormParams { uint64_t x, w, out_; int width, groups; float eps; };
 struct GrBroadcastParams { uint64_t h, e, streams; int hidden, hc; };
 struct GrGemmParams { uint64_t a, w, out_; int m, n, k, accumulate; };
 struct GrSplitSumParams { uint64_t out_, parts; int64_t n; int splits, accumulate; };

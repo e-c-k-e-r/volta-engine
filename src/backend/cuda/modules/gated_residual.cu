@@ -581,19 +581,17 @@ __global__ void gr_shared_gate_kernel( const half* __restrict__ x, const half* _
 	if ( threadIdx.x == 0 ) gate[blockIdx.x] = engine::math::sigmoid( total );
 }
 
-// One block per (row, stream)
-__global__ void gr_stream_norm_kernel( const float* __restrict__ x, const half* __restrict__ w, half* __restrict__ out, int hidden, int hc, float eps ) {
-	const int r = blockIdx.x, s = blockIdx.y;
-	const size_t base = ( static_cast<size_t>( r ) * hc + s ) * hidden;
+// One block per (row, group): a group is `width` values, the whole stack of a row or one of its streams
+__global__ void gr_stack_norm_kernel( const float* __restrict__ x, const half* __restrict__ w, half* __restrict__ out, int width, float eps ) {
+	const size_t base = ( static_cast<size_t>( blockIdx.x ) * gridDim.y + blockIdx.y ) * width;
+	const half* wg = w + static_cast<size_t>( blockIdx.y ) * width;
 	float sq = 0.0f;
-	for ( int d = threadIdx.x; d < hidden; d += blockDim.x ) {
+	for ( int d = threadIdx.x; d < width; d += blockDim.x ) {
 		const float v = x[base + d];
 		sq += v * v;
 	}
-	const float inv = rsqrtf( engine::math::block_sum_ordered<32>( sq ) / hidden + eps );
-	for ( int d = threadIdx.x; d < hidden; d += blockDim.x ) {
-		out[base + d] = __float2half_rn( x[base + d] * inv * ( 1.0f + __half2float( w[static_cast<size_t>( s ) * hidden + d] ) ) );
-	}
+	const float inv = rsqrtf( engine::math::block_sum_ordered<32>( sq ) / width + eps );
+	for ( int d = threadIdx.x; d < width; d += blockDim.x ) out[base + d] = __float2half_rn( x[base + d] * inv * ( 1.0f + __half2float( wg[d] ) ) );
 }
 
 __global__ void gr_add_broadcast_kernel( const half* __restrict__ h, const half* __restrict__ e, float* __restrict__ streams, int hidden, int hc ) {
@@ -655,8 +653,10 @@ void GatedResidual::up_epilogue( const float* u, const float* normed, backend::h
 	gr_up_epilogue_kernel<<<dim3( ( hidden + 255 ) / 256, rows ), 256, 0, stream>>>( u, normed, reinterpret_cast<half*>( mixed ), hidden, hc );
 }
 
-void GatedResidual::stream_norm( const float* x, const backend::half_t* w, backend::half_t* out, int rows, int hidden, int hc, float eps, backend::stream_t stream ) {
-	gr_stream_norm_kernel<<<dim3( rows, hc ), 256, 0, stream>>>( x, reinterpret_cast<const half*>( w ), reinterpret_cast<half*>( out ), hidden, hc, eps );
+void GatedResidual::stack_norm( const float* x, const backend::half_t* w, backend::half_t* out, int rows, int hidden, int hc, float eps, bool per_stream,
+	backend::stream_t stream ) {
+	gr_stack_norm_kernel<<<dim3( rows, per_stream ? hc : 1 ), 256, 0, stream>>>( x, reinterpret_cast<const half*>( w ), reinterpret_cast<half*>( out ),
+		per_stream ? hidden : hidden * hc, eps );
 }
 
 void GatedResidual::add_broadcast( const backend::half_t* h, const backend::half_t* e, float* streams, int rows, int hidden, int hc, backend::stream_t stream ) {
