@@ -449,6 +449,99 @@ static std::vector<std::string> deepseek_split( const std::string& text ) {
 	} );
 }
 
+static inline bool is_lower( uint32_t cp ) { return in_table( kUnicodeLower, cp ); }
+static inline bool is_upper_title( uint32_t cp ) { return in_table( kUnicodeUpperTitle, cp ); }
+
+// Mistral's Tekken split (tekken.json config.pattern), alternatives in order, each with the regex's backtracking:
+//   [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|
+//   \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+
+static const char* const kTekkenPattern = "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+
+static std::vector<std::string> tekken_split( const std::string& s ) {
+	auto at = [&]( size_t p, size_t* next ) {
+		size_t q = p;
+		const uint32_t cp = utf8_next( s, q );
+		*next = q;
+		return cp;
+	};
+	// the case classes: A = upper / title / other letters and marks, B = lower / other letters and marks
+	auto cls_a = []( uint32_t c ) { return ( is_letter( c ) && !is_lower( c ) ) || is_mark( c ); };
+	auto cls_b = []( uint32_t c ) { return ( is_letter( c ) && !is_upper_title( c ) ) || is_mark( c ); };
+	auto prefix = []( uint32_t c ) { return c != '\r' && c != '\n' && !is_letter( c ) && !is_number( c ); };
+	// the end of the run of class f from p (p if none), and the positions after each of its characters
+	auto run = [&]( size_t p, auto f, std::vector<size_t>* stops ) {
+		if ( stops ) stops->assign( 1, p );
+		while ( p < s.size() ) {
+			size_t nx;
+			if ( !f( at( p, &nx ) ) ) break;
+			p = nx;
+			if ( stops ) stops->push_back( p );
+		}
+		return p;
+	};
+	std::vector<size_t> stops;
+	auto match = [&]( size_t i ) -> size_t {
+		size_t n0;
+		const uint32_t c0 = at( i, &n0 );
+		const bool can_prefix = prefix( c0 );
+		// 1. P? A* B+ : the prefix taken first, then the longest A run that a B follows
+		for ( int pre = can_prefix ? 1 : 0; pre >= 0; --pre ) {
+			const size_t p = pre ? n0 : i;
+			run( p, cls_a, &stops );
+			for ( size_t k = stops.size(); k-- > 0; ) {
+				const size_t e = run( stops[k], cls_b, nullptr );
+				if ( e > stops[k] ) return e;
+			}
+		}
+		// 2. P? A+ B*
+		for ( int pre = can_prefix ? 1 : 0; pre >= 0; --pre ) {
+			const size_t p = pre ? n0 : i;
+			const size_t a = run( p, cls_a, nullptr );
+			if ( a > p ) return run( a, cls_b, nullptr );
+		}
+		// 3. \p{N}{1,3} followed by a multiple of three digits (4. \p{N}{1,2} never applies after it)
+		if ( is_number( c0 ) ) {
+			run( i, []( uint32_t c ) { return is_number( c ); }, &stops );
+			const size_t d = stops.size() - 1;
+			for ( size_t t = std::min<size_t>( 3, d ); t >= 1; --t )
+				if ( ( d - t ) % 3 == 0 ) return stops[t];
+		}
+		// 5. ' '?[^\s\p{L}\p{N}]+[\r\n/]*
+		auto other = []( uint32_t c ) { return !is_space( c ) && !is_letter( c ) && !is_number( c ); };
+		for ( int sp = c0 == ' ' ? 1 : 0; sp >= 0; --sp ) {
+			const size_t p = sp ? i + 1 : i;
+			size_t e = run( p, other, nullptr );
+			if ( e > p ) {
+				while ( e < s.size() && ( s[e] == '\r' || s[e] == '\n' || s[e] == '/' ) ) ++e;
+				return e;
+			}
+		}
+		// 6. - 8. whitespace runs, as the other patterns
+		if ( is_space( c0 ) ) {
+			const size_t e = run( i, []( uint32_t c ) { return is_space( c ); }, nullptr );
+			size_t last_nl = std::string::npos;
+			for ( size_t p = i; p < e; ++p ) if ( s[p] == '\r' || s[p] == '\n' ) last_nl = p;
+			if ( last_nl != std::string::npos ) return last_nl + 1;
+			if ( e == s.size() ) return e;
+			size_t last = i, p = i;
+			while ( p < e ) {
+				last = p;
+				at( p, &p );
+			}
+			return last > i ? last : e;
+		}
+		return n0;
+	};
+	std::vector<std::string> words;
+	for ( size_t i = 0; i < s.size(); ) {
+		size_t e = match( i );
+		if ( e <= i ) at( i, &e );
+		words.push_back( s.substr( i, e - i ) );
+		i = e;
+	}
+	return words;
+}
+
 } // namespace unicode_util
 
 Tokenizer::Tokenizer() {
@@ -513,6 +606,128 @@ void Tokenizer::init_byte_mappings() {
 	}
 }
 
+namespace {
+
+std::string base64_decode( const std::string& in ) {
+	auto val = []( unsigned char c ) -> int {
+		if ( c >= 'A' && c <= 'Z' ) return c - 'A';
+		if ( c >= 'a' && c <= 'z' ) return c - 'a' + 26;
+		if ( c >= '0' && c <= '9' ) return c - '0' + 52;
+		if ( c == '+' ) return 62;
+		if ( c == '/' ) return 63;
+		return -1;
+	};
+	std::string out;
+	uint32_t acc = 0;
+	int bits = 0;
+	for ( unsigned char c : in ) {
+		const int v = val( c );
+		if ( v < 0 ) continue;   // padding
+		acc = ( acc << 6 ) | static_cast<uint32_t>( v );
+		bits += 6;
+		if ( bits >= 8 ) {
+			bits -= 8;
+			out.push_back( static_cast<char>( ( acc >> bits ) & 0xFFu ) );
+		}
+	}
+	return out;
+}
+
+} // namespace
+
+// tekken.json: config (pattern, num_vocab_tokens, default_num_special_tokens), vocab [{rank, token_bytes (base64)}], special_tokens [{rank, token_str,
+// is_control}]. A token's id is its rank, plus the special token count for the vocabulary; its bytes are kept in the byte-level form the BPE above
+// works in (each byte as its GPT-2 code point), and every split of a token into two tokens is a merge of the token's rank
+bool Tokenizer::load_tekken( const std::string& path ) {
+	std::ifstream in( path );
+	if ( !in ) return false;
+	const nlohmann::json j = nlohmann::json::parse( in, nullptr, false );
+	if ( j.is_discarded() || !j.contains( "config" ) || !j.contains( "vocab" ) || !j.contains( "special_tokens" ) ) {
+		LOG_ERROR( "%s: not a tekken tokenizer\n", path.c_str() );
+		return false;
+	}
+	const nlohmann::json& cfg = j["config"];
+	if ( cfg.value( "pattern", std::string() ) != unicode_util::kTekkenPattern ) {
+		LOG_ERROR( "%s: a pre-tokenizer pattern this engine does not implement\n", path.c_str() );
+		return false;
+	}
+	const int n_special = cfg.value( "default_num_special_tokens", 0 );
+	const int n_vocab = cfg.value( "num_vocab_tokens", 0 );
+	if ( n_special <= 0 || n_vocab <= n_special ) return false;
+	vocab_.clear();
+	special_tokens_.clear();
+	merge_rank_.clear();
+	merge_result_.clear();
+	id_to_token_.assign( n_vocab, "" );
+	is_special_.assign( n_vocab, false );
+	tekken_control_.clear();
+	for ( const auto& st : j["special_tokens"] ) {
+		const int id = st.value( "rank", -1 );
+		const std::string s = st.value( "token_str", std::string() );
+		if ( id < 0 || id >= n_special ) continue;
+		special_tokens_[s] = id;
+		id_to_token_[id] = s;
+		is_special_[id] = true;
+		if ( st.value( "is_control", true ) ) tekken_control_.push_back( s );
+	}
+	// GPT-2's byte -> code point map, as init_byte_mappings builds it
+	std::vector<int> cs( 256 );
+	{
+		std::vector<int> bs;
+		for ( int b = '!'; b <= '~'; ++b ) bs.push_back( b );
+		for ( int b = 161; b <= 172; ++b ) bs.push_back( b );
+		for ( int b = 174; b <= 255; ++b ) bs.push_back( b );
+		std::vector<int> c2 = bs;
+		int n = 0;
+		for ( int b = 0; b < 256; ++b ) {
+			if ( std::find( bs.begin(), bs.end(), b ) == bs.end() ) {
+				bs.push_back( b );
+				c2.push_back( 256 + n++ );
+			}
+		}
+		for ( size_t i = 0; i < bs.size(); ++i ) cs[bs[i]] = c2[i];
+	}
+	auto mapped = [&]( const std::string& raw ) {
+		std::string m;
+		for ( unsigned char b : raw ) unicode_util::append_utf8( static_cast<uint32_t>( cs[b] ), m );
+		return m;
+	};
+	std::unordered_map<std::string, int> raw_id;
+	raw_id.reserve( static_cast<size_t>( n_vocab ) * 2 );
+	std::vector<std::string> raws( n_vocab );
+	for ( const auto& t : j["vocab"] ) {
+		const int rank = t.value( "rank", -1 );
+		if ( rank < 0 || rank + n_special >= n_vocab ) continue;
+		const int id = rank + n_special;
+		raws[id] = base64_decode( t.value( "token_bytes", std::string() ) );
+		const std::string m = mapped( raws[id] );
+		vocab_[m] = id;
+		id_to_token_[id] = m;
+		raw_id[raws[id]] = id;
+	}
+	for ( int id = n_special; id < n_vocab; ++id ) {
+		const std::string& r = raws[id];
+		for ( size_t k = 1; k < r.size(); ++k ) {
+			const auto a = raw_id.find( r.substr( 0, k ) ), b = raw_id.find( r.substr( k ) );
+			if ( a == raw_id.end() || b == raw_id.end() ) continue;
+			const uint64_t key = ( static_cast<uint64_t>( a->second ) << 32 ) | static_cast<uint64_t>( b->second );
+			merge_rank_[key] = id - n_special;
+			merge_result_[key] = id;
+		}
+	}
+	bos_token_id_ = get_special_token( "<s>" );
+	eos_token_id_ = get_special_token( "</s>" );
+	pad_token_id_ = get_special_token( "<pad>" );
+	tekken_ = true;
+	nfc_ = false;
+	sp_ = false;
+	deepseek_split_ = false;
+	init_byte_mappings();
+	decoded_tokens_.resize( id_to_token_.size() );
+	for ( size_t id = 0; id < id_to_token_.size(); ++id ) decoded_tokens_[id] = decode_token( static_cast<int>( id ) );
+	return true;
+}
+
 bool Tokenizer::load( const char* model_dir ) {
 	if ( !model_dir ) {
 		return false;
@@ -521,6 +736,11 @@ bool Tokenizer::load( const char* model_dir ) {
 	std::string dir( model_dir );
 	if ( !dir.empty() && dir.back() != '/' ) {
 		dir.push_back( '/' );
+	}
+	// Mistral's checkpoints ship tekken.json alone
+	{
+		std::error_code ec;
+		if ( !std::filesystem::exists( dir + "tokenizer.json", ec ) && std::filesystem::exists( dir + "tekken.json", ec ) ) return load_tekken( dir + "tekken.json" );
 	}
 
 	// Qwen4 ships its tokenizer files for the ecosystems without its tiktoken encoder in tokenizer-compat/
@@ -862,6 +1082,12 @@ std::vector<int> Tokenizer::encode_piece( const std::string& piece ) const {
 	for ( unsigned char c : piece ) {
 		tids.push_back( byte_to_token_[c] );
 	}
+	if ( tekken_ && tids.size() > 1 ) {
+		// tiktoken takes a piece that is a token whole, before any merge
+		std::string m;
+		for ( const int t : tids ) m += id_to_token_[t];
+		if ( const auto it = vocab_.find( m ); it != vocab_.end() ) return { it->second };
+	}
 	bpe_merge( tids );
 	return tids;
 }
@@ -888,7 +1114,8 @@ std::vector<int> Tokenizer::encode_text_segment( const std::string& text ) const
 	}
 
 	const std::string normalized = nfc_ ? unicode_util::nfc( text ) : text;
-	std::vector<std::string> words = deepseek_split_ ? unicode_util::deepseek_split( normalized ) : unicode_util::bpe_split( normalized, max_digits_, marks_are_letters_ );
+	std::vector<std::string> words = tekken_ ? unicode_util::tekken_split( normalized )
+		: deepseek_split_ ? unicode_util::deepseek_split( normalized ) : unicode_util::bpe_split( normalized, max_digits_, marks_are_letters_ );
 	for ( const auto& word : words ) {
 		auto piece_toks = encode_piece( word );
 		result.insert( result.end(), piece_toks.begin(), piece_toks.end() );
@@ -1055,6 +1282,7 @@ std::string Tokenizer::decode( const std::vector<int>& tokens ) const {
 }
 
 std::vector<std::string> Tokenizer::control_tokens() const {
+	if ( tekken_ ) return tekken_control_;   // the control tokens ([INST], [TOOL_CALLS], ...); [THINK] / [/THINK] are text
 	std::vector<std::string> out;
 	for ( const auto& st : special_tokens_ ) {
 		if ( st.first.rfind( "<|", 0 ) == 0 || st.first == "[gMASK]" || st.first == "<sop>" ) out.push_back( st.first );

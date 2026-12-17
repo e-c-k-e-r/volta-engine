@@ -15,6 +15,8 @@
 
 namespace engine::loader {
 
+#include "mistral_v15_template.inc"
+
 ChatTemplate::ChatTemplate() {
 }
 
@@ -60,12 +62,28 @@ bool ChatTemplate::load( const char* template_path_or_model_dir ) {
 		}
 	}
 
+	// Mistral's own checkpoint layout (params.json, tekken.json) ships no template: the one mistral_common generates for its v15 tokenizer
+	if ( !cfg_path.empty() ) {
+		const std::string dir = cfg_path.substr( 0, cfg_path.size() - std::string( "tokenizer_config.json" ).size() );
+		std::error_code ec;
+		if ( !std::filesystem::exists( jinja_path, ec ) && std::filesystem::exists( dir + "tekken.json", ec ) && std::filesystem::exists( dir + "params.json", ec ) ) {
+			std::ifstream tk( dir + "tekken.json" );
+			const nlohmann::json tj = nlohmann::json::parse( tk, nullptr, false );
+			const std::string version = !tj.is_discarded() && tj.contains( "config" ) ? tj["config"].value( "version", std::string() ) : std::string();
+			if ( version != "v15" ) {
+				LOG_ERROR( "%stekken.json: tokenizer version %s has no built-in chat template (v15 only)\n", dir.c_str(), version.c_str() );
+				return false;
+			}
+			template_raw_ = kMistralV15Template;
+		}
+	}
+
 	std::ifstream jf( jinja_path );
-	if ( jf.is_open() ) {
+	if ( template_raw_.empty() && jf.is_open() ) {
 		std::stringstream buffer;
 		buffer << jf.rdbuf();
 		template_raw_ = buffer.str();
-	} else if ( !cfg_path.empty() ) {
+	} else if ( template_raw_.empty() && !cfg_path.empty() ) {
 		std::ifstream cf( cfg_path );
 		if ( cf.is_open() ) {
 			nlohmann::json cfg = nlohmann::json::parse( cf, nullptr, false );
@@ -84,6 +102,8 @@ bool ChatTemplate::load( const char* template_path_or_model_dir ) {
 		model_family_ = ModelFamily::QWEN;
 	} else if ( template_raw_.find( "<|turn>" ) != std::string::npos ) {
 		model_family_ = ModelFamily::GEMMA;
+	} else if ( template_raw_.find( "[SYSTEM_PROMPT]" ) != std::string::npos && template_raw_.find( "[INST]" ) != std::string::npos ) {
+		model_family_ = ModelFamily::MISTRAL;
 	} else {
 		if ( path.find( "glm" ) != std::string::npos || path.find( "GLM" ) != std::string::npos ) {
 			model_family_ = ModelFamily::GLM;

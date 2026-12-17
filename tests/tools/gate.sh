@@ -126,9 +126,15 @@ tier2_models() {
 	run tokenizer_cases_flash ./test_tokenizer_file $(model_dir ENGINE_TEST_FLASH_DIR) --cases $ROOT/tests/data/tokenizer_cases_qwen4_exp.json
 	run tokenizer_cases_deepseek ./test_tokenizer_file $DSV41 --cases $ROOT/tests/data/tokenizer_cases_deepseek_v41.json
 	# Gemma 4 31B out of the config check and the tokenizer cases until a Gemma 4 checkpoint is kept again
-	run config_check ./test_config_check $(model_dir ENGINE_TEST_QWEN_DIR) $(model_dir ENGINE_TEST_GLM_DIR) $(model_dir ENGINE_TEST_FLASH_DIR) $(model_dir ENGINE_TEST_QWEN4_DIR) $DSV41
+	run config_check ./test_config_check $(model_dir ENGINE_TEST_QWEN_DIR) $(model_dir ENGINE_TEST_GLM_DIR) $(model_dir ENGINE_TEST_FLASH_DIR) $(model_dir ENGINE_TEST_QWEN4_DIR) $DSV41 \
+		$(model_dir ENGINE_TEST_NEMOCHONK_DIR)
 	# run tokenizer_cases_gemma ./test_tokenizer_file $(model_dir ENGINE_TEST_GEMMA_DIR) --cases $ROOT/tests/data/tokenizer_cases_gemma4.json
 	run dsv41_encoding ./test_dsv41_encoding $DSV41
+	# NemoChonk: the Tekken tokenizer against mistral_common, and the greedy continuation of a chat prompt against the FP32 reference's
+	# (tests/tools/nemochonk/ref_nano.py)
+	local NEMO=$(model_dir ENGINE_TEST_NEMOCHONK_DIR)
+	run tokenizer_cases_nemochonk ./test_tokenizer_file $NEMO --cases $ROOT/tests/data/tokenizer_cases_nemochonk.json
+	run nemochonk_greedy gpu ./test_nemochonk $NEMO $ROOT/tests/data/nemochonk_prompt_ids.txt 8 expect=34,1073,2731,14852,1376,3236,1058,4989
 	# Gemma 4 E4B's image and audio towers against llama.cpp's encoders (the GGUF directory with its mmproj file)
 	local E4B=$(model_dir ENGINE_TEST_GEMMA_E4B_DIR)
 	run gemma4_audio gpu ./test_gemma4_audio $E4B $ROOT/tests/data/speech_en_16k.wav $ROOT/tests/data/gemma4_e4b_audio.json

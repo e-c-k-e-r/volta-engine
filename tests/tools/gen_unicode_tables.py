@@ -34,6 +34,9 @@ emit("kUnicodeMark", ranges(lambda c: unicodedata.category(chr(c))[0] == "M"))
 emit("kUnicodeNumber", ranges(lambda c: unicodedata.category(chr(c))[0] == "N"))
 emit("kUnicodePunct", ranges(lambda c: unicodedata.category(chr(c))[0] == "P"))
 emit("kUnicodeSymbol", ranges(lambda c: unicodedata.category(chr(c))[0] == "S"))
+# Tekken's case split (NemoChonk): lowercase letters (Ll) and upper / title case letters (Lu, Lt); the other letters (Lm, Lo) sit on both sides
+emit("kUnicodeLower", ranges(lambda c: unicodedata.category(chr(c)) == "Ll"))
+emit("kUnicodeUpperTitle", ranges(lambda c: unicodedata.category(chr(c)) in ("Lu", "Lt")))
 WS = {0x9, 0xA, 0xB, 0xC, 0xD, 0x20, 0x85, 0xA0, 0x1680, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000} | set(range(0x2000, 0x200B))
 emit("kUnicodeSpace", ranges(lambda c: c in WS))
 

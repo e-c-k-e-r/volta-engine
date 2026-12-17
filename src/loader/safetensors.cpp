@@ -579,11 +579,16 @@ bool SafeTensorsRepo::open( const char* dir_path, bool mmproj ) {
 
 	std::vector<std::string> shard_files;
 
-	// 1. Try to parse model.safetensors.index.json (a projector file is a GGUF of its own: straight to step 3)
+	// 1. Try to parse model.safetensors.index.json, or Mistral's consolidated.safetensors.index.json (a projector file is a GGUF of its own:
+	// straight to step 3)
 	char index_path[1024];
 	std::snprintf( index_path, sizeof( index_path ), "%s/model.safetensors.index.json", dir_path );
 
 	FILE* f_idx = mmproj ? nullptr : std::fopen( index_path, "rb" );
+	if ( f_idx == nullptr && !mmproj ) {
+		std::snprintf( index_path, sizeof( index_path ), "%s/consolidated.safetensors.index.json", dir_path );
+		f_idx = std::fopen( index_path, "rb" );
+	}
 	if ( f_idx != nullptr ) {
 		std::fseek( f_idx, 0, SEEK_END );
 		long sz = std::ftell( f_idx );
@@ -624,7 +629,7 @@ bool SafeTensorsRepo::open( const char* dir_path, bool mmproj ) {
 			while ( ( entry = readdir( dir ) ) != nullptr ) {
 				size_t len = std::strlen( entry->d_name );
 				if ( len > 12 && std::strcmp( entry->d_name + len - 12, ".safetensors" ) == 0 ) {
-					if ( std::strncmp( entry->d_name, "model", 5 ) == 0 ) {
+					if ( std::strncmp( entry->d_name, "model", 5 ) == 0 || std::strncmp( entry->d_name, "consolidated", 12 ) == 0 ) {
 						shard_files.push_back( entry->d_name );
 					}
 				}
@@ -1253,12 +1258,23 @@ bool SafeTensorsRepo::fp8_block_weight( const char* base_name ) const {
 		s->shape[1] == ( w->shape[1] + 127 ) / 128;
 }
 
+// The scale tensor of an MXFP4 weight: `<base>.scale` (DeepSeek-V4.1) or `<base>.weight_scale` (NemoChonk's packed routed experts, codes U8)
+static const char* mxfp4_scale_suffix( const SafeTensorsRepo& repo, const char* base_name ) {
+	char name_buf[512];
+	std::snprintf( name_buf, sizeof( name_buf ), "%s.scale", base_name );
+	if ( repo.find( name_buf ) != nullptr ) return ".scale";
+	std::snprintf( name_buf, sizeof( name_buf ), "%s.weight_scale", base_name );
+	return repo.find( name_buf ) != nullptr ? ".weight_scale" : nullptr;
+}
+
 bool SafeTensorsRepo::mxfp4_weight( const char* base_name ) const {
 	char name_buf[512];
 	std::snprintf( name_buf, sizeof( name_buf ), "%s.weight", base_name );
 	const pod::SafeTensorMeta* w = find( name_buf );
-	if ( w == nullptr || w->dtype != pod::DType::INT8 || w->ndim != 2 ) return false;
-	std::snprintf( name_buf, sizeof( name_buf ), "%s.scale", base_name );
+	if ( w == nullptr || ( w->dtype != pod::DType::INT8 && w->dtype != pod::DType::UINT8 ) || w->ndim != 2 ) return false;
+	const char* suffix = mxfp4_scale_suffix( *this, base_name );
+	if ( suffix == nullptr || ( w->dtype == pod::DType::UINT8 && std::strcmp( suffix, ".weight_scale" ) != 0 ) ) return false;   // U8 codes: the packed naming only
+	std::snprintf( name_buf, sizeof( name_buf ), "%s%s", base_name, suffix );
 	const pod::SafeTensorMeta* s = find( name_buf );
 	return s != nullptr && s->dtype == pod::DType::UINT8 && s->ndim == 2 && s->shape[0] == w->shape[0] && static_cast<int64_t>( s->shape[1] ) * 16 == w->shape[1];
 }
@@ -1268,7 +1284,7 @@ pod::LinearWeight SafeTensorsRepo::load_mxfp4( const char* base_name, pod::Memor
 	if ( !mxfp4_weight( base_name ) ) return pod::LinearWeight{};
 	char wname[512], sname[512];
 	std::snprintf( wname, sizeof( wname ), "%s.weight", base_name );
-	std::snprintf( sname, sizeof( sname ), "%s.scale", base_name );
+	std::snprintf( sname, sizeof( sname ), "%s%s", base_name, mxfp4_scale_suffix( *this, base_name ) );
 	const pod::SafeTensorMeta* wm = find( wname );
 	const int n = wm->shape[0], k = 2 * wm->shape[1];
 	const bool rows = slice_dim == 1 && count >= 0, cols = slice_dim == 0 && count >= 0;

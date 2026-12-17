@@ -82,6 +82,11 @@ private:
 	bool sp_ = false;
 	int sp_byte_[256] = {};          // <0xHH> token ids
 	bool deepseek_split_ = false;   // DeepSeek-V4.1: digit groups, CJK runs, then its own word pattern (three isolated splits)
+	// Mistral's Tekken (tekken.json): tiktoken ranks (a merge's rank is the rank of the token it makes), ids = rank + the special tokens, its own
+	// case-splitting pattern with right-aligned groups of three digits
+	bool tekken_ = false;
+	std::vector<std::string> tekken_control_;   // its control tokens' strings (escaped in message content)
+	bool load_tekken( const std::string& path );
 	bool marks_are_letters_ = true; // Qwen pattern: [\p{L}\p{M}]+, GLM: \p{L}+
 };
 

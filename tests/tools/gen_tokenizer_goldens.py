@@ -3,8 +3,8 @@
 # awkward texts (code, markdown, unicode, whitespace runs, CRLF, digits, contractions, marks, emoji).
 #   <venv with tokenizers>/python tests/tools/gen_tokenizer_goldens.py $ENGINE_MODEL_ROOT [qwen3_5 | glm5_next | qwen4_exp | deepseek_v41 | gemma4]
 # (the corpus samples the repository sources, so regenerating one model does not touch the others' files when named)
+#   <venv with mistral_common>/python tests/tools/gen_tokenizer_goldens.py $ENGINE_MODEL_ROOT nemochonk   (Tekken: mistral_common's Tekkenizer)
 import json, os, random, sys
-from tokenizers import Tokenizer
 
 root = sys.argv[1]
 only = sys.argv[2] if len(sys.argv) > 2 else None
@@ -42,6 +42,19 @@ alphabet = " \t\n\r.,;:'\"!?-_/\\()[]{}<>@#$%^&*+=|~`0123456789abcXYZéüñ日�
 for _ in range(60):
     texts.append("".join(rng.choice(alphabet) for _ in range(rng.randrange(1, 60))))
 
+if only == "nemochonk":
+    # Tekken encodes special-token strings in text as plain text (the engine's encode splits them out), so texts holding one are left out
+    from mistral_common.tokens.tokenizers.tekken import Tekkenizer
+    tek = Tekkenizer.from_file(os.path.join(root, "NemoChonk-Nano-95B-A7B-Preview", "tekken.json"))
+    specials = [tek.id_to_piece(i) for i in range(tek.num_special_tokens)]
+    extra = ["Ünïcödé 日本語 ñ", "HELLOworld CamelCaseWord ABCdef", "1234567 12345 1 12 123 1234", "a/b//c\\n/\\n", "[ARGS] not a token here"]
+    keep = [t for t in texts + extra if not any(sp in t for sp in specials)]
+    cases = [{"text": t, "ids": tek.encode(t, bos=False, eos=False)} for t in keep]
+    with open(os.path.join(repo, "tests", "data", "tokenizer_cases_nemochonk.json"), "w", encoding="utf-8") as f:
+        json.dump(cases, f, ensure_ascii=False)
+    print("nemochonk", len(cases), "cases", sum(len(c["ids"]) for c in cases), "tokens")
+    sys.exit(0)
+from tokenizers import Tokenizer
 for model, out in (("Qwen3.8-27B-QUASAR-NVFP4", "qwen3_5"), ("GLM-5.3-Flash-exl3-3.05bpw-volta-cal", "glm5_next"), ("Qwen3.8-Flash-Next-NVFP4", "qwen4_exp"),
                    ("/mnt/programs/models/DeepSeek-V4.1-Flash-1017", "deepseek_v41"), ("gemma-4-31b-it-exl3", "gemma4")):
     if only and only != out:

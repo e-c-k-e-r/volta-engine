@@ -20,6 +20,9 @@ struct MoELayerWeights {
 	int num_experts = 0;               // the layer's experts over every rank (0: four ranks of num_local_experts each)
 	bool host_experts = false;         // some experts' codes are read from host memory (a tier's cold experts): a pass reads each expert once
 	int top_k = 8;                     // routes per token the dispatch and the expert kernel expect
+	// The expert MLP: 0 SwiGLU (gate, up, down; act_limit is the SwiGLU clamp), 1 non-gated clamped squared ReLU (NemoChonk: up and down only,
+	// h = relu( c * tanh( up( x ) / c ) )^2 with c = act_limit; gate[] stays empty). MXFP4 experts only
+	int act = 0;
 	LinearWeight gate[MOE_MAX_EXPERTS];
 	LinearWeight up[MOE_MAX_EXPERTS];
 	LinearWeight down[MOE_MAX_EXPERTS];

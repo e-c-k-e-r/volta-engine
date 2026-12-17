@@ -1511,6 +1511,11 @@ void MoE::forward(
 		t.num_global = weights.num_experts;
 		t.hidden = x.shape[x.ndim - 1];
 		t.inter = weights.gate[0].w0.shape[1];   // the codes are tagged (k / 2, n)
+		if ( weights.act == 1 ) {   // non-gated clamped squared ReLU: no gate projection
+			t.gate_c = nullptr;
+			t.gate_s = nullptr;
+			t.inter = weights.up[0].w0.shape[1];
+		}
 		FP4MoE::forward( t, x.ptr<const half>(), rows, d_topk_indices, d_topk_weights, weights.top_k, out.ptr<half>(), scratch.fp4_ws, weights.heat, act_limit, stream );
 		return;
 	}

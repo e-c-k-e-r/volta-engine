@@ -115,7 +115,9 @@ def qwen4_encoder():
     return mod.Qwen4ChatEncoder(None)
 
 out = {"templates": {}}
-for name in ("qwen3_5", "glm5_next", "glm5_next_upstream", "gemma4", "gemma4_canonical", "qwen4"):
+# nemochonk_v15: the template mistral_common generates for NemoChonk's v15 Tekken tokenizer (the engine's built-in MISTRAL template,
+# src/loader/mistral_v15_template.inc); tests/tools/check_mistral_template.py checks its renders against mistral_common's own encoder
+for name in ("qwen3_5", "glm5_next", "glm5_next_upstream", "gemma4", "gemma4_canonical", "qwen4", "nemochonk_v15"):
     path = os.path.join(data, name + "_chat_template.jinja")
     tpl = env.from_string(open(path, encoding="utf-8").read())
     cases = []
@@ -124,6 +126,10 @@ for name in ("qwen3_5", "glm5_next", "glm5_next_upstream", "gemma4", "gemma4_can
         for opts in (QWEN4_OPTS if name == "qwen4" else OPTS):
             for gen in (True, False):
                 kw = dict(opts, messages=messages, add_generation_prompt=gen)
+                if name == "nemochonk_v15":
+                    kw["bos_token"], kw["eos_token"] = "<s>", "</s>"
+                    if opts.get("reasoning_effort") == "medium":
+                        kw["reasoning_effort"] = "max"   # its efforts are low / high / max
                 if name.startswith("gemma4"):
                     kw["bos_token"] = "<bos>"
                     if opts.get("enable_thinking") is False:

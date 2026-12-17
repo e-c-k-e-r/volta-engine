@@ -72,14 +72,21 @@ inline const char* model_role( const std::string& type ) {
 	if ( type == "glm5_next" ) return "ENGINE_TEST_GLM_DIR";
 	if ( type == "deepseek_v41" ) return "ENGINE_TEST_DSV41_DIR";
 	if ( type == "gemma4" ) return "ENGINE_TEST_GEMMA_DIR";
+	if ( type == "nemochonk" ) return "ENGINE_TEST_NEMOCHONK_DIR";
 	return nullptr;
 }
 
-// The top-level model_type of a checkpoint's config.json ("" when it has none; text_config / vision_config carry their own)
+// The top-level model_type of a checkpoint's config.json ("" when it has none; text_config / vision_config carry their own), or nemochonk for
+// Mistral's NemoChonk layout (a params.json with hybrid_layer_pattern and gdp)
 inline std::string config_model_type( const std::string& dir ) {
 	std::ifstream in( dir + "/config.json" );
 	const nlohmann::json j = nlohmann::json::parse( in, nullptr, false );
 	const std::string type = !j.is_discarded() && j.is_object() && j.contains( "model_type" ) && j["model_type"].is_string() ? j["model_type"].get<std::string>() : "";
+	if ( type.empty() ) {
+		std::ifstream pin( dir + "/params.json" );
+		const nlohmann::json p = nlohmann::json::parse( pin, nullptr, false );
+		if ( !p.is_discarded() && p.is_object() && p.contains( "hybrid_layer_pattern" ) && p.contains( "gdp" ) ) return "nemochonk";
+	}
 	return type == "qwen4_moe" ? "qwen4_exp" : type;   // Qwen4-35B-A3B: the qwen4_exp layout at other sizes
 }
 
@@ -103,7 +110,7 @@ inline TestModel resolve_model( const std::string& arg ) {
 		m.dir = model_path( role );
 	}
 	if ( m.type.empty() || !model_role( m.type ) ) {
-		std::fprintf( stderr, "[-] --model %s: neither an architecture (qwen3_5, qwen4_exp, glm5_next, deepseek_v41, gemma4) nor a checkpoint directory with one in its config.json\n", arg.c_str() );
+		std::fprintf( stderr, "[-] --model %s: neither an architecture (qwen3_5, qwen4_exp, glm5_next, deepseek_v41, gemma4, nemochonk) nor a checkpoint directory with one in its config.json\n", arg.c_str() );
 		std::exit( 2 );
 	}
 	return m;

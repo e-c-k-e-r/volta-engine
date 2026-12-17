@@ -181,6 +181,13 @@ OutputParser::OutputParser( engine::loader::ModelFamily family, bool starts_in_r
 		think_open_ = "<|channel>thought";
 		think_close_ = "<channel|>";
 	}
+	else if ( family_ == engine::loader::ModelFamily::MISTRAL ) {
+		// [TOOL_CALLS]name[ARGS]{...}: no closing marker; a call runs to the next [TOOL_CALLS] or the end of the reply
+		call_open_ = "[TOOL_CALLS]";
+		call_close_ = "[TOOL_CALLS]";
+		think_open_ = "[THINK]";
+		think_close_ = "[/THINK]";
+	}
 	else {
 		call_open_ = kCallOpen;
 		call_close_ = kCallClose;
@@ -296,7 +303,8 @@ void OutputParser::process( std::vector<OutputEvent>& events, bool final ) {
 		}
 		ToolCallOut call;
 		const std::string body = buf_.substr( 0, p );
-		buf_.erase( 0, p + call_close_.size() );
+		// Mistral: the next call's opening marker ends this one and stays for the content state to open that call
+		buf_.erase( 0, p + ( family_ == engine::loader::ModelFamily::MISTRAL ? 0 : call_close_.size() ) );
 		if ( parse_tool_call( body, &call ) ) {
 			OutputEvent ev;
 			ev.type = OutputEvent::Type::ToolCall;
@@ -305,7 +313,7 @@ void OutputParser::process( std::vector<OutputEvent>& events, bool final ) {
 			saw_tool_call_ = true;
 		}
 		else {
-			emit_text( OutputEvent::Type::Content, call_open_ + body + call_close_, events );
+			emit_text( OutputEvent::Type::Content, call_open_ + body + ( family_ == engine::loader::ModelFamily::MISTRAL ? "" : call_close_ ), events );
 		}
 		end_section();
 		state_ = State::Content;
@@ -320,6 +328,7 @@ bool OutputParser::call_complete( const std::string& body ) const {
 		case engine::loader::ModelFamily::DEEPSEEK: return ends_with( "</｜DSML｜ parameter>" );
 		case engine::loader::ModelFamily::GLM: return ends_with( "</arg_value>" );
 		case engine::loader::ModelFamily::GEMMA: return ends_with( "}" );   // parse_tool_call checks that the object closes there
+		case engine::loader::ModelFamily::MISTRAL: return b.find( "[ARGS]" ) != std::string::npos;   // parse_tool_call checks the arguments are whole JSON
 		default: return ends_with( "</function>" );
 	}
 }
@@ -379,6 +388,20 @@ bool OutputParser::parse_tool_call( const std::string& body, ToolCallOut* out ) 
 		out->name = name;
 		out->arguments = args + "}";
 		return !name.empty();
+	}
+	if ( family_ == engine::loader::ModelFamily::MISTRAL ) {
+		// body: name[ARGS]{...} (the arguments as JSON)
+		const size_t a = body.find( "[ARGS]" );
+		if ( a == std::string::npos ) return false;
+		name = body.substr( 0, a );
+		while ( !name.empty() && is_ws( name.back() ) ) name.pop_back();
+		while ( !name.empty() && is_ws( name.front() ) ) name.erase( 0, 1 );
+		std::string args = body.substr( a + 6 ), as_written;
+		while ( !args.empty() && is_ws( args.back() ) ) args.pop_back();
+		if ( name.empty() || !json_as_written( args, &as_written ) || as_written.empty() || as_written.front() != '{' ) return false;
+		out->name = name;
+		out->arguments = as_written;
+		return true;
 	}
 	if ( family_ == engine::loader::ModelFamily::GEMMA ) {
 		// body: call:name{key:value,...}

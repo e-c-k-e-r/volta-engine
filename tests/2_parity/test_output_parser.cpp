@@ -181,6 +181,26 @@ int main() {
 		plain.content = "Plain answer.";
 		check_chunking( "gemma: no reasoning", ModelFamily::GEMMA, false, "Plain answer.", plain );
 	}
+	// NemoChonk (Mistral v15): [THINK] reasoning [/THINK], [TOOL_CALLS]name[ARGS]{json} calls with no closing marker (a call ends at the next
+	// [TOOL_CALLS] or the end of the reply), arguments kept as written
+	{
+		Result want;
+		want.reasoning = "reason";
+		want.content = "summary";
+		want.calls = { { "lookup", "{\"query\":\"a, b: {c}\",\"limit\":2}" } };
+		check_chunking( "mistral: think, content, call", ModelFamily::MISTRAL, false, "[THINK]reason[/THINK]summary[TOOL_CALLS]lookup[ARGS]{\"query\": \"a, b: {c}\", \"limit\": 2}",
+			want );
+		want.calls.push_back( { "f", "{}" } );
+		check_chunking( "mistral: two calls", ModelFamily::MISTRAL, false,
+			"[THINK]reason[/THINK]summary[TOOL_CALLS]lookup[ARGS]{\"query\": \"a, b: {c}\", \"limit\": 2}[TOOL_CALLS]f[ARGS]{}", want );
+		Result plain;
+		plain.content = "Plain [ARGS] text.";
+		check_chunking( "mistral: no reasoning", ModelFamily::MISTRAL, false, "Plain [ARGS] text.", plain );
+		Result broken;
+		broken.reasoning = "r";
+		broken.content = "[TOOL_CALLS]lookup[ARGS]{\"query\":";
+		check_chunking( "mistral: cut call stays text", ModelFamily::MISTRAL, false, "[THINK]r[/THINK][TOOL_CALLS]lookup[ARGS]{\"query\":", broken );
+	}
 	// Streaming safety: a character split across tokens is held back, and JSON of invalid UTF-8 is replaced instead of aborting the process
 	{
 		const std::string han = "\xE4\xBD\xA0";   // U+4F60

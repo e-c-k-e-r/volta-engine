@@ -22,6 +22,8 @@ struct FP4ExpertTable {
 	int num_global;   // the layer's experts over every rank (0: four ranks of num_local each)
 	int hidden;       // H
 	int inter;        // I
+	// Null gate_c / gate_s: non-gated experts (NemoChonk), the first projection is up alone and its activation relu( c * tanh( u / c ) )^2 with
+	// c = forward's act_limit (the FP16-rounded projection value, as the SwiGLU path rounds its pair)
 };
 
 struct FP4MoE {

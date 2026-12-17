@@ -1,4 +1,5 @@
 #include "engine/server/chat.h"
+#include "engine/loader/deepseek_encoding.h"
 #include "engine/runtime/options.h"
 #include "engine/core/batch.h"
 
@@ -121,6 +122,12 @@ std::string effort_for( engine::loader::ModelFamily fam, const std::string& e, b
 		if ( e == "minimal" || e == "low" ) return "low";
 		if ( e == "medium" || e == "high" ) return "high";
 		return std::string(); // xhigh / max: the template default
+	}
+	if ( fam == engine::loader::ModelFamily::MISTRAL ) {
+		// NemoChonk's model settings take low / high (its default) / max
+		if ( e == "minimal" || e == "low" || e == "off" || e == "none" ) return "low";
+		if ( e == "medium" || e == "high" ) return "high";
+		return "max";
 	}
 	if ( e == "minimal" || e == "low" ) return "low";
 	if ( e == "medium" ) return "medium";
@@ -520,6 +527,27 @@ bool render_prompt( const PromptModel& m, const ServerConfig& cfg, const ChatReq
 	if ( family == engine::loader::ModelFamily::GEMMA ) {
 		if ( vars["messages"].is_array() ) gemma_tool_messages( vars["messages"] );
 		vars["bos_token"] = m.tokenizer.decode_token( m.tokenizer.get_special_token( "<bos>" ) );
+	}
+	if ( family == engine::loader::ModelFamily::MISTRAL ) {
+		vars["bos_token"] = "<s>";
+		vars["eos_token"] = "</s>";
+		// a call's arguments as mistral_common writes them (json.dumps of the parsed object): the template copies a string as it is
+		if ( vars["messages"].is_array() ) {
+			for ( auto& msg : vars["messages"] ) {
+				if ( !msg.is_object() || !msg.contains( "tool_calls" ) || !msg["tool_calls"].is_array() ) continue;
+				for ( auto& tc : msg["tool_calls"] ) {
+					if ( !tc.is_object() || !tc.contains( "function" ) || !tc["function"].is_object() ) continue;
+					auto& fn = tc["function"];
+					if ( fn.contains( "arguments" ) && fn["arguments"].is_string() ) {
+						const std::string a = fn["arguments"].get<std::string>();
+						if ( !a.empty() ) {
+							const std::string d = engine::loader::py_json_dumps( a );
+							if ( !d.empty() ) fn["arguments"] = d;
+						}
+					}
+				}
+			}
+		}
 	}
 	// tool_choice required / named: say so on the last user turn (not after a tool result, or the model would loop on it)
 	if ( !req.tools_json.empty() && ( req.require_tool || !req.force_tool.empty() ) && vars["messages"].is_array() && !vars["messages"].empty() &&

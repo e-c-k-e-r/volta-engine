@@ -1,7 +1,8 @@
 # Models
 
-One section per model type. The type is read from the checkpoint's `config.json` (`model_type`), never configured; anything else is a fatal
-error at start, and a MiniMax-H3 pipeline directory starts the video service instead ([VIDEO.md](VIDEO.md)). Every pipeline but Gemma 4's
+One section per model type. The type is read from the checkpoint's `config.json` (`model_type`), or for Mistral's own layout (`params.json`, no
+`config.json`) from its `params.json`, never configured; anything else is a fatal error at start, and a MiniMax-H3 pipeline directory starts the video
+service instead ([VIDEO.md](VIDEO.md)). Every pipeline but Gemma 4's
 implements one layout (its fine-tunes share it): before allocating anything it checks the config's sizes, layer kinds and constants against it and
 refuses another variant with each differing field named (`test_config_check`). Gemma 4 reads its layout from the config. Options are described in
 [CONFIG.md](CONFIG.md), weight formats, bit widths and perplexity in [QUANTIZATION.md](QUANTIZATION.md), speed in [PERFORMANCE.md](PERFORMANCE.md),
@@ -14,6 +15,7 @@ and the features shared by every model (prefix cache, expert tier, speculation, 
 | Qwen3.8-Flash-Next | `qwen4_exp` | EXL3, NVFP4, GGUF | 1, 2, 4 | MTP, DFlash2 | images, video | CUDA, CPU, Vulkan |
 | Gemma 4 31B, E4B | `gemma4` | EXL3, NVFP4, GGUF | 1, 2, 4 (E4B: 1, 2) | DFlash (31B), the assistant drafter (`tp` 1), suffix | images, video; audio (E4B) | CUDA, CPU, Vulkan |
 | DeepSeek-V4.1-Flash | `deepseek_v41` | EXL3, GGUF | 1, 2, 4 | DSpark, suffix | images | CUDA |
+| Mistral 5 Nano (NemoChonk) | `nemochonk` | the original (MXFP4 experts, BF16) | 1, 2, 4 | MTP | text | CUDA |
 
 * Speculators (`speculator`, with `--speculative` / `use_speculation`): `dflash` (the default: a DFlash2 or DFlash drafter in `draft_model_dir`), `mtp`
   (the checkpoint's own head, no draft model), `dspark` (DeepSeek's block drafter in `draft_model_dir`) and `suffix` (no model: the text that followed the
@@ -341,4 +343,30 @@ build/volta_server --model-dir <gemma-4-E4B-it-Q4_0> --speculative --set tp=1 --
 
 ```
 build/volta_server --config configs/deepseek_v41.json
+```
+
+## Mistral 5 Nano (`nemochonk`)
+
+* 72 sublayers in 40 blocks, each a mixer and at most one feed-forward (`hybrid_layer_pattern`): 32 Gated DeltaProduct mixers (24 heads, 128-wide
+  keys and 64-wide values, three delta-rule updates a token, the output gate before a per-head RMSNorm), 8 sparse MQA mixers (16 query heads over one
+  256-wide KV head, no positional encoding, each with a DSA indexer of 4 heads of 128 picking 2048 positions per row once a row sees more), 28 latent MoE
+  layers (512 experts, top 10, normalized sigmoid routing with a score-space bias, times 3.16, plus a shared expert; the routed experts compute in a
+  768-wide latent of the 3072-wide hidden and, as a shortcut, read the residual from before their block's mixer) and 4 dense FFNs. Every MLP is a
+  non-gated squared ReLU clamped with `16 tanh( x / 16 )`. The residual is three streams that each sublayer reads and writes with fixed learned
+  weights. Vocabulary 262144 (Tekken). CUDA only; `tp` 1, 2 or 4.
+* Weights: Mistral's release as it is (`mistralai/NemoChonk-Nano-95B-A7B-Preview`: `params.json`, `consolidated-*.safetensors`, `tekken.json`, no
+  `config.json`). The routed experts stay MXFP4 (e2m1 codes, an E8M0 scale per 32 values) and run in `FP4MoE`; every other weight is BF16, converted
+  to FP16 at load (the attention and FFN weights' MXFP8 training scales are not applied). 13.4 GiB a GPU at `tp` 4.
+* Caches: the K and V of the one KV head and the indexer's 128-wide key of every attention layer in FP16, a full copy on every rank (10 KB per token of a
+  slot); the Gated DeltaProduct state in FP32 (24 MiB a slot, split over the ranks). Prefix-cache snapshots hold the state and the KV and index-key
+  rows of their positions.
+* Speculation: `speculator=mtp`, the checkpoint's MTP head (its own sparse MQA block with an indexer and a latent MoE), chained on its own output.
+* Prompts: the chat template mistral_common generates for the v15 tokenizer, built in (the checkpoint ships none): `[MODEL_SETTINGS]` with the
+  reasoning effort (low, high, max; high by default), `[THINK]` reasoning, `[TOOL_CALLS]name[ARGS]{...}` tool calls.
+* Not implemented: the Flash model (`NemoChonk-Flash-422B-A24B`: its router bias on the logits, and its size needs a conversion), images (the
+  Pixtral tower), EXL3 and NVFP4 conversions.
+* Defaults: `max_seq` 32768, `max_slots` 2.
+
+```
+build/volta_server --model-dir /path/to/NemoChonk-Nano-95B-A7B-Preview --speculative --set speculator=mtp
 ```

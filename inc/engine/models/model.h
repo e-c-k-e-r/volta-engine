@@ -426,6 +426,8 @@ protected:
 bool is_known_model_type( const std::string& model_type );
 // The model_type the pipelines and tools key on (an alias such as qwen4_moe maps to its family's, qwen4_exp)
 std::string canonical_model_type( const std::string& model_type );
+// A checkpoint directory's model_type: its config.json's (canonical), "nemochonk" for Mistral's NemoChonk layout (params.json), "" otherwise
+std::string checkpoint_model_type( const std::string& dir );
 // The checkpoint's config.json against the layout of the model_type's pipeline (ModelPipeline::check_config), without a device
 bool check_model_config( const std::string& model_type, const char* model_dir, bool log = true );
 std::unique_ptr<ModelPipeline> create_model_pipeline( const std::string& model_type );

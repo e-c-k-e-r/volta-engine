@@ -23,7 +23,7 @@
 //     ends, at the others, and by depth into the span; how readily each ends its thinking on the same text
 //   test_ppl --model qwen4_exp --qbench qbench_prompts.md [--chunk C]   scores only the response tokens of each traced row (input as context), the
 //   quantity the checkpoint's model card reports as PPL
-// --model: qwen3_5 (the default), qwen4_exp, glm5_next, deepseek_v41 or gemma4 for that family's test checkpoint (tests/models.env), or a checkpoint directory.
+// --model: qwen3_5 (the default), qwen4_exp, glm5_next, deepseek_v41, gemma4 or nemochonk for that family's test checkpoint (tests/models.env), or a checkpoint directory.
 // The default text is the docs/ folder concatenated; ids never include special tokens (but Gemma 4's <bos> first).
 #include "engine/runtime/test_driver.h"
 #include "engine/loader/tokenizer.h"
@@ -107,8 +107,8 @@ int main( int argc, char** argv ) {
 		else if ( !std::strcmp( argv[i], "--stride" ) && i + 1 < argc ) stride = std::max( 1, std::atoi( argv[++i] ) );
 	}
 	const test::TestModel tm = test::model_arg( argc, argv, "qwen3_5" );
-	ENGINE_ASSERT( tm.is( "qwen3_5" ) || tm.is( "qwen4_exp" ) || tm.is( "glm5_next" ) || tm.is( "deepseek_v41" ) || tm.is( "gemma4" ),
-		"test_ppl: --model qwen3_5, qwen4_exp, glm5_next, deepseek_v41 or gemma4" );
+	ENGINE_ASSERT( tm.is( "qwen3_5" ) || tm.is( "qwen4_exp" ) || tm.is( "glm5_next" ) || tm.is( "deepseek_v41" ) || tm.is( "gemma4" ) || tm.is( "nemochonk" ),
+		"test_ppl: --model qwen3_5, qwen4_exp, glm5_next, deepseek_v41, gemma4 or nemochonk" );
 	const bool glm = tm.is( "glm5_next" ), flash = tm.is( "qwen4_exp" ), ds = tm.is( "deepseek_v41" );
 	const bool layered = glm || ds;   // a prefill window of chunks layer by layer, every row's logits kept up to glm_logit_rows
 	// --calibrate with ENGINE_CALIB_MTP set (Flash-Next): the MTP head runs after every forward on the same rows (hidden stack of position p with the token
@@ -1062,6 +1062,7 @@ int main( int argc, char** argv ) {
 	}
 	else if ( tm.is( "gemma4" ) ) ids.push_back( tok.get_special_token( "<bos>" ) );   // Gemma's text starts at its <bos>, without which it degrades
 	else if ( ds ) ids.push_back( tok.get_special_token( "<｜begin▁of▁sentence｜>" ) );   // DeepSeek's every sequence starts at its BOS
+	else if ( tm.is( "nemochonk" ) ) ids.push_back( tok.get_special_token( "<s>" ) );   // Mistral's sequences start at <s>
 	for ( size_t at = 0; at < text.size(); ) {
 		size_t end = std::min( text.size(), at + 4096 );
 		if ( end < text.size() ) {

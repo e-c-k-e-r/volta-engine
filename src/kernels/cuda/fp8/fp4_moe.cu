@@ -59,13 +59,14 @@ __global__ void fp4_dispatch_kernel( const int* __restrict__ topk, int routes, i
 
 // out[route][row] = expert row `row` . the route's FP16 input row (the token's row of x, or the route's own row of the activation) for the item's
 // routes and the tile's rows. GU: the tile's first 16 rows from the gate and the last 16 the same rows of the up projection, the epilogue writing
-// SiLU( gate ) * up to out16 [route][n]; else the down projection's FP32 partials scaled by the route's weight (part32), or FP16 rows (out16)
+// SiLU( gate ) * up to out16 [route][n]; else the down projection's FP32 partials scaled by the route's weight (part32), or FP16 rows (out16),
+// with relu2 the non-gated experts' activation relu( act_limit * tanh( v / act_limit ) )^2 of the FP16-rounded value
 template <bool GU, int RT>
 __global__ __launch_bounds__( kThreads, 4 )
 void fp4_tile_kernel( const uint8_t* const* __restrict__ codes, const uint8_t* const* __restrict__ scales, const uint8_t* const* __restrict__ codes_up,
 	const uint8_t* const* __restrict__ scales_up, const Item* __restrict__ items, const int* __restrict__ n_items, const int* __restrict__ sorted,
 	const half* __restrict__ in, bool per_token, int k, int n, const half* __restrict__ topw, int top_k, float* __restrict__ part32, half* __restrict__ out16,
-	float act_limit ) {
+	float act_limit, bool relu2 ) {
 	using namespace nvcuda;
 	if ( static_cast<int>( blockIdx.y ) >= *n_items ) return;
 	extern __shared__ __align__( 32 ) unsigned char fp4_smem[];
@@ -148,6 +149,11 @@ void fp4_tile_kernel( const uint8_t* const* __restrict__ codes, const uint8_t* c
 			out16[static_cast<size_t>( r ) * n + g] = __float2half_rn( gv / ( 1.0f + __expf( -gv ) ) * uv );
 		}
 		else if ( part32 != nullptr ) part32[static_cast<size_t>( r ) * n + g] = val * __half2float( topw[r] );
+		else if ( relu2 ) {
+			const float u = __half2float( __float2half_rn( val ) );
+			const float c = fmaxf( act_limit * tanhf( u / act_limit ), 0.0f );
+			out16[static_cast<size_t>( r ) * n + g] = __float2half_rn( c * c );
+		}
 		else out16[static_cast<size_t>( r ) * n + g] = __float2half_rn( val );
 	}
 }
@@ -159,22 +165,22 @@ constexpr size_t tile_smem( int rt ) {
 template <bool GU, int RT>
 void launch_tile( const uint8_t* const* codes, const uint8_t* const* scales, const uint8_t* const* codes_up, const uint8_t* const* scales_up, const Item* items,
 	const int* n_items, const int* sorted, int max_n, const half* in, bool per_token, int k, int n, const half* topw, int top_k, float* part32, half* out16,
-	float act_limit, cudaStream_t stream ) {
+	float act_limit, bool relu2, cudaStream_t stream ) {
 	constexpr int rows = GU ? kTileN / 2 : kTileN;
 	fp4_tile_kernel<GU, RT><<<dim3( ( n + rows - 1 ) / rows, max_n ), kThreads, tile_smem( RT ), stream>>>( codes, scales, codes_up, scales_up, items, n_items,
-		sorted, in, per_token, k, n, topw, top_k, part32, out16, act_limit );
+		sorted, in, per_token, k, n, topw, top_k, part32, out16, act_limit, relu2 );
 }
 
 void tile_proj( int rt, const uint8_t* const* codes, const uint8_t* const* scales, const uint8_t* const* codes_up, const uint8_t* const* scales_up,
 	const Item* items, const int* n_items, const int* sorted, int max_n, const half* in, bool per_token, int k, int n, const half* topw, int top_k,
-	float* part32, half* out16, float act_limit, cudaStream_t stream ) {
+	float* part32, half* out16, float act_limit, cudaStream_t stream, bool relu2 = false ) {
 	if ( codes_up != nullptr ) {
-		if ( rt > 16 ) launch_tile<true, 32>( codes, scales, codes_up, scales_up, items, n_items, sorted, max_n, in, per_token, k, n, topw, top_k, part32, out16, act_limit, stream );
-		else launch_tile<true, 16>( codes, scales, codes_up, scales_up, items, n_items, sorted, max_n, in, per_token, k, n, topw, top_k, part32, out16, act_limit, stream );
+		if ( rt > 16 ) launch_tile<true, 32>( codes, scales, codes_up, scales_up, items, n_items, sorted, max_n, in, per_token, k, n, topw, top_k, part32, out16, act_limit, false, stream );
+		else launch_tile<true, 16>( codes, scales, codes_up, scales_up, items, n_items, sorted, max_n, in, per_token, k, n, topw, top_k, part32, out16, act_limit, false, stream );
 	}
 	else {
-		if ( rt > 16 ) launch_tile<false, 32>( codes, scales, nullptr, nullptr, items, n_items, sorted, max_n, in, per_token, k, n, topw, top_k, part32, out16, act_limit, stream );
-		else launch_tile<false, 16>( codes, scales, nullptr, nullptr, items, n_items, sorted, max_n, in, per_token, k, n, topw, top_k, part32, out16, act_limit, stream );
+		if ( rt > 16 ) launch_tile<false, 32>( codes, scales, nullptr, nullptr, items, n_items, sorted, max_n, in, per_token, k, n, topw, top_k, part32, out16, act_limit, relu2, stream );
+		else launch_tile<false, 16>( codes, scales, nullptr, nullptr, items, n_items, sorted, max_n, in, per_token, k, n, topw, top_k, part32, out16, act_limit, relu2, stream );
 	}
 }
 
@@ -219,7 +225,12 @@ void FP4MoE::forward( const FP4ExpertTable& t, const half* x, int m, const int* 
 		const int* ti = topk_idx + static_cast<size_t>( r0 ) * top_k;
 		const half* tw = topk_w + static_cast<size_t>( r0 ) * top_k;
 		fp4_dispatch_kernel<<<1, 256, dispatch_smem( t.num_local ), stream>>>( ti, routes, t.min_expert, t.num_local, items, n_items, sorted, heat, rt );
-		tile_proj( rt, t.gate_c, t.gate_s, t.up_c, t.up_s, items, n_items, sorted, mi, x + static_cast<size_t>( r0 ) * t.hidden, true, t.hidden, t.inter, tw, top_k,
+		if ( t.gate_c == nullptr ) {
+			ENGINE_ASSERT( act_limit > 0.0f, "FP4MoE: non-gated experts take their activation's clamp as act_limit" );
+			tile_proj( rt, t.up_c, t.up_s, nullptr, nullptr, items, n_items, sorted, mi, x + static_cast<size_t>( r0 ) * t.hidden, true, t.hidden, t.inter, tw, top_k,
+				nullptr, a16, act_limit, stream, true );
+		}
+		else tile_proj( rt, t.gate_c, t.gate_s, t.up_c, t.up_s, items, n_items, sorted, mi, x + static_cast<size_t>( r0 ) * t.hidden, true, t.hidden, t.inter, tw, top_k,
 			nullptr, a16, act_limit, stream );
 		tile_proj( rt, t.down_c, t.down_s, nullptr, nullptr, items, n_items, sorted, mi, a16, false, t.inter, t.hidden, tw, top_k, part, nullptr, 0.0f, stream );
 		moe_combine_kernel<<<( rn * t.hidden + 255 ) / 256, 256, 0, stream>>>( part, ti, t.min_expert, t.num_local, out + static_cast<size_t>( r0 ) * t.hidden, rn, top_k,

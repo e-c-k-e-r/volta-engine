@@ -433,7 +433,8 @@ bool ServerConfig::resolve() {
 			}
 		}
 	}
-	{
+	if ( models::checkpoint_model_type( model_dir ) == "nemochonk" ) model_type = "nemochonk";   // Mistral's own layout: params.json, no config.json
+	else {
 		const std::string path = model_dir + "/config.json";
 		FILE* f = std::fopen( path.c_str(), "rb" );
 		if ( !f ) {
@@ -453,7 +454,7 @@ bool ServerConfig::resolve() {
 		model_type = models::canonical_model_type( j["model_type"].get<std::string>() );
 	}
 	if ( !models::is_known_model_type( model_type ) ) {
-		LOG_ERROR( "FATAL: unsupported model_type '%s' (supported: qwen3_5, glm5_next, qwen4_exp, qwen4_moe, deepseek_v41, gemma4)\n", model_type.c_str() );
+		LOG_ERROR( "FATAL: unsupported model_type '%s' (supported: qwen3_5, glm5_next, qwen4_exp, qwen4_moe, deepseek_v41, gemma4, nemochonk)\n", model_type.c_str() );
 		return false;
 	}
 	// Sampling defaults: explicit config wins, then the checkpoint's generation_config.json

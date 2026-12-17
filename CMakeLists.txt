@@ -169,6 +169,7 @@ set(ENGINE_HOST_SOURCES
 	src/models/glm5_next.cpp
 	src/models/qwen4_exp.cpp
 	src/models/deepseek_v41.cpp
+	src/models/nemochonk.cpp
 	src/models/gemma4.cpp
 	src/models/gemma4_vision.cpp
 	src/models/gemma4_audio.cpp
@@ -290,6 +291,7 @@ set(ENGINE_DEVICE_SOURCES
 	src/backend/cuda/modules/sparse_head.cu
 	src/backend/cuda/modules/qsa.cu
 	src/backend/cuda/modules/dsv4.cu
+	src/backend/cuda/modules/nemochonk.cu
 	src/backend/cuda/modules/loop.cu
 	src/backend/cuda/modules/embedding.cu
 	src/backend/cuda/modules/logit_rows.cu
@@ -949,6 +951,10 @@ set_target_properties(test_coherence PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJ
 add_executable(test_dsv41 tests/4_coherence/test_dsv41.cpp)
 target_link_libraries(test_dsv41 PRIVATE engine_kernels)
 set_target_properties(test_dsv41 PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
+
+add_executable(test_nemochonk tests/4_coherence/test_nemochonk.cpp)
+target_link_libraries(test_nemochonk PRIVATE engine_kernels)
+set_target_properties(test_nemochonk PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
 
 
 add_executable(test_sampling_gpu tests/4_coherence/test_sampling_gpu.cpp)

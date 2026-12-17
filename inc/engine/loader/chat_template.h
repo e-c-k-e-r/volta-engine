@@ -23,7 +23,8 @@ enum class ModelFamily {
 	QWEN,
 	GLM,
 	DEEPSEEK,  // DeepSeek-V4.1: no chat template; the built-in port of its encoding.py renders (deepseek_encoding.h)
-	GEMMA      // Gemma 4: <|turn> / <turn|> turns, a <|channel>thought block, <|tool_call>call:name{...}<tool_call|> calls
+	GEMMA,     // Gemma 4: <|turn> / <turn|> turns, a <|channel>thought block, <|tool_call>call:name{...}<tool_call|> calls
+	MISTRAL    // NemoChonk (Mistral's v15 Tekken format): [SYSTEM_PROMPT], [MODEL_SETTINGS] and [INST] turns, [THINK] blocks, [TOOL_CALLS]name[ARGS]{...}
 };
 
 class ChatTemplate {

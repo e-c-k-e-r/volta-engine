@@ -1,4 +1,4 @@
-// Every given checkpoint's config.json passes its model's layout check (ModelPipeline::check_config: the layout the pipeline implements, or
+// Every given checkpoint's config.json (NemoChonk: params.json) passes its model's layout check (ModelPipeline::check_config: the layout the pipeline implements, or
 // Gemma 4's read layout), and copies of it with one field changed fail it: another layer count, and for the fixed-layout families another
 // hidden size and a list of layer kinds that differs (Gemma 4, which reads those: a MoE block, attention biases, another activation). Host
 // only, no device.
@@ -40,6 +40,35 @@ int main( int argc, char** argv ) {
 	int fails = 0;
 	for ( int a = 1; a < argc; ++a ) {
 		const std::string dir = argv[a];
+		if ( models::checkpoint_model_type( dir ) == "nemochonk" ) {
+			// Mistral's layout: params.json, whose copies with a layout the pipeline does not implement must fail
+			const nlohmann::json p = read_json( dir + "/params.json" );
+			const bool own = models::check_model_config( "nemochonk", dir.c_str(), true );
+			const std::vector<std::pair<std::string, std::function<void( nlohmann::json& )>>> muts = {
+				{ "n_kv_heads 2", []( nlohmann::json& t ) { t["n_kv_heads"] = 2; } },
+				{ "ffn_type swiglu", []( nlohmann::json& t ) { t["ffn_type"] = "swiglu"; } },
+				{ "a rotated indexer", []( nlohmann::json& t ) { t["dsa"]["rope_head_dim"] = 64; } },
+				{ "an FFN first", []( nlohmann::json& t ) { t["hybrid_layer_pattern"] = "E" + t["hybrid_layer_pattern"].get<std::string>(); } },
+			};
+			int caught = 0;
+			for ( const auto& [what, mutate] : muts ) {
+				nlohmann::json m = p;
+				mutate( m );
+				{
+					std::ofstream o( scratch + "/params.json" );
+					o << m.dump();
+				}
+				const bool passed = models::check_model_config( "nemochonk", scratch.c_str(), false );
+				if ( passed ) std::printf( "  %s: the copy with %s passed the check\n", dir.c_str(), what.c_str() );
+				caught += !passed;
+			}
+			std::filesystem::remove( scratch + "/params.json" );
+			const bool ok = own && caught == static_cast<int>( muts.size() );
+			std::printf( "[%s] %s (nemochonk): its params.json %s, %d of %zu changed copies refused\n", ok ? "PASS" : "FAIL", dir.c_str(), own ? "passes" : "FAILS", caught,
+				muts.size() );
+			fails += !ok;
+			continue;
+		}
 		const nlohmann::json cfg = read_json( dir + "/config.json" );
 		if ( cfg.is_discarded() || !cfg.is_object() || !cfg.contains( "model_type" ) || !cfg["model_type"].is_string() ) {
 			std::printf( "[FAIL] %s: no config.json with a model_type\n", dir.c_str() );

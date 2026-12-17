@@ -5,12 +5,16 @@
 #include "engine/models/glm5_next.h"
 #include "engine/models/qwen4_exp.h"
 #include "engine/models/deepseek_v41.h"
+#include "engine/models/nemochonk.h"
 #include "engine/loader/safetensors.h"
 #include "engine/modules/moe.h"
 #include "engine/runtime/options.h"
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <nlohmann/json.hpp>
 
 namespace engine::models {
 
@@ -100,6 +104,17 @@ std::string canonical_model_type( const std::string& model_type ) {
 	return model_type == "qwen4_moe" ? "qwen4_exp" : model_type;
 }
 
+std::string checkpoint_model_type( const std::string& dir ) {
+	std::ifstream in( dir + "/config.json" );
+	if ( in ) {
+		std::stringstream ss;
+		ss << in.rdbuf();
+		const auto j = nlohmann::json::parse( ss.str(), nullptr, false );
+		if ( !j.is_discarded() && j.is_object() && j.contains( "model_type" ) && j["model_type"].is_string() ) return canonical_model_type( j["model_type"].get<std::string>() );
+	}
+	return is_nemochonk_checkpoint( dir ) ? "nemochonk" : "";
+}
+
 std::unique_ptr<ModelPipeline> create_model_pipeline( const std::string& type ) {
 	const std::string model_type = canonical_model_type( type );
 	if ( model_type == "qwen3_5" ) {
@@ -116,6 +131,9 @@ std::unique_ptr<ModelPipeline> create_model_pipeline( const std::string& type ) 
 	}
 	if ( model_type == "gemma4" ) {
 		return std::make_unique<Gemma4Pipeline>();
+	}
+	if ( model_type == "nemochonk" ) {
+		return std::make_unique<NemoChonkPipeline>();
 	}
 	return nullptr;
 }
@@ -137,7 +155,8 @@ size_t device_stack_bytes( const std::string& model_type, const std::string& mod
 
 bool is_known_model_type( const std::string& type ) {
 	const std::string model_type = canonical_model_type( type );
-	return model_type == "qwen3_5" || model_type == "glm5_next" || model_type == "qwen4_exp" || model_type == "deepseek_v41" || model_type == "gemma4";
+	return model_type == "qwen3_5" || model_type == "glm5_next" || model_type == "qwen4_exp" || model_type == "deepseek_v41" || model_type == "gemma4" ||
+		model_type == "nemochonk";
 }
 
 bool check_model_config( const std::string& model_type, const char* model_dir, bool log ) {

@@ -1,7 +1,7 @@
 # Architecture
 
 Volta Engine is a from-scratch inference engine for tensor-parallel decoding on 4x Tesla V100 (SM70), with ROCm, CPU and Vulkan backends. Models:
-Qwen3.8-27B (`qwen3_5`), GLM-5.3-Flash (`glm5_next`), Qwen3.8-Flash-Next (`qwen4_exp`), DeepSeek-V4.1-Flash (`deepseek_v41`) and Gemma 4 31B and
+Qwen3.8-27B (`qwen3_5`), GLM-5.3-Flash (`glm5_next`), Qwen3.8-Flash-Next (`qwen4_exp`), DeepSeek-V4.1-Flash (`deepseek_v41`), Mistral 5 Nano (`nemochonk`) and Gemma 4 31B and
 E4B (`gemma4`), with EXL3, NVFP4 or GGUF weights and speculative decoding ([MODELS.md](MODELS.md), [FEATURES.md](FEATURES.md)). The same server also runs
 MiniMax-H3 video + audio generation, which is a separate path (`src/video/`, [VIDEO.md](VIDEO.md)) that does not use the language-model runtime. See
 [GETTING_STARTED.md](GETTING_STARTED.md) to build and run, [CONFIG.md](CONFIG.md) for options.
@@ -14,8 +14,8 @@ server      src/server          HTTP (epoll), OpenAI and Anthropic protocols, re
 runtime     src/runtime         ModelCluster (ranks, arenas, streams, NVLink mesh), Generator (scheduler thread, slots, stop strings, speculation),
                                 PrefixCache, the speculators (DFlash2Runner, MtpRunner, DSparkRunner, SuffixRunner) and SpecController, KV pools,
                                 CPU experts, loop detection, Options
-models      src/models          Qwen3_5Pipeline, Glm5NextPipeline, Qwen4ExpPipeline, DeepseekV41Pipeline, Gemma4Pipeline: one pipeline instance per
-                                rank; their vision towers (device and host CPU forms); loaders; forward bodies
+models      src/models          Qwen3_5Pipeline, Glm5NextPipeline, Qwen4ExpPipeline, DeepseekV41Pipeline, Gemma4Pipeline, NemoChonkPipeline: one
+                                pipeline instance per rank; their vision towers (device and host CPU forms); loaders; forward bodies
 modules     inc/engine/modules  the module API (Linear, Attention, MoE, GDN, MLA, DSA, DSV4, mHC, norms, ...), backend neutral
 backend     src/backend/{cuda,cpu,vulkan}  per-backend implementation of the module API and of inc/engine/backend/runtime.h
             src/backend/rocm    compat.h and the CUDA header stand-ins that build the CUDA backend as HIP
