@@ -626,6 +626,64 @@ int main() {
 		std::printf( "    -> fused normed add PASS on all ranks.\n" );
 	}
 
+	// Test 6: row-owned prefill (reduce_scatter_rows, then all_gather_rows; hidden 2048): every row on every rank is the fp32 sum of the ranks' partials in
+	// rank order rounded to fp16, bit for bit, whichever rank owns it: two ownership splits of the same rows, on the span kernel (200 rows) and the
+	// streaming one (1536)
+	{
+		std::printf( "[*] Test 6: row reduce-scatter + all-gather in rank order, independent of the row's owner (hidden 2048)...\n" );
+		const int H = 2048;
+		for ( const int rows6 : { 200, 1536 } ) {
+			const size_t n6 = static_cast<size_t>( rows6 ) * H;
+			std::vector<half> h_p[ENGINE_NUM_GPUS];
+			std::mt19937 rng( 1234 + rows6 );
+			std::normal_distribution<float> nd( 0.0f, 3.0f );
+			for ( int d = 0; d < R; ++d ) {
+				h_p[d].resize( n6 );
+				for ( size_t i = 0; i < n6; ++i ) h_p[d][i] = float_to_half( nd( rng ) );
+			}
+			// Random partials sum to the same fp16 in any order but for one value in millions; cancellation is where the order shows: 1024, 2^-14,
+			// -1024 and 0 over the ranks (rotated by column) give 2^-14 or 0 depending on the rank the sum starts at. Every third row, 64 columns
+			if ( R == 4 ) {
+				const float vals[4] = { 1024.0f, std::ldexp( 1.0f, -14 ), -1024.0f, 0.0f };
+				for ( int r = 0; r < rows6; r += 3 )
+					for ( int c = 0; c < 64; ++c )
+						for ( int k = 0; k < 4; ++k ) h_p[( k + c ) % 4][static_cast<size_t>( r ) * H + c] = float_to_half( vals[k] );
+			}
+			std::vector<half> ref( n6 );
+			for ( size_t i = 0; i < n6; ++i ) {
+				float sum = half_to_float( h_p[0][i] );
+				for ( int d = 1; d < R; ++d ) sum += half_to_float( h_p[d][i] );
+				ref[i] = float_to_half( sum );
+			}
+			const int per0 = ( rows6 + R - 1 ) / R;
+			for ( const int per : { per0, per0 + 13 } ) {
+				std::vector<std::vector<half>> got( R, std::vector<half>( n6 ) );
+				std::thread workers[ENGINE_NUM_GPUS];
+				for ( int d = 0; d < R; ++d ) {
+					workers[d] = std::thread( [&, d]() {
+						CUDA_CHECK( cudaSetDevice( d ) );
+						void* buf = nullptr;
+						CUDA_CHECK( cudaMalloc( &buf, n6 * sizeof( half ) ) );
+						CUDA_CHECK( cudaMemcpy( buf, h_p[d].data(), n6 * sizeof( half ), cudaMemcpyHostToDevice ) );
+						pod::TensorView tx = pod::make_tensor_2d( buf, pod::DType::FP16, rows6, H );
+						rings[d].reduce_scatter_rows( tx, per, streams[d] );
+						rings[d].all_gather_rows( buf, static_cast<size_t>( H ) * sizeof( half ), rows6, per, streams[d] );
+						CUDA_CHECK( cudaStreamSynchronize( streams[d] ) );
+						CUDA_CHECK( cudaMemcpy( got[d].data(), buf, n6 * sizeof( half ), cudaMemcpyDeviceToHost ) );
+						CUDA_CHECK( cudaFree( buf ) );
+					} );
+				}
+				for ( int d = 0; d < R; ++d ) workers[d].join();
+				size_t bad = 0;
+				for ( int d = 0; d < R; ++d )
+					for ( size_t i = 0; i < n6; ++i ) bad += std::memcmp( &got[d][i], &ref[i], sizeof( half ) ) != 0;
+				std::printf( "    rows %d, %d a rank: %zu of %zu values differ from the rank-order sum\n", rows6, per, bad, n6 * R ); std::fflush( stdout );
+				ENGINE_ASSERT( bad == 0, "Row reduce-scatter differs from the rank-order sum" );
+			}
+		}
+		std::printf( "    -> row reduce-scatter PASS on all ranks.\n" );
+	}
+
 	engine::comm::destroy_4gpu_mesh( staging_ptrs, flag_ptrs );
 	for ( int d = 0; d < R; ++d ) {
 		CUDA_CHECK( cudaSetDevice( d ) );

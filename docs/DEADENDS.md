@@ -37,6 +37,12 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
 * **FastMTP-style MTP head retraining on Flash-Next.** It fixes heads whose accuracy decays when reused for later steps. Measured over 5,906
   rounds of Claude Code agent tasks (`/api/stats` `steps`): conditional acceptance 0.825, 0.831, 0.847, 0.857, 0.884, 0.867, 0.875 for
   steps 1-7. No decay to recover; step 1 is the limit.
+* **Flash-Next's MTP head with its hidden input normalized over the whole stream stack** (the form of the vLLM implementations, 1Cat-vLLM
+  and exllamav3: one RMS over the hc x hidden row of `pre_fc_norm_hidden`, against ours per stream, from llama.cpp's graph). bench_accept
+  --mtp, 8 prompts of 256 greedy tokens (the same text with either form): Flash-Next 3.82 -> 3.48 tokens a round with thinking, 5.44 -> 4.76
+  without; Qwen4-35B-A3B 2.44 -> 2.50 and 2.59 -> 2.74. The stream stack the head reads, the embedding branch's broadcast add and the
+  streams' initial copies match the reference, and both checkpoints store the norm as (1 + w). Each model keeps its better form
+  (`Qwen4ExpConfig::mtp_stream_norm`, from the checkpoint's model_type).
 * **Longer blocks.** About 28% of agent rounds on the 27B accept all 7 drafts, but a longer block needs a drafter trained for it, and it
   only extends rounds that already succeed.
 * **`spec_suffix` on Flash-Next DFlash2.** 166.1 / 160.9 tok/s at 8 / 4 against 165.1 off.
@@ -284,6 +290,13 @@ from the hardware of the time (4x V100, power caps as noted); relative results a
   436 / 417 / 209, `spec_depth` 0.25 420 / 389 / 205. The verify's row cost is too flat for shorter blocks to pay.
 
 ## Prefill and multi-GPU balance
+
+* **Rank-order sums in the row-owned prefill reduce-scatter as the cure for split-prefill drift** (1Cat-vLLM #1877's fix; ours summed from
+  the row's owner). The partials are FP16 summed in FP32 and rounded to FP16, so four of them give the same FP16 in any order except under
+  cancellation (a 2^-14 beside +-1024): test_all_reduce's random rows match bit for bit with either order. test_prefix_restore on Flash-Next,
+  split prefill against cold, max |dlogit|: 0.25 at a chunk-aligned cut and 0.44 at an unaligned one with either order; with prefill_window 1
+  the aligned cut is 0 and the unaligned one 0.33. The window (its boundaries move with the cut) and the rows a chunk holds move the bits, not
+  the order. The rank order stays (it costs nothing).
 
 * **Rotating Flash-Next's shared expert over the ranks in prefill:** rank imbalance halved, prefill +0.4% (within noise). A layer's
   all-reduce waits for the slowest rank of that layer. With the row-owned gated residual, every rank running the shared expert for its own

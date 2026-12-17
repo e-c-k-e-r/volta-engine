@@ -381,8 +381,9 @@ void all_reduce_ring_kernel(
 // (stage, row, q) of rank p only by rank q here (the pull kernels raise their own rank's word in their own array). A rank waits in a call for
 // every peer that sends it rows; one without rows of its own in a span waits for none in that reduce-scatter call while every peer waits for
 // it, so no rank runs the four calls ahead that would rewrite a stage still being read (as for the ring kernels).
-// reduce_scatter_rows: a rank's own rows of x become the sums over the ranks, its own row first, then the peers in rank order from it (the ring
-// kernel's order); all_gather_rows: every rank receives the owners' rows of buf (row_bytes each)
+// reduce_scatter_rows: a rank's own rows of x become the sums over the ranks in rank order (rank 0's partial first, whichever rank owns the row, so
+// a row's bits do not depend on its owner: not on where the chunk, window or a cache resume point puts it); all_gather_rows: every rank receives
+// the owners' rows of buf (row_bytes each)
 // A call covers span s of the rows: sub rows of every owner's range (owner q's rows [q * per + s * sub, ... + sub)), so every rank sends and
 // receives the same amount in each call; slot rows and flags go by position b in the span (owner b / sub). A block takes a few positions
 // (bench_all_reduce BENCH_AR=rs / ag at 512 rows: 2 for the reduce-scatter, 4 for the all-gather): it pushes the rows other ranks own first,
@@ -444,17 +445,14 @@ void reduce_scatter_rows_kernel( int rank, const void* __restrict__ p0, const vo
 			const int row = ar_span_row( b, s, sub, per, rows, &owner );
 			if ( row < 0 || owner != rank ) continue;
 			uint4* row_x = reinterpret_cast<uint4*>( x + static_cast<size_t>( row ) * hidden_size );
-			const uint4* r_ptrs[NR];
-			r_ptrs[0] = row_x;
+			const uint4* r_ptrs[NR];   // [q]: rank q's partial
 			#pragma unroll
-			for ( int offset = 1; offset < NR; ++offset ) {
-				const int p = ( rank + offset ) % NR;
-				r_ptrs[offset] = reinterpret_cast<const uint4*>( static_cast<const uint8_t*>( peer_slots[rank] ) + ( (size_t) stage * 4 + p ) * IPC_SLOT_BYTES ) + b * n4;
-			}
+			for ( int q = 0; q < NR; ++q )
+				r_ptrs[q] = q == rank ? row_x : reinterpret_cast<const uint4*>( static_cast<const uint8_t*>( peer_slots[rank] ) + ( (size_t) stage * 4 + q ) * IPC_SLOT_BYTES ) + b * n4;
 			for ( size_t i = threadIdx.x; i < n4; i += blockDim.x ) {
 				__half hp[NR][8], h_sum[8];
 				#pragma unroll
-				for ( int r = 0; r < NR; ++r ) *reinterpret_cast<uint4*>( hp[r] ) = r == 0 ? r_ptrs[0][i] : __ldcv( r_ptrs[r] + i );
+				for ( int r = 0; r < NR; ++r ) *reinterpret_cast<uint4*>( hp[r] ) = r == rank ? r_ptrs[r][i] : __ldcv( r_ptrs[r] + i );
 				#pragma unroll
 				for ( int k = 0; k < 8; ++k ) {
 					float sum = __half2float( hp[0][k] );
@@ -534,8 +532,8 @@ void all_gather_rows_kernel( int rank, const void* __restrict__ p0, const void* 
 
 // Streaming reduce-scatter, for a window whose share per owner fits one staging slot: a push kernel streams every outgoing row to all peers at
 // once (stores to one peer at a time fill one link pair; to the three in turn, all of them), each block fencing once and raising its flag (stage,
-// block, sender) on every peer at its end; a finishing kernel waits for every peer's push blocks and sums the rank's own rows (its own row first,
-// then the peers in rank order from it, as the span kernel). The push kernel takes the call's sequence number and leaves it unretired, the
+// block, sender) on every peer at its end; a finishing kernel waits for every peer's push blocks and sums the rank's own rows (in rank order, as
+// the span kernel). The push kernel takes the call's sequence number and leaves it unretired, the
 // finishing kernel (next in the stream) takes the same one and retires it.
 #define AR_STREAM_BLOCKS 160
 
@@ -601,17 +599,14 @@ void rs_finish_kernel( int rank, const void* __restrict__ p0, const void* __rest
 	ar_stream_wait<NR>( flags, rank, stage, seq, push_blocks );
 	const size_t n4 = static_cast<size_t>( hidden_size ) / 8, total = static_cast<size_t>( ar_owner_rows( rank, per, rows ) ) * n4;
 	uint4* row_x = reinterpret_cast<uint4*>( x + static_cast<size_t>( rank ) * per * hidden_size );
-	const uint4* r_ptrs[NR];
-	r_ptrs[0] = row_x;
+	const uint4* r_ptrs[NR];   // [q]: rank q's partial
 	#pragma unroll
-	for ( int offset = 1; offset < NR; ++offset ) {
-		const int p = ( rank + offset ) % NR;
-		r_ptrs[offset] = reinterpret_cast<const uint4*>( static_cast<const uint8_t*>( peer_slots[rank] ) + ( (size_t) stage * 4 + p ) * IPC_SLOT_BYTES );
-	}
+	for ( int q = 0; q < NR; ++q )
+		r_ptrs[q] = q == rank ? row_x : reinterpret_cast<const uint4*>( static_cast<const uint8_t*>( peer_slots[rank] ) + ( (size_t) stage * 4 + q ) * IPC_SLOT_BYTES );
 	for ( size_t i = static_cast<size_t>( blockIdx.x ) * blockDim.x + threadIdx.x; i < total; i += static_cast<size_t>( gridDim.x ) * blockDim.x ) {
 		__half hp[NR][8], h_sum[8];
 		#pragma unroll
-		for ( int r = 0; r < NR; ++r ) *reinterpret_cast<uint4*>( hp[r] ) = r == 0 ? r_ptrs[0][i] : __ldcv( r_ptrs[r] + i );
+		for ( int r = 0; r < NR; ++r ) *reinterpret_cast<uint4*>( hp[r] ) = r == rank ? r_ptrs[r][i] : __ldcv( r_ptrs[r] + i );
 		#pragma unroll
 		for ( int k = 0; k < 8; ++k ) {
 			float sum = __half2float( hp[0][k] );
