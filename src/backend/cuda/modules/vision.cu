@@ -286,55 +286,85 @@ __global__ void attention_kernel( const half* __restrict__ q, const half* __rest
 }
 
 
-// Tensor-core flash attention (WMMA 16x16x16, FP32 accumulate) for head_dim <= 80: 4 warps share 64-key K / V tiles, each warp owns 16
-// queries. The head dimension is padded to 80 with zeros in shared memory. Softmax statistics live per row in registers (a lane pair
-// per row); the running output stays in shared memory so the rescale by the new row maximum is plain element-wise work.
+// Tensor-core flash attention (WMMA 16x16x16, FP32 accumulate): 4 warps share 64-key K / V tiles, each warp owns 16 queries. DIM 80: head_dim
+// <= 80, padded with zeros in shared memory. DIM 128 (QREG, head_dim exactly 128): the warp's Q fragments stay in registers, loaded once from
+// global memory, and the tiles load 8 halves a thread, so the shared memory fits the 96 KB opt-in. Softmax statistics live per row in registers
+// (a lane pair per row); the running output stays in shared memory so the rescale by the new row maximum is plain element-wise work.
 constexpr int kTcWarps = 4;
 constexpr int kTcQ = kTcWarps * 16;
 constexpr int kTcKeys = 64;
 constexpr int kTcDim = 80;
 constexpr int kTcSLd = kTcKeys + 4;
 
-constexpr size_t kTcSmemBytes = ( 3 * kTcQ * kTcDim ) * sizeof( half ) + kTcWarps * ( 16 * kTcSLd * sizeof( float ) + 16 * kTcKeys * sizeof( half ) + 16 * kTcDim * sizeof( float ) );
+template <int DIM, bool QREG>
+constexpr size_t tc_smem_bytes() {
+	return ( ( QREG ? 0 : kTcQ * DIM ) + 2 * kTcKeys * DIM ) * sizeof( half ) +
+		kTcWarps * ( 16 * kTcSLd * sizeof( float ) + 16 * kTcKeys * sizeof( half ) + 16 * DIM * sizeof( float ) );
+}
+constexpr size_t kTcSmemBytes = tc_smem_bytes<kTcDim, false>();
 
+template <int DIM, bool QREG>
 __global__ void __launch_bounds__( kTcWarps * 32 ) attention_tc_kernel( const half* __restrict__ q, const half* __restrict__ k, const half* __restrict__ v,
 	half* __restrict__ out, int m, int heads, int head_dim, float scale ) {
 	using namespace nvcuda;
 	extern __shared__ __align__( 128 ) unsigned char smem_raw[];
 	half* Qs = reinterpret_cast<half*>( smem_raw );
-	half* Ks = Qs + kTcQ * kTcDim;
-	half* Vs = Ks + kTcKeys * kTcDim;
-	float* Sall = reinterpret_cast<float*>( Vs + kTcKeys * kTcDim );
+	half* Ks = Qs + ( QREG ? 0 : kTcQ * DIM );
+	half* Vs = Ks + kTcKeys * DIM;
+	float* Sall = reinterpret_cast<float*>( Vs + kTcKeys * DIM );
 	const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
 	float* Ss = Sall + warp * 16 * kTcSLd;
 	half* Ps = reinterpret_cast<half*>( Sall + kTcWarps * 16 * kTcSLd ) + warp * 16 * kTcKeys;
-	float* Os = reinterpret_cast<float*>( reinterpret_cast<half*>( Sall + kTcWarps * 16 * kTcSLd ) + kTcWarps * 16 * kTcKeys ) + warp * 16 * kTcDim;
+	float* Os = reinterpret_cast<float*>( reinterpret_cast<half*>( Sall + kTcWarps * 16 * kTcSLd ) + kTcWarps * 16 * kTcKeys ) + warp * 16 * DIM;
 	const int head = blockIdx.y;
 	const int width = heads * head_dim;
 	const int q_base = blockIdx.x * kTcQ;
 
-	for ( int idx = threadIdx.x; idx < kTcQ * kTcDim; idx += blockDim.x ) {
-		const int r = idx / kTcDim, d = idx % kTcDim;
-		half val = __float2half( 0.0f );
-		if ( q_base + r < m && d < head_dim ) val = q[static_cast<size_t>( q_base + r ) * width + head * head_dim + d];
-		Qs[idx] = val;
+	// QREG: rows past m read whatever the buffer holds there (their outputs are not written; each row's softmax is its own)
+	wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> qa[QREG ? DIM / 16 : 1];
+	if constexpr ( QREG ) {
+		#pragma unroll
+		for ( int kk = 0; kk < DIM / 16; ++kk ) wmma::load_matrix_sync( qa[kk], q + static_cast<size_t>( q_base + warp * 16 ) * width + head * DIM + kk * 16, width );
 	}
-	for ( int idx = lane; idx < 16 * kTcDim; idx += 32 ) Os[idx] = 0.0f;
+	else {
+		for ( int idx = threadIdx.x; idx < kTcQ * DIM; idx += blockDim.x ) {
+			const int r = idx / DIM, d = idx % DIM;
+			half val = __float2half( 0.0f );
+			if ( q_base + r < m && d < head_dim ) val = q[static_cast<size_t>( q_base + r ) * width + head * head_dim + d];
+			Qs[idx] = val;
+		}
+	}
+	for ( int idx = lane; idx < 16 * DIM; idx += 32 ) Os[idx] = 0.0f;
 	float run_max = -INFINITY, run_sum = 0.0f;
 	const int row = lane >> 1, col0 = ( lane & 1 ) * 32;
 
 	for ( int t0 = 0; t0 < m; t0 += kTcKeys ) {
 		__syncthreads();
-		for ( int idx = threadIdx.x; idx < kTcKeys * kTcDim; idx += blockDim.x ) {
-			const int r = idx / kTcDim, d = idx % kTcDim;
-			half kv = __float2half( 0.0f ), vv = __float2half( 0.0f );
-			if ( t0 + r < m && d < head_dim ) {
-				const size_t src = static_cast<size_t>( t0 + r ) * width + head * head_dim + d;
-				kv = k[src];
-				vv = v[src];
+		if constexpr ( QREG ) {
+			for ( int idx = threadIdx.x; idx < kTcKeys * ( DIM / 8 ); idx += blockDim.x ) {
+				const int r = idx / ( DIM / 8 ), c = idx % ( DIM / 8 );
+				uint4 kv = make_uint4( 0u, 0u, 0u, 0u ), vv = kv;
+				if ( t0 + r < m ) {
+					const size_t src = static_cast<size_t>( t0 + r ) * width + head * DIM + c * 8;
+					kv = *reinterpret_cast<const uint4*>( k + src );
+					vv = *reinterpret_cast<const uint4*>( v + src );
+				}
+				*reinterpret_cast<uint4*>( Ks + r * DIM + c * 8 ) = kv;
+				*reinterpret_cast<uint4*>( Vs + r * DIM + c * 8 ) = vv;
 			}
-			Ks[idx] = kv;
-			Vs[idx] = vv;
+		}
+		else {
+			for ( int idx = threadIdx.x; idx < kTcKeys * DIM; idx += blockDim.x ) {
+				const int r = idx / DIM, d = idx % DIM;
+				half kv = __float2half( 0.0f ), vv = __float2half( 0.0f );
+				if ( t0 + r < m && d < head_dim ) {
+					const size_t src = static_cast<size_t>( t0 + r ) * width + head * head_dim + d;
+					kv = k[src];
+					vv = v[src];
+				}
+				Ks[idx] = kv;
+				Vs[idx] = vv;
+			}
 		}
 		__syncthreads();
 
@@ -343,12 +373,15 @@ __global__ void __launch_bounds__( kTcWarps * 32 ) attention_tc_kernel( const ha
 			wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
 			wmma::fill_fragment( acc, 0.0f );
 			#pragma unroll
-			for ( int kk = 0; kk < kTcDim / 16; ++kk ) {
-				wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a;
+			for ( int kk = 0; kk < DIM / 16; ++kk ) {
 				wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> b;
-				wmma::load_matrix_sync( a, Qs + warp * 16 * kTcDim + kk * 16, kTcDim );
-				wmma::load_matrix_sync( b, Ks + n * 16 * kTcDim + kk * 16, kTcDim );
-				wmma::mma_sync( acc, a, b, acc );
+				wmma::load_matrix_sync( b, Ks + n * 16 * DIM + kk * 16, DIM );
+				if constexpr ( QREG ) wmma::mma_sync( acc, qa[kk], b, acc );
+				else {
+					wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a;
+					wmma::load_matrix_sync( a, Qs + warp * 16 * DIM + kk * 16, DIM );
+					wmma::mma_sync( acc, a, b, acc );
+				}
 			}
 			wmma::store_matrix_sync( Ss + n * 16, acc, kTcSLd, wmma::mem_row_major );
 		}
@@ -375,24 +408,24 @@ __global__ void __launch_bounds__( kTcWarps * 32 ) attention_tc_kernel( const ha
 		psum += __shfl_xor_sync( 0xffffffff, psum, 1 );
 		run_sum = run_sum * corr + psum;
 		run_max = new_max;
-		// Rescale the running output rows (lane pair per row, 40 dims each)
+		// Rescale the running output rows (lane pair per row)
 		#pragma unroll
-		for ( int d = ( lane & 1 ); d < kTcDim; d += 2 ) Os[row * kTcDim + d] *= corr;
+		for ( int d = ( lane & 1 ); d < DIM; d += 2 ) Os[row * DIM + d] *= corr;
 		__syncwarp();
 
 		#pragma unroll
-		for ( int n = 0; n < kTcDim / 16; ++n ) {
+		for ( int n = 0; n < DIM / 16; ++n ) {
 			wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
-			wmma::load_matrix_sync( acc, Os + n * 16, kTcDim, wmma::mem_row_major );
+			wmma::load_matrix_sync( acc, Os + n * 16, DIM, wmma::mem_row_major );
 			#pragma unroll
 			for ( int kk = 0; kk < kTcKeys / 16; ++kk ) {
 				wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a;
 				wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> b;
 				wmma::load_matrix_sync( a, Ps + kk * 16, kTcKeys );
-				wmma::load_matrix_sync( b, Vs + kk * 16 * kTcDim + n * 16, kTcDim );
+				wmma::load_matrix_sync( b, Vs + kk * 16 * DIM + n * 16, DIM );
 				wmma::mma_sync( acc, a, b, acc );
 			}
-			wmma::store_matrix_sync( Os + n * 16, acc, kTcDim, wmma::mem_row_major );
+			wmma::store_matrix_sync( Os + n * 16, acc, DIM, wmma::mem_row_major );
 		}
 		__syncwarp();
 	}
@@ -401,7 +434,7 @@ __global__ void __launch_bounds__( kTcWarps * 32 ) attention_tc_kernel( const ha
 	if ( qi < m ) {
 		const float inv = 1.0f / run_sum;
 		for ( int d = ( lane & 1 ); d < head_dim; d += 2 ) {
-			out[static_cast<size_t>( qi ) * width + head * head_dim + d] = __float2half( Os[row * kTcDim + d] * inv );
+			out[static_cast<size_t>( qi ) * width + head * head_dim + d] = __float2half( Os[row * DIM + d] * inv );
 		}
 	}
 }
@@ -625,7 +658,7 @@ static int vision_cc_major() {
 }
 
 void Vision::attention( const half* q, const half* k, const half* v, half* out, int m, int heads, int head_dim, float scale, cudaStream_t stream ) {
-	ENGINE_ASSERT( head_dim <= kTcDim, "Vision::attention: head_dim too large" );
+	ENGINE_ASSERT( head_dim <= kTcDim || head_dim == 128, "Vision::attention: head_dim above 80 other than 128" );
 	const dim3 mgrid( ( m + kMmaWarps * 16 - 1 ) / ( kMmaWarps * 16 ), heads );
 	// attention_mma_kernel is built on the Volta m8n8k4; SM_80+ runs the wmma kernel, native there
 	const bool volta_mma = vision_cc_major() < 8;
@@ -644,13 +677,26 @@ void Vision::attention( const half* q, const half* k, const half* v, half* out, 
 		return;
 	}
 #endif
+	const dim3 grid( ( m + kTcQ - 1 ) / kTcQ, heads );
+	if ( head_dim == 128 ) {   // Pixtral (NemoChonk): Q in registers
+		constexpr size_t smem = tc_smem_bytes<128, true>();
+		static bool opted_in128[ENGINE_NUM_GPUS] = {};
+		int device = 0;
+		(void) cudaGetDevice( &device );
+		if ( !opted_in128[device] ) {
+			(void) cudaFuncSetAttribute( attention_tc_kernel<128, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>( smem ) );
+			opted_in128[device] = true;
+		}
+		attention_tc_kernel<128, true><<<grid, kTcWarps * 32, smem, stream>>>( q, k, v, out, m, heads, head_dim, scale );
+		return;
+	}
+	ENGINE_ASSERT( head_dim <= kTcDim, "Vision::attention: head_dim too large" );
 	static bool opted_in = false;
 	if ( !opted_in ) {
-		(void) cudaFuncSetAttribute( attention_tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>( kTcSmemBytes ) );
+		(void) cudaFuncSetAttribute( attention_tc_kernel<kTcDim, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>( kTcSmemBytes ) );
 		opted_in = true;
 	}
-	const dim3 grid( ( m + kTcQ - 1 ) / kTcQ, heads );
-	attention_tc_kernel<<<grid, kTcWarps * 32, kTcSmemBytes, stream>>>( q, k, v, out, m, heads, head_dim, scale );
+	attention_tc_kernel<kTcDim, false><<<grid, kTcWarps * 32, kTcSmemBytes, stream>>>( q, k, v, out, m, heads, head_dim, scale );
 }
 
 void Vision::attention_simt( const half* q, const half* k, const half* v, half* out, int m, int heads, int head_dim, float scale, cudaStream_t stream ) {

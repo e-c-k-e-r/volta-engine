@@ -170,6 +170,7 @@ set(ENGINE_HOST_SOURCES
 	src/models/qwen4_exp.cpp
 	src/models/deepseek_v41.cpp
 	src/models/nemochonk.cpp
+	src/models/nemochonk_vision.cpp
 	src/models/gemma4.cpp
 	src/models/gemma4_vision.cpp
 	src/models/gemma4_audio.cpp
@@ -580,6 +581,9 @@ set_target_properties(test_host_vision PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PR
 add_executable(test_host_attention tests/2_parity/test_host_attention.cpp)
 target_link_libraries(test_host_attention PRIVATE engine_kernels)
 set_target_properties(test_host_attention PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
+add_executable(test_nemochonk_vision tests/2_parity/test_nemochonk_vision.cpp)
+target_link_libraries(test_nemochonk_vision PRIVATE engine_kernels)
+set_target_properties(test_nemochonk_vision PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
 add_executable(test_dsv41_vision tests/2_parity/test_dsv41_vision.cpp)
 target_link_libraries(test_dsv41_vision PRIVATE engine_kernels)
 set_target_properties(test_dsv41_vision PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")

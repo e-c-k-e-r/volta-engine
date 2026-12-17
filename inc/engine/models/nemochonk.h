@@ -2,6 +2,7 @@
 
 #include "engine/config.h"
 #include "engine/models/model.h"
+#include "engine/models/nemochonk_vision.h"
 #include "engine/core/tensor.h"
 #include "engine/core/arena.h"
 #include "engine/core/comm.h"
@@ -132,6 +133,14 @@ public:
 	// latent MoE) and mtp_norm, whose output is the next step's hidden and, through the shared head, the draft logits. hidden: the target's final normed
 	// rows (the head's input), kept for every row of a forward while the head is on
 	bool has_mtp() const override { return mtp_on_; }
+
+	// Images: the Pixtral tower on rank 0 (loads last, into what the arena has left); an image's span ([IMG] rows, [IMG_BREAK] / [IMG_END] rows)
+	// overwrites its embedded rows on every rank. Image tokens keep their sequence positions (the attention has none, the GDP mixers no rotary)
+	bool load_vision( const char* model_dir, backend::stream_t stream = nullptr ) override;
+	const engine::loader::VisionParams* vision_params() const override { return vision_.loaded() ? &vision_.params() : nullptr; }
+	bool encode_image( const engine::loader::PreparedImage& image, std::vector<backend::half_t>* out, backend::stream_t stream = nullptr ) override;
+	bool inject_embeddings( const backend::half_t* host_rows, int dst_row, int rows, backend::stream_t stream = nullptr ) override;
+	bool image_mrope() const override { return false; }
 	void mtp_step( const pod::BatchRows& rows, const int* tokens, int hidden_mode, int hist_row0, bool logits_last, backend::stream_t stream = nullptr ) override;
 	void mtp_save_hist( int src_row, int rows, int dst_row, backend::stream_t stream = nullptr ) override;
 
@@ -167,6 +176,7 @@ private:
 	std::vector<NemoChonkBlock> blocks_;
 	int gdp_layers_ = 0, attn_layers_ = 0;
 	engine::modules::NemoChonk::WideRead final_read_;
+	engine::models::NemoChonkVisionTower vision_;
 	struct PendingWrite {
 		engine::modules::NemoChonk::WideWrite wr;
 		const backend::half_t* upd = nullptr;

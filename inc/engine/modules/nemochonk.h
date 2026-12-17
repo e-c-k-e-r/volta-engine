@@ -52,6 +52,11 @@ struct NemoChonk {
 	// x = relu( c * tanh( x / c ) )^2 over n fp16 values (the input rounded to fp16 first, as a projection's output is)
 	static void relu2( backend::half_t* x, size_t n, float c, backend::stream_t stream = nullptr );
 
+	// The image encoder's residual update: out [m, n] fp32 += a [m, k] . w [n, k]^T (fp16 operands, the products summed in fp32 and added in fp32)
+	static void vision_gemm_add( const backend::half_t* a, const backend::half_t* w, float* out, int m, int n, int k, backend::stream_t stream = nullptr );
+	// The image encoder's MLP activation: out = silu( gate ) * up * scale over n fp16 values (in FP32, rounded once; out may be gate)
+	static void vision_swiglu( const backend::half_t* gate, const backend::half_t* up, backend::half_t* out, size_t n, float scale,
+		backend::stream_t stream = nullptr );
 	// relu2's activation of in [rows, cols] into columns 0 .. cols - 1 of out [rows, out_stride]
 	static void relu2_rows( const backend::half_t* in, backend::half_t* out, int rows, int cols, int out_stride, float c, backend::stream_t stream = nullptr );
 	// Columns c0 .. c0 + n - 1 of RMSNorm( x ) * w (x [rows, cols] fp16, the module RMSNorm's sums, so the same bits) into out [rows, out_stride]

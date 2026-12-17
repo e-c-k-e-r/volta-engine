@@ -135,6 +135,16 @@ tier2_models() {
 	local NEMO=$(model_dir ENGINE_TEST_NEMOCHONK_DIR)
 	run tokenizer_cases_nemochonk ./test_tokenizer_file $NEMO --cases $ROOT/tests/data/tokenizer_cases_nemochonk.json
 	run nemochonk_greedy gpu ./test_nemochonk $NEMO $ROOT/tests/data/nemochonk_prompt_ids.txt 8 expect=34,1073,2731,14852,1376,3236,1058,4989
+	# the image path against mistral_common's preprocessing and an FP32 numpy reference of the tower (NEMO_PYTHON: a python with mistral_common
+	# and opencv), the goldens made once
+	if [[ -n ${NEMO_PYTHON:-} ]]; then
+		local ng=$ROOT/results/nemochonk_vision
+		[[ -f $ng/shapes/emb32.f32 ]] || run nemochonk_vision_golden $NEMO_PYTHON $ROOT/tests/tools/nemochonk/ref_vision.py $NEMO $ROOT/tests/data/image_shapes_624x480.png $ng/shapes
+		for im in image_big image_wide image_small; do
+			[[ -f $ng/$im/patches.f32 ]] || run nemochonk_vision_prep_$im $NEMO_PYTHON $ROOT/tests/tools/nemochonk/ref_vision.py $NEMO $ROOT/tests/data/$im.png $ng/$im --prep-only
+		done
+		run nemochonk_vision gpu ./test_nemochonk_vision $NEMO $ng/shapes $ng/image_big $ng/image_wide $ng/image_small
+	fi
 	# Gemma 4 E4B's image and audio towers against llama.cpp's encoders (the GGUF directory with its mmproj file)
 	local E4B=$(model_dir ENGINE_TEST_GEMMA_E4B_DIR)
 	run gemma4_audio gpu ./test_gemma4_audio $E4B $ROOT/tests/data/speech_en_16k.wav $ROOT/tests/data/gemma4_e4b_audio.json

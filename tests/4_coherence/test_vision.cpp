@@ -34,9 +34,10 @@ int main( int argc, char** argv ) {
 	pod::MemoryArena arena;
 	engine::core::arena_create( arena, 0, 2ULL << 30 );
 	auto stream = backend::stream_create();
-	// Tensor-core attention against the CUDA-core reference on random data (m not a multiple of the tile)
-	for ( const int D : { 72, 64 } ) {
-		const int m = 1000, H = 16, n = m * H * D;
+	// Tensor-core attention against the CUDA-core reference on random data (m not a multiple of the tile); head_dim 128 (NemoChonk's Pixtral,
+	// above the CUDA-core kernel's limit) against a host reference in double
+	for ( const int D : { 72, 64, 128 } ) {
+		const int m = D == 128 ? 500 : 1000, H = D == 128 ? 4 : 16, n = m * H * D;
 		std::mt19937 rng( 7 );
 		std::normal_distribution<float> nd( 0.0f, 1.5f );
 		std::vector<backend::half_t> hq( n ), hk( n ), hv( n ), o1( n ), o2( n );
@@ -55,10 +56,30 @@ int main( int argc, char** argv ) {
 		backend::memcpy_sync( dv, hv.data(), n * 2, backend::Copy::H2D );
 		const float sc = 1.0f / std::sqrt( static_cast<float>( D ) );
 		engine::modules::Vision::attention( dq, dk, dv, da, m, H, D, sc, stream );
-		engine::modules::Vision::attention_simt( dq, dk, dv, db, m, H, D, sc, stream );
+		if ( D <= 96 ) engine::modules::Vision::attention_simt( dq, dk, dv, db, m, H, D, sc, stream );
 		backend::stream_sync( stream );
 		backend::memcpy_sync( o1.data(), da, n * 2, backend::Copy::D2H );
-		backend::memcpy_sync( o2.data(), db, n * 2, backend::Copy::D2H );
+		if ( D <= 96 ) backend::memcpy_sync( o2.data(), db, n * 2, backend::Copy::D2H );
+		else {
+			std::vector<double> s( m );
+			for ( int h = 0; h < H; ++h ) {
+				for ( int i = 0; i < m; ++i ) {
+					double mx = -1e300, sum = 0.0;
+					for ( int j = 0; j < m; ++j ) {
+						double d = 0.0;
+						for ( int c = 0; c < D; ++c ) d += static_cast<double>( backend::to_float( hq[( static_cast<size_t>( i ) * H + h ) * D + c] ) ) * backend::to_float( hk[( static_cast<size_t>( j ) * H + h ) * D + c] );
+						s[j] = d * sc;
+						mx = std::fmax( mx, s[j] );
+					}
+					for ( int j = 0; j < m; ++j ) sum += ( s[j] = std::exp( s[j] - mx ) );
+					for ( int c = 0; c < D; ++c ) {
+						double o = 0.0;
+						for ( int j = 0; j < m; ++j ) o += s[j] * backend::to_float( hv[( static_cast<size_t>( j ) * H + h ) * D + c] );
+						o2[( static_cast<size_t>( i ) * H + h ) * D + c] = backend::from_float_half( static_cast<float>( o / sum ) );
+					}
+				}
+			}
+		}
 		double worst = 0.0, ref = 0.0;
 		for ( int i = 0; i < n; ++i ) {
 			worst = std::fmax( worst, std::fabs( backend::to_float( o1[i] ) - backend::to_float( o2[i] ) ) );

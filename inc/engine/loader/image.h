@@ -35,6 +35,12 @@ struct VisionParams {
 	// Gemma 4: aspect-preserving resize to whole merge_size x merge_size cells of patches, at most max_tokens soft tokens; raster patches
 	// ([y][x][channel] within a patch, values 2 * v / 255 - 1); a soft token pools merge_size x merge_size patches
 	bool gemma = false;
+	// Mistral (Pixtral, NemoChonk): mistral_common's ImageEncoder. The image shrinks so its longer side is at most max_image_size, the token
+	// grid is ceil( side / ( patch * merge ) ) each way, and OpenCV's INTER_AREA resize meets it exactly; at most max_tokens merged tokens (the
+	// image shrinks further to fit). Patches in merge-block order (temporal_patch_size 1); the prompt carries ( [IMG] * w + [IMG_BREAK] ) * h with
+	// the last [IMG_BREAK] an [IMG_END]
+	bool mistral = false;
+	int max_image_size = 1540;
 	// Video (the checkpoint's video processor: Qwen3-VL's video_preprocessor_config.json, GLM-5's processor_config.json video_processor):
 	// frames sampled at video_fps within [video_min_frames, video_max_frames], two frames a temporal patch. Qwen3-VL: frames x height x width
 	// within [video_min_pixels, video_max_pixels], at most video_frame_tokens tokens a frame; GLM-5 (canvas): the canvas within
@@ -74,6 +80,12 @@ void smart_resize( int height, int width, int factor, int min_pixels, int max_pi
 void glm_canvas( int height, int width, int factor, int min_pixels, int max_pixels, int* out_h, int* out_w );
 
 bool prepare_image( const DecodedImage& img, const VisionParams& p, PreparedImage* out, std::string* error );
+
+// OpenCV's cv::resize( INTER_AREA ) of a float image ( 0 .. 255, 3 channels ): area weights when both sides shrink, else OpenCV's area-flavoured
+// bilinear taps (mistral_common's transform_image)
+std::vector<float> resize_area( const uint8_t* rgb, int in_h, int in_w, int out_h, int out_w );
+// The token grid (columns, rows) mistral_common gives an image of width x height, before the max_tokens cap
+void mistral_token_grid( int width, int height, int patch, int merge, int max_image_size, int* w_tokens, int* h_tokens );
 
 // Antialiased bicubic resize (PIL / torchvision antialias=True semantics), float output in [0, 255].
 // round_mid: PIL keeps the horizontal pass as 8-bit values (rounded, clamped) before the vertical one; false keeps it in float

@@ -4,6 +4,7 @@
 #include "engine/backend/runtime.h"
 #include "engine/backend/cuda/activation.cuh"
 #include "engine/backend/cuda/reduce.cuh"
+#include "engine/modules/gemm.h"
 #include <cuda_fp16.h>
 #include <cmath>
 #include <cstdint>
@@ -228,6 +229,13 @@ __global__ void relu2_kernel( half* __restrict__ x, size_t n, float c ) {
 	for ( size_t i = static_cast<size_t>( blockIdx.x ) * blockDim.x + threadIdx.x; i < n; i += static_cast<size_t>( gridDim.x ) * blockDim.x ) {
 		const float t = fmaxf( c * tanhf( __half2float( x[i] ) * ic ), 0.0f );
 		x[i] = __float2half_rn( t * t );
+	}
+}
+
+__global__ void vision_swiglu_kernel( const half* __restrict__ gate, const half* __restrict__ up, half* out, size_t n, float scale ) {
+	for ( size_t i = static_cast<size_t>( blockIdx.x ) * blockDim.x + threadIdx.x; i < n; i += static_cast<size_t>( gridDim.x ) * blockDim.x ) {
+		const float g = __half2float( gate[i] );
+		out[i] = __float2half_rn( g / ( 1.0f + __expf( -g ) ) * __half2float( up[i] ) * scale );
 	}
 }
 
@@ -511,6 +519,16 @@ void NemoChonk::relu2( half* x, size_t n, float c, cudaStream_t stream ) {
 	if ( n == 0 ) return;
 	const int blocks = static_cast<int>( std::min<size_t>( ( n + 255 ) / 256, 4096 ) );
 	relu2_kernel<<<blocks, 256, 0, stream>>>( x, n, c );
+}
+
+void NemoChonk::vision_gemm_add( const half* a, const half* w, float* out, int m, int n, int k, cudaStream_t stream ) {
+	Gemm::tn( a, k, w, k, out, n, true, m, n, k, 1.0f, stream );
+}
+
+void NemoChonk::vision_swiglu( const half* gate, const half* up, half* out, size_t n, float scale, cudaStream_t stream ) {
+	if ( n == 0 ) return;
+	const int blocks = static_cast<int>( std::min<size_t>( ( n + 255 ) / 256, 8192 ) );
+	vision_swiglu_kernel<<<blocks, 256, 0, stream>>>( gate, up, out, n, scale );
 }
 
 void NemoChonk::relu2_rows( const half* in, half* out, int rows, int cols, int out_stride, float c, cudaStream_t stream ) {

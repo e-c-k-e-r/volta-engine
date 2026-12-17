@@ -38,6 +38,8 @@ ENGINE_TIER_ENTRY( NemoChonk, gdp_gates, CudaSm70, "CPU, Vulkan: unsupported (Ne
 ENGINE_TIER_ENTRY( NemoChonk, gdp_rows, CudaSm70, "CPU, Vulkan: unsupported (NemoChonk runs on CUDA only)" )
 ENGINE_TIER_ENTRY( NemoChonk, gdp_gated_norm, CudaSm70, "CPU, Vulkan: unsupported (NemoChonk runs on CUDA only)" )
 ENGINE_TIER_ENTRY( NemoChonk, relu2, CudaSm70, "CPU, Vulkan: unsupported (NemoChonk runs on CUDA only)" )
+ENGINE_TIER_ENTRY( NemoChonk, vision_gemm_add, CudaSm70, "CPU, Vulkan: unsupported (NemoChonk runs on CUDA only)" )
+ENGINE_TIER_ENTRY( NemoChonk, vision_swiglu, CudaSm70, "CPU, Vulkan: unsupported (NemoChonk runs on CUDA only)" )
 ENGINE_TIER_ENTRY( NemoChonk, relu2_rows, CudaSm70, "CPU, Vulkan: unsupported (NemoChonk runs on CUDA only)" )
 ENGINE_TIER_ENTRY( NemoChonk, rms_norm_slice, CudaSm70, "CPU, Vulkan: unsupported (NemoChonk runs on CUDA only)" )
 ENGINE_TIER_ENTRY( NemoChonk, layer_norm, CudaSm70, "CPU, Vulkan: unsupported (NemoChonk runs on CUDA only)" )

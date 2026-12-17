@@ -15,7 +15,7 @@ and the features shared by every model (prefix cache, expert tier, speculation, 
 | Qwen3.8-Flash-Next | `qwen4_exp` | EXL3, NVFP4, GGUF | 1, 2, 4 | MTP, DFlash2 | images, video | CUDA, CPU, Vulkan |
 | Gemma 4 31B, E4B | `gemma4` | EXL3, NVFP4, GGUF | 1, 2, 4 (E4B: 1, 2) | DFlash (31B), the assistant drafter (`tp` 1), suffix | images, video; audio (E4B) | CUDA, CPU, Vulkan |
 | DeepSeek-V4.1-Flash | `deepseek_v41` | EXL3, GGUF | 1, 2, 4 | DSpark, suffix | images | CUDA |
-| Mistral 5 Nano (NemoChonk) | `nemochonk` | the original (MXFP4 experts, BF16) | 1, 2, 4 | MTP | text | CUDA |
+| Mistral 5 Nano (NemoChonk) | `nemochonk` | the original (MXFP4 experts, BF16) | 1, 2, 4 | MTP | text, images | CUDA |
 
 * Speculators (`speculator`, with `--speculative` / `use_speculation`): `dflash` (the default: a DFlash2 or DFlash drafter in `draft_model_dir`), `mtp`
   (the checkpoint's own head, no draft model), `dspark` (DeepSeek's block drafter in `draft_model_dir`) and `suffix` (no model: the text that followed the
@@ -366,8 +366,11 @@ build/volta_server --config configs/deepseek_v41.json
 * Speculation: `speculator=mtp`, the checkpoint's MTP head (its own sparse MQA block with an indexer and a latent MoE), chained on its own output.
 * Prompts: the chat template mistral_common generates for the v15 tokenizer, built in (the checkpoint ships none): `[MODEL_SETTINGS]` with the
   reasoning effort (low, high, max; high by default), `[THINK]` reasoning, `[TOOL_CALLS]name[ARGS]{...}` tool calls.
-* Not implemented: the Flash model (`NemoChonk-Flash-422B-A24B`: its router bias on the logits, and its size needs a conversion), images (the
-  Pixtral tower), EXL3 and NVFP4 conversions.
+* Images: the checkpoint's Pixtral tower on rank 0 (3.4 GiB with the scratch for `max_image_tokens` 1024; [FEATURES.md](FEATURES.md#multimodal)).
+  mistral_common's preprocessing; an image's span is ( `[IMG]` * w + `[IMG_BREAK]` ) * h with the last break `[IMG_END]`. A larger budget than the
+  default 1024 tokens is needed for mistral_common's full 1540-pixel sides (3025 tokens).
+* Not implemented: the Flash model (`NemoChonk-Flash-422B-A24B`: its router bias on the logits, and its size needs a conversion), EXL3 and NVFP4
+  conversions.
 * Defaults: `max_seq` 32768, `max_slots` 2.
 
 ```

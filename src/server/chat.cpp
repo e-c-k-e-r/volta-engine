@@ -234,6 +234,7 @@ enum MediaKind { kVideo = 0, kAudio = 1, kRunKinds = 2 };
 struct MediaTokens {
 	int image_pad = -1, image_begin = -1, image_end = -1;
 	std::vector<int> image_counts;
+	std::vector<std::vector<int>> image_runs;   // per image when not empty: the tokens of its span (Mistral's [IMG] / [IMG_BREAK] / [IMG_END] rows)
 	MediaRuns run[kRunKinds];
 };
 
@@ -257,7 +258,9 @@ std::vector<int> expand_media( const std::vector<int>& tokens, const MediaTokens
 		if ( t == mt.image_pad && mt.image_pad >= 0 && img < mt.image_counts.size() ) {
 			if ( mt.image_begin >= 0 ) out.push_back( mt.image_begin );
 			if ( spans ) spans->push_back( { -1, static_cast<int>( img ), 0, static_cast<int>( out.size() ) } );
-			out.insert( out.end(), mt.image_counts[img++], mt.image_pad );
+			if ( img < mt.image_runs.size() && !mt.image_runs[img].empty() ) out.insert( out.end(), mt.image_runs[img].begin(), mt.image_runs[img].end() );
+			else out.insert( out.end(), mt.image_counts[img], mt.image_pad );
+			++img;
 			if ( mt.image_end >= 0 ) out.push_back( mt.image_end );
 			continue;
 		}
@@ -290,6 +293,7 @@ void image_markers( engine::loader::ModelFamily fam, const engine::loader::Token
 // The image placeholder token of a model family
 const char* image_pad_name( engine::loader::ModelFamily fam ) {
 	if ( fam == engine::loader::ModelFamily::DEEPSEEK ) return "<｜deepseek_image｜>";
+	if ( fam == engine::loader::ModelFamily::MISTRAL ) return "[IMG]";
 	return ( fam == engine::loader::ModelFamily::GLM || fam == engine::loader::ModelFamily::GEMMA ) ? "<|image|>" : "<|image_pad|>";
 }
 
@@ -614,6 +618,16 @@ bool render_prompt( const PromptModel& m, const ServerConfig& cfg, const ChatReq
 			im.grid_h = vp->deepseek ? prep->llm_h : prep->grid_h / vp->merge_size;
 			im.grid_w = vp->deepseek ? prep->llm_w : prep->grid_w / vp->merge_size;
 			im.count = vp->deepseek ? prep->span_tokens() : im.grid_h * im.grid_w;   // DeepSeek: the delimiters and newlines are part of the span
+			std::vector<int> run;
+			if ( vp->mistral ) {   // ( [IMG] * w + [IMG_BREAK] ) * h, the last break an [IMG_END]: the span the tower fills
+				const int brk = m.tokenizer.get_special_token( "[IMG_BREAK]" ), end = m.tokenizer.get_special_token( "[IMG_END]" );
+				for ( int y = 0; y < im.grid_h; ++y ) {
+					run.insert( run.end(), im.grid_w, pad_id );
+					run.push_back( y + 1 < im.grid_h ? brk : end );
+				}
+				im.count = static_cast<int>( run.size() );
+			}
+			mt.image_runs.push_back( std::move( run ) );
 			im.hash = prep->hash;
 			im.prepared = std::move( prep );
 			mt.image_counts.push_back( im.count );
@@ -976,8 +990,15 @@ bool start_chat( engine::runtime::Generator& gen, const ServerConfig& cfg, ChatR
 			g.checkpoint_at.push_back( { static_cast<int>( head.size() ), pinned } );
 		};
 		const bool ds = family == engine::loader::ModelFamily::DEEPSEEK, gemma = family == engine::loader::ModelFamily::GEMMA;
-		add( prompt.find( ds ? "<｜User｜>" : glm ? "<|user|>" : gemma ? "<|turn>user" : "<|im_start|>user" ), engine::runtime::options().prefix_pin_system, 1024 );
-		add( prompt.rfind( ds ? "<｜Assistant｜>" : glm ? "<|assistant|>" : gemma ? "<|turn>model" : "<|im_start|>assistant" ), false, 512 );
+		if ( family == engine::loader::ModelFamily::MISTRAL ) {
+			// the tools and settings come before the first [INST]; the prompt ends at its last [/INST], so the turn's point is just before it
+			add( prompt.find( "[INST]" ), engine::runtime::options().prefix_pin_system, 1024 );
+			add( prompt.rfind( "[/INST]" ), false, 512 );
+		}
+		else {
+			add( prompt.find( ds ? "<｜User｜>" : glm ? "<|user|>" : gemma ? "<|turn>user" : "<|im_start|>user" ), engine::runtime::options().prefix_pin_system, 1024 );
+			add( prompt.rfind( ds ? "<｜Assistant｜>" : glm ? "<|assistant|>" : gemma ? "<|turn>model" : "<|im_start|>assistant" ), false, 512 );
+		}
 	}
 	const bool raw = req.raw;
 	// The callbacks run on the scheduler thread: they queue the output work on the pump (in order) and only check for a closed connection

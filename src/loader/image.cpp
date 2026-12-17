@@ -151,6 +151,114 @@ Taps make_taps( int in_size, int out_size ) {
 
 } // namespace
 
+namespace {
+
+// OpenCV's computeResizeAreaTab: (destination, source, weight) of every source cell a destination cell covers
+struct AreaTap {
+	int di, si;
+	float alpha;
+};
+std::vector<AreaTap> area_taps( int ssize, int dsize, double scale ) {
+	std::vector<AreaTap> tab;
+	for ( int dx = 0; dx < dsize; ++dx ) {
+		const double fsx1 = dx * scale, fsx2 = fsx1 + scale;
+		const double cell = std::min( scale, ssize - fsx1 );
+		int sx1 = static_cast<int>( std::ceil( fsx1 ) ), sx2 = static_cast<int>( std::floor( fsx2 ) );
+		sx2 = std::min( sx2, ssize - 1 );
+		sx1 = std::min( sx1, sx2 );
+		if ( sx1 - fsx1 > 1e-3 ) tab.push_back( { dx, sx1 - 1, static_cast<float>( ( sx1 - fsx1 ) / cell ) } );
+		for ( int sx = sx1; sx < sx2; ++sx ) tab.push_back( { dx, sx, static_cast<float>( 1.0 / cell ) } );
+		if ( fsx2 - sx2 > 1e-3 ) tab.push_back( { dx, sx2, static_cast<float>( std::min( std::min( fsx2 - sx2, 1.0 ), cell ) / cell ) } );
+	}
+	return tab;
+}
+
+// The source index and the second tap's weight of destination dx in OpenCV's generic INTER_AREA path (upscaling an axis)
+void area_linear( int ssize, int dsize, double scale, double inv_scale, std::vector<int>* src, std::vector<float>* frac ) {
+	src->resize( dsize );
+	frac->resize( dsize );
+	for ( int dx = 0; dx < dsize; ++dx ) {
+		int sx = static_cast<int>( std::floor( dx * scale ) );
+		float fx = static_cast<float>( ( dx + 1 ) - ( sx + 1 ) * inv_scale );
+		fx = fx <= 0 ? 0.0f : fx - std::floor( fx );
+		if ( sx >= ssize - 1 ) {
+			fx = 0.0f;
+			sx = ssize - 1;
+		}
+		( *src )[dx] = sx;
+		( *frac )[dx] = fx;
+	}
+}
+
+} // namespace
+
+std::vector<float> resize_area( const uint8_t* rgb, int in_h, int in_w, int out_h, int out_w ) {
+	const double inv_x = static_cast<double>( out_w ) / in_w, inv_y = static_cast<double>( out_h ) / in_h;
+	const double scale_x = 1.0 / inv_x, scale_y = 1.0 / inv_y;
+	std::vector<float> out( static_cast<size_t>( out_h ) * out_w * 3 );
+	if ( scale_x >= 1.0 && scale_y >= 1.0 ) {
+		// ResizeArea_Invoker: each source row's horizontal sums, weighted into the destination row in table order
+		const std::vector<AreaTap> xt = area_taps( in_w, out_w, scale_x ), yt = area_taps( in_h, out_h, scale_y );
+		const size_t dw = static_cast<size_t>( out_w ) * 3;
+		std::vector<float> buf( dw ), sum( dw, 0.0f );
+		int prev_dy = yt.empty() ? 0 : yt[0].di;
+		for ( const AreaTap& ty : yt ) {
+			std::fill( buf.begin(), buf.end(), 0.0f );
+			const uint8_t* srow = rgb + static_cast<size_t>( ty.si ) * in_w * 3;
+			for ( const AreaTap& tx : xt ) {
+				for ( int c = 0; c < 3; ++c ) buf[tx.di * 3 + c] = buf[tx.di * 3 + c] + static_cast<float>( srow[tx.si * 3 + c] ) * tx.alpha;
+			}
+			if ( ty.di != prev_dy ) {
+				std::copy( sum.begin(), sum.end(), out.begin() + static_cast<size_t>( prev_dy ) * dw );
+				for ( size_t i = 0; i < dw; ++i ) sum[i] = ty.alpha * buf[i];
+				prev_dy = ty.di;
+			}
+			else {
+				for ( size_t i = 0; i < dw; ++i ) sum[i] += ty.alpha * buf[i];
+			}
+		}
+		std::copy( sum.begin(), sum.end(), out.begin() + static_cast<size_t>( prev_dy ) * dw );
+		return out;
+	}
+	// the generic path: two taps an axis, the rows past the edge clamped
+	std::vector<int> xs, ys;
+	std::vector<float> fx, fy;
+	area_linear( in_w, out_w, scale_x, inv_x, &xs, &fx );
+	area_linear( in_h, out_h, scale_y, inv_y, &ys, &fy );
+	std::vector<float> r0( static_cast<size_t>( out_w ) * 3 ), r1( r0.size() );
+	auto hrow = [&]( int sy, std::vector<float>& d ) {
+		const uint8_t* s = rgb + static_cast<size_t>( std::min( std::max( sy, 0 ), in_h - 1 ) ) * in_w * 3;
+		for ( int dx = 0; dx < out_w; ++dx ) {
+			const int sx = xs[dx];
+			const float a1 = fx[dx], a0 = 1.0f - a1;
+			const int sx1 = std::min( sx + 1, in_w - 1 );
+			for ( int c = 0; c < 3; ++c ) {
+				d[dx * 3 + c] = sx + 1 < in_w ? static_cast<float>( s[sx * 3 + c] ) * a0 + static_cast<float>( s[sx1 * 3 + c] ) * a1 : static_cast<float>( s[sx * 3 + c] ) * a0;
+			}
+		}
+	};
+	for ( int dy = 0; dy < out_h; ++dy ) {
+		hrow( ys[dy], r0 );
+		hrow( ys[dy] + 1, r1 );
+		const float b1 = fy[dy], b0 = 1.0f - b1;
+		float* d = &out[static_cast<size_t>( dy ) * out_w * 3];
+		for ( size_t i = 0; i < r0.size(); ++i ) d[i] = b0 * r0[i] + b1 * r1[i];
+	}
+	return out;
+}
+
+void mistral_token_grid( int width, int height, int patch, int merge, int max_image_size, int* w_tokens, int* h_tokens ) {
+	int w = width, h = height;
+	const double ratio = std::max( static_cast<double>( h ) / max_image_size, static_cast<double>( w ) / max_image_size );
+	if ( ratio > 1.0 ) {   // Python's round(): halves to even
+		w = std::max( static_cast<int>( std::nearbyint( w / ratio ) ), 1 );
+		h = std::max( static_cast<int>( std::nearbyint( h / ratio ) ), 1 );
+	}
+	const int cell = patch * merge;
+	*w_tokens = ( w - 1 ) / cell + 1;
+	*h_tokens = ( h - 1 ) / cell + 1;
+}
+
 std::vector<float> resize_bicubic( const uint8_t* rgb, int in_h, int in_w, int out_h, int out_w, bool round_mid ) {
 	const Taps tx = make_taps( in_w, out_w );
 	const Taps ty = make_taps( in_h, out_h );
@@ -341,13 +449,30 @@ bool prepare_image( const DecodedImage& img, const VisionParams& p, PreparedImag
 	if ( p.deepseek ) return prepare_image_deepseek( img, p, out, error );
 	if ( p.gemma ) return prepare_image_gemma( img, p, out, error );
 	const int factor = p.patch_size * p.merge_size;
+	if ( p.mistral && p.temporal_patch_size != 1 ) {
+		if ( error ) *error = "the Mistral image layout takes one frame a patch";
+		return false;
+	}
 	if ( std::max( img.width, img.height ) > 200 * std::min( img.width, img.height ) ) {
 		if ( error ) *error = "image aspect ratio above 200:1";
 		return false;
 	}
 	int h = 0, w = 0;
 	std::vector<float> px;
-	if ( p.canvas ) {
+	if ( p.mistral ) {
+		int wt = 0, ht = 0;
+		mistral_token_grid( img.width, img.height, p.patch_size, p.merge_size, p.max_image_size, &wt, &ht );
+		// over the token budget: the image shrinks (aspect kept) until its grid fits
+		for ( double s = 1.0; static_cast<int64_t>( wt ) * ht > p.max_tokens && s > 1e-3; ) {
+			s *= std::min( 0.99, std::sqrt( static_cast<double>( p.max_tokens ) / ( static_cast<double>( wt ) * ht ) ) );
+			mistral_token_grid( std::max( 1, static_cast<int>( img.width * s ) ), std::max( 1, static_cast<int>( img.height * s ) ), p.patch_size, p.merge_size,
+				p.max_image_size, &wt, &ht );
+		}
+		w = wt * factor;
+		h = ht * factor;
+		px = ( h == img.height && w == img.width ) ? std::vector<float>( img.rgb.begin(), img.rgb.end() ) : resize_area( img.rgb.data(), img.height, img.width, h, w );
+	}
+	else if ( p.canvas ) {
 		glm_canvas( img.height, img.width, factor, p.min_pixels, p.max_pixels, &h, &w );
 		// Content keeps its aspect and is never upscaled once the raw pixels meet the minimum budget; the rest is black.
 		double scale = std::min( static_cast<double>( h ) / img.height, static_cast<double>( w ) / img.width );
