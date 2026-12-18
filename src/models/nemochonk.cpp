@@ -205,6 +205,7 @@ NemoChonkPipeline::~NemoChonkPipeline() {
 		if ( side_stream_ != nullptr ) backend::stream_destroy( side_stream_ );
 	}
 	if ( host_arena_.base_ptr != nullptr ) engine::core::arena_destroy( host_arena_ );
+	if ( hess_.on() ) hess_.dump( runtime::options().hessian_dir, rank_ );
 }
 
 bool NemoChonkPipeline::check_config( bool log ) { return config_.load( checkpoint_dir_, log ); }
@@ -351,6 +352,8 @@ bool NemoChonkPipeline::init( int device_id, pod::MemoryArena& arena, engine::co
 		d_samp_idx_ = static_cast<int*>( engine::core::arena_alloc( arena, static_cast<size_t>( R ) * 16 * sizeof( int ) ) );
 		backend::memset_sync( samp_counters_, 0, R * sizeof( int ) );
 	}
+
+	alloc_hessians( arena, nullptr );
 
 	metadata_.model_name = "nemochonk";
 	metadata_.hidden_size = H;
@@ -612,6 +615,7 @@ bool NemoChonkPipeline::load_weights( const char* model_dir, backend::stream_t s
 		mtp_block_.attn = true;
 		mtp_block_.ffn = 'E';
 		mtp_block_.shortcut = c.mtp_shortcut;
+		mtp_block_.sub = -1;   // no checkpoint sublayer: the calibration sites and the route dump skip it
 		mtp_block_.idx = attn_layers_;
 		load_block( mtp_block_, "mtp_layers.0", "mtp_layers.0", true );
 		// mtp_linear [H, 2H]: the embedding's half (input columns 0 .. H) and the hidden's (H .. 2H), as two dense halves on every rank
@@ -688,6 +692,72 @@ bool NemoChonkPipeline::load_experts( engine::loader::SafeTensorsRepo& repo, con
 	}
 	*bytes = arena_->offset_bytes - before + host_arena_.offset_bytes;
 	return missing == 0;
+}
+
+// The calibration sites (hessian_dir; hessian_layers "lo-hi" limits the sublayers): the replicated inputs on rank L % tp, named r0; the inputs
+// split by columns (4, 5) on every rank, each its own; the head's on rank 0
+void NemoChonkPipeline::alloc_hessians( pod::MemoryArena& arena, backend::stream_t stream ) {
+	if ( runtime::options().hessian_dir.empty() ) return;
+	const NemoChonkConfig& c = config_;
+	const int L = static_cast<int>( c.pattern.size() ), H = c.dim;
+	int lo = 0, hi = L - 1;
+	if ( const std::string& hl = runtime::options().hessian_layers; !hl.empty() ) std::sscanf( hl.c_str(), "%d-%d", &lo, &hi );
+	const size_t mark = arena.offset_bytes;
+	hess_.init( L + 1, kHessStride );
+	auto in = [&]( int l ) { return l >= lo && l <= hi; };
+	for ( const NemoChonkBlock& b : blocks_ ) {
+		const bool mine = rank_ == b.sub % tp_;
+		if ( in( b.sub ) ) {
+			if ( mine ) hess_.add( b.sub, 0, H, arena, stream, 0 );
+			hess_.add( b.sub, 4, b.attn ? q_heads_ * c.head_dim : gdp_v_, arena, stream );
+			if ( b.attn && mine ) hess_.add( b.sub, 6, H, arena, stream, 0 );
+		}
+		if ( b.ffn == 0 ) continue;
+		const int fl = b.ffn == 'E' ? b.sub : b.ffn_sub;
+		if ( !in( fl ) ) continue;
+		const bool fmine = rank_ == fl % tp_;
+		if ( fmine ) hess_.add( fl, 3, H, arena, stream, 0 );
+		hess_.add( fl, 5, b.ffn == 'E' ? sh_inter_ : ffn_inter_, arena, stream );
+		if ( b.ffn == 'E' && fmine ) {
+			hess_.add( fl, 1, c.latent, arena, stream, 0 );
+			hess_.add( fl, 2, H, arena, stream, 0 );
+			hess_.add( fl, 7, c.latent, arena, stream, 0 );
+		}
+	}
+	if ( rank_ == 0 && hi >= L - 1 ) hess_.add( L, 0, H, arena, stream, 0 );
+	backend::stream_sync( stream );
+	LOG_INFO( "[RANK %d] [nemochonk] Hessian accumulators for sublayers %d-%d: %.2f GiB\n", rank_, lo, std::min( hi, L - 1 ), ( arena.offset_bytes - mark ) / 1073741824.0 );
+}
+
+// route_dump, as DeepSeek's and GLM's: {sublayer, rows, first position, K}, the rows' expert ids (int32), the experts' input rows (the latent,
+// FP16); the routing weights (FP32, rows x K) to <route_dump>.w in the same record order. Prefill rows on rank 0, while the capture is on
+void NemoChonkPipeline::route_dump( int layer, int m, backend::stream_t stream ) {
+	static const std::string& path = runtime::options().route_dump;
+	if ( path.empty() || rank_ != 0 || m <= pod::MAX_BATCH || !hess_.enabled() || layer < 0 ) return;
+	static std::vector<int64_t> dumped( config_.pattern.size(), 0 );   // rows recorded per sublayer (route_dump_rows)
+	const int cap = runtime::options().route_dump_rows;
+	if ( cap > 0 && dumped[layer] >= cap ) return;
+	dumped[layer] += m;
+	const int K = config_.top_k, D = config_.latent;
+	std::vector<int> ids( static_cast<size_t>( m ) * K );
+	std::vector<backend::half_t> xr( static_cast<size_t>( m ) * D ), wr( ids.size() );
+	backend::memcpy_async( ids.data(), topk_idx_, ids.size() * sizeof( int ), backend::Copy::D2H, stream );
+	backend::memcpy_async( wr.data(), topk_w_, wr.size() * sizeof( backend::half_t ), backend::Copy::D2H, stream );
+	backend::memcpy_async( xr.data(), lat_in_.data, xr.size() * sizeof( backend::half_t ), backend::Copy::D2H, stream );
+	backend::stream_sync( stream );
+	if ( FILE* f = std::fopen( path.c_str(), "ab" ) ) {
+		const int hdr[4] = { layer, m, key_hint_ - m, K };
+		std::fwrite( hdr, sizeof( int ), 4, f );
+		std::fwrite( ids.data(), sizeof( int ), ids.size(), f );
+		std::fwrite( xr.data(), sizeof( backend::half_t ), xr.size(), f );
+		std::fclose( f );
+	}
+	if ( FILE* f = std::fopen( ( path + ".w" ).c_str(), "ab" ) ) {
+		std::vector<float> wf( wr.size() );
+		for ( size_t i = 0; i < wr.size(); ++i ) wf[i] = backend::to_float( wr[i] );
+		std::fwrite( wf.data(), sizeof( float ), wf.size(), f );
+		std::fclose( f );
+	}
 }
 
 void NemoChonkPipeline::set_rows( int m ) {
@@ -840,6 +910,7 @@ void NemoChonkPipeline::gdp_forward( const NemoChonkBlock& b, int m, backend::st
 	NemoChonk::gdp_rows( st, src.ptr<const backend::half_t>(), static_cast<size_t>( gdp_ch_ ), g_, beta_, gout_.ptr<backend::half_t>(), gdp_heads_, c.gdp_nh, c.gdp_dk, c.gdp_dv, m,
 		d_rows_, state_.slot_gdp, gdp_snap, state_.slot_gdp, snap_rows, state_.d_snap_on, stream );
 	NemoChonk::gdp_gated_norm( gout_.ptr<backend::half_t>(), zp, b.o_norm.ptr<const backend::half_t>(), gdp_heads_, c.gdp_dv, c.norm_eps, m, stream );
+	hess_.accumulate( b.sub, 4, gout_.data, gdp_v_, m, stream );
 	pod::TensorView o = view2( gout_.data, pod::DType::FP16, m, gdp_v_ );
 	pod::TensorView y = view2( y_.data, pod::DType::FP16, m, H );
 	engine::modules::Linear::forward( o, b.wo, y, stream );
@@ -853,6 +924,7 @@ void NemoChonkPipeline::indexer( const NemoChonkBlock& b, int m, backend::stream
 		c.idx_dim, m, d_rows_, stream );
 	NemoChonk::layer_norm( xin_.ptr<const backend::half_t>(), b.iq_norm_w.ptr<const backend::half_t>(), b.iq_norm_b.ptr<const backend::half_t>(), iq_in_.ptr<backend::half_t>(), m, H,
 		c.idx_eps, stream );
+	hess_.accumulate( b.sub, 6, iq_in_.data, H, m, stream );
 	pod::TensorView qi = view2( iq_in_.data, pod::DType::FP16, m, H );
 	pod::TensorView iq = view2( iq_.data, pod::DType::FP16, m, c.idx_heads * c.idx_dim );
 	linear( qi, b.iq, iq, stream );
@@ -897,6 +969,7 @@ void NemoChonkPipeline::attn_forward( const NemoChonkBlock& b, int m, backend::s
 			per_row_ );
 	}
 	else engine::modules::Attention::forward_prefill( kv, q, no_gate, att, slot_stride, b.idx, d_rows_, m, q_heads_, 1, hd, c.max_seq, stream, key_hint_, false );
+	hess_.accumulate( b.sub, 4, att_.data, q_heads_ * hd, m, stream );
 	pod::TensorView y = view2( y_.data, pod::DType::FP16, m, H );
 	engine::modules::Linear::forward( att, b.wo, y, stream );
 }
@@ -904,6 +977,7 @@ void NemoChonkPipeline::attn_forward( const NemoChonkBlock& b, int m, backend::s
 void NemoChonkPipeline::moe_routed( const NemoChonkBlock& b, int m, backend::half_t* lat, backend::stream_t stream ) {
 	const NemoChonkConfig& c = config_;
 	const int H = c.dim;
+	hess_.accumulate( b.sub, 2, sc_.data, H, m, stream );
 	pod::TensorView sc = view2( sc_.data, pod::DType::FP16, m, H );
 	// the logits in FP32 (decode rows: the split-k GEMV; a chunk: the tensor-core GEMM), then the selection with the bias on the scores (Nano) or
 	// the logits (Flash)
@@ -914,6 +988,8 @@ void NemoChonkPipeline::moe_routed( const NemoChonkBlock& b, int m, backend::hal
 	pod::TensorView lin = view2( lat_in_.data, pod::DType::FP16, m, c.latent );
 	linear( sc, b.down, lin, stream );
 	pod::TensorView lout = view2( lat, pod::DType::FP16, m, c.latent );
+	hess_.accumulate( b.sub, 1, lat_in_.data, c.latent, m, stream );
+	route_dump( b.sub, m, stream );
 	engine::modules::MoE::forward( lin, b.experts, topk_idx_, topk_w_, lout, 0, c.num_experts, moe_scratch_, c.clamp, stream );
 }
 
@@ -929,6 +1005,8 @@ void NemoChonkPipeline::block_forward( const NemoChonkBlock& b, float* st, int n
 	site( st, ns, m, 0, b.mix_read, b.mix_norm.ptr<const backend::half_t>(), xin_.ptr<backend::half_t>(), shortcut ? b.sc_read : none,
 		shortcut ? b.sc_norm.ptr<const backend::half_t>() : nullptr, shortcut ? sc_.ptr<backend::half_t>() : nullptr, stream );
 	if ( tag >= 0 ) trace_rows( 100 + tag, xin_.data, false, H, m, stream );
+	const int fl = moe ? b.sub : b.ffn_sub;   // the FFN's checkpoint sublayer
+	if ( tag >= 0 ) hess_.accumulate( b.sub, 0, xin_.data, H, m, stream );
 	if ( shortcut ) moe_routed( b, m, lat, stream );
 	if ( b.attn ) attn_forward( b, m, stream );
 	else gdp_forward( b, m, stream );
@@ -938,6 +1016,7 @@ void NemoChonkPipeline::block_forward( const NemoChonkBlock& b, float* st, int n
 	defer( b.mix_write, y_.ptr<const backend::half_t>(), nullptr );
 	if ( b.ffn == 0 ) return;
 	site( st, ns, m, 0, b.ffn_read, b.ffn_norm.ptr<const backend::half_t>(), fin_.ptr<backend::half_t>(), none, nullptr, nullptr, stream );
+	if ( tag >= 0 ) hess_.accumulate( fl, 3, fin_.data, H, m, stream );
 	if ( moe && !shortcut ) {   // the routed experts read the FFN's input
 		backend::memcpy_async( sc_.data, fin_.data, static_cast<size_t>( m ) * H * sizeof( backend::half_t ), backend::Copy::D2D, stream );
 		moe_routed( b, m, lat, stream );
@@ -955,6 +1034,12 @@ void NemoChonkPipeline::block_forward( const NemoChonkBlock& b, float* st, int n
 		NemoChonk::relu2_rows( inter_.ptr<const backend::half_t>(), ffn_in_.ptr<backend::half_t>(), m, sh_inter_, kw, c.clamp, stream );
 		NemoChonk::rms_norm_slice( lat, b.lat_norm.ptr<const backend::half_t>(), ffn_in_.ptr<backend::half_t>() + sh_inter_, m, c.latent, rank_ * lat_k_, lat_k_, kw,
 			c.norm_eps, stream );
+		if ( tag >= 0 && hess_.enabled() && hess_.on() && m > pod::MAX_BATCH ) {   // calibration: the inputs as whole rows (inter_ is free again)
+			NemoChonk::relu2( inter_.ptr<backend::half_t>(), static_cast<size_t>( m ) * sh_inter_, c.clamp, stream );
+			hess_.accumulate( fl, 5, inter_.data, sh_inter_, m, stream );
+			NemoChonk::rms_norm_slice( lat, b.lat_norm.ptr<const backend::half_t>(), lat_n_.ptr<backend::half_t>(), m, c.latent, 0, c.latent, c.latent, c.norm_eps, stream );
+			hess_.accumulate( fl, 7, lat_n_.data, c.latent, m, stream );
+		}
 		pod::TensorView fi = view2( ffn_in_.data, pod::DType::FP16, m, kw );
 		engine::modules::Linear::forward( fi, b.ffn_out, y2, stream );
 	}
@@ -962,6 +1047,7 @@ void NemoChonkPipeline::block_forward( const NemoChonkBlock& b, float* st, int n
 		pod::TensorView in = view2( inter_.data, pod::DType::FP16, m, ffn_inter_ );
 		engine::modules::Linear::forward( fin, b.w1, in, stream );
 		NemoChonk::relu2( inter_.ptr<backend::half_t>(), static_cast<size_t>( m ) * ffn_inter_, c.clamp, stream );
+		if ( tag >= 0 ) hess_.accumulate( fl, 5, inter_.data, ffn_inter_, m, stream );
 		engine::modules::Linear::forward( in, b.w2, y2, stream );
 	}
 	reduce( y2, m, stream );
@@ -982,16 +1068,18 @@ void NemoChonkPipeline::forward_body( int m, backend::stream_t stream ) {
 void NemoChonkPipeline::head_forward( int m, backend::stream_t stream ) {
 	const NemoChonkConfig& c = config_;
 	const int H = c.dim, ns = c.streams;
-	if ( lm_mode_ == pod::BatchRows::LOGITS_NONE && !mtp_on_ ) {   // the last write's streams are not read
+	const bool head_hess = hess_.on() && hess_.enabled() && m > pod::MAX_BATCH;   // calibration: the head's input rows
+	if ( lm_mode_ == pod::BatchRows::LOGITS_NONE && !mtp_on_ && !head_hess ) {   // the last write's streams are not read
 		pending_ = PendingWrite{};
 		return;
 	}
 	const int first = lm_mode_ == pod::BatchRows::LOGITS_LAST ? m - 1 : 0;
 	const int n = lm_mode_ == pod::BatchRows::LOGITS_LAST ? 1 : m;
-	const int r0 = mtp_on_ ? 0 : first, rn = mtp_on_ ? m : n;
+	const int r0 = mtp_on_ || head_hess ? 0 : first, rn = mtp_on_ || head_hess ? m : n;
 	const NemoChonk::WideRead none{};
 	site( streams_.ptr<float>() + static_cast<size_t>( r0 ) * ns * H, ns, rn, r0, final_read_, final_norm_.ptr<const backend::half_t>(),
 		hfin_.ptr<backend::half_t>() + static_cast<size_t>( r0 ) * H, none, nullptr, nullptr, stream );
+	if ( head_hess ) hess_.accumulate( static_cast<int>( c.pattern.size() ), 0, hfin_.data, H, m, stream );
 	if ( lm_mode_ == pod::BatchRows::LOGITS_NONE ) return;
 	trace_rows( 900, hfin_.ptr<backend::half_t>() + static_cast<size_t>( first ) * H, false, H, n, stream );
 	pod::TensorView hin = view2( hfin_.ptr<backend::half_t>() + static_cast<size_t>( first ) * H, pod::DType::FP16, n, H );

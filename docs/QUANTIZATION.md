@@ -137,8 +137,12 @@ the BF16 ones. `Qwen3.8-27B-QUASAR-NVFP4` runs as it is (`configs/qwen_nvfp4.jso
 
 ### Calibration
 
-`ENGINE_HESSIAN_DIR=<dir> test_ppl --model qwen4_exp|glm5_next --calibrate --file <text> --tokens N` (with `ENGINE_MAX_SEQ` above N; GLM a third of the layers per pass with
+`ENGINE_HESSIAN_DIR=<dir> test_ppl --model qwen4_exp|glm5_next|nemochonk --calibrate --file <text> --tokens N` (with `ENGINE_MAX_SEQ` above N; GLM a third of the layers per pass with
 `ENGINE_HESSIAN_LAYERS=lo-hi`) accumulates x^T x of every dense projection input and writes one file per site (the capture is described below).
+NemoChonk's sites are per checkpoint sublayer (an MoE's under its mixer's index): 0 the mixer's input, 1 the routed experts' input (the latent),
+2 the router's and the latent down projection's input, 3 the FFN's first projection's input, 4 and 5 the mixer's and the FFN's second
+projections' inputs (each rank its columns), 6 the indexer query's input, 7 the latent up projection's input; the head's as sublayer
+`n_layers`, site 0. `ENGINE_DEBUG_ROUTE_DUMP` records the latent rows with their experts.
 `volta_nvfp4 --src <NVFP4 checkpoint> --hess <dir> --out <dir> [--model flash|glm] [--groups ...] [--layers lo-hi] [--tp 4] [--devices 0,1,2,3] [--rtn]` then runs
 block LDLQ on the GPUs (`engine/quant/nvfp4_quantize.h`: damping 2.5% of the mean diagonal, a Cholesky factor in double, 16-row blocks from the last to the first
 with the propagated error, each column's E4M3 scale searched over the two codes either side of the nearest to amax / 6, no Hadamard rotation; row-parallel inputs

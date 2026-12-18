@@ -8,6 +8,7 @@
 #include "engine/core/comm.h"
 #include "engine/core/graph_cache.h"
 #include "engine/modules/linear.h"
+#include "engine/modules/hessian.h"
 #include "engine/modules/moe.h"
 #include "engine/modules/nemochonk.h"
 #include "engine/runtime/kv_cache.h"
@@ -133,6 +134,8 @@ public:
 	// latent MoE) and mtp_norm, whose output is the next step's hidden and, through the shared head, the draft logits. hidden: the target's final normed
 	// rows (the head's input), kept for every row of a forward while the head is on
 	bool has_mtp() const override { return mtp_on_; }
+	// Calibration (hessian_dir, route_dump): the forwards while the capture is on add their prefill rows to the projections' input Hessians
+	void set_hessian_capture( bool on ) override { hess_.enable( on ); }
 
 	// Images: the Pixtral tower on rank 0 (loads last, into what the arena has left); an image's span ([IMG] rows, [IMG_BREAK] / [IMG_END] rows)
 	// overwrites its embedded rows on every rank. Image tokens keep their sequence positions (the attention has none, the GDP mixers no rotary)
@@ -150,6 +153,8 @@ public:
 
 private:
 	void set_rows( int m );
+	void alloc_hessians( pod::MemoryArena& arena, backend::stream_t stream );
+	void route_dump( int layer, int m, backend::stream_t stream );   // the experts' input rows of a prefill chunk, their experts and weights
 	struct MoeLayer {
 		pod::MoELayerWeights* ex;
 		std::string fpre;   // the tensors' prefix ("layers.<sublayer>", "mtp_layers.0")
@@ -182,6 +187,12 @@ private:
 	int gdp_layers_ = 0, attn_layers_ = 0;
 	engine::modules::NemoChonk::WideRead final_read_;
 	engine::models::NemoChonkVisionTower vision_;
+	// Calibration sites, a checkpoint sublayer each (an MoE's under its mixer's index, a dense FFN's under its own; the head at pattern.size()):
+	// 0 the mixer's input, 1 the routed experts' input (the latent), 2 the router's and the latent down projection's input, 3 the FFN's first
+	// projection's input, 4 the mixer's out projection's input (this rank's columns), 5 the FFN's second projection's input (this rank's
+	// columns), 6 the indexer query projection's input, 7 the latent up projection's input (the whole normed latent)
+	static constexpr int kHessStride = 8;
+	engine::modules::HessianSet hess_;
 	struct PendingWrite {
 		engine::modules::NemoChonk::WideWrite wr;
 		const backend::half_t* upd = nullptr;
