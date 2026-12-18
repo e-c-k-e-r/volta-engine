@@ -45,6 +45,8 @@ public:
 	// [IMG_END] row (those two the language model's own embeddings)
 	bool encode( const engine::loader::PreparedImage& img, std::vector<backend::half_t>* out, backend::stream_t stream ) override;
 	static int span_tokens( int merged_h, int merged_w ) { return merged_h * ( merged_w + 1 ); }
+	// The arena bytes load() takes for images of up to max_tokens (0 without a vision_encoder)
+	static size_t arena_bytes( const char* model_dir, int max_tokens );
 
 private:
 	struct Block {

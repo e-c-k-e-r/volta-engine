@@ -75,6 +75,25 @@ bool nemochonk_vision_config( const char* model_dir, NemoChonkVisionConfig* cfg 
 	return true;
 }
 
+namespace {
+// weights and scratch of the tower for max_patches patches (a multiple of 64)
+void tower_bytes( const NemoChonkVisionConfig& c, int max_patches, size_t* weights, size_t* scratch ) {
+	const int H = c.hidden, I = c.intermediate, O = c.out_hidden, hd = c.head_dim(), Pc = c.patch_cols();
+	const size_t P = max_patches, T = static_cast<size_t>( max_patches ) / 4;
+	*weights = static_cast<size_t>( c.depth ) * ( 4 * static_cast<size_t>( H ) * H + 3 * static_cast<size_t>( H ) * I + 2 * H ) * 2 +
+		( static_cast<size_t>( H ) * Pc + 4 * static_cast<size_t>( H ) * H + static_cast<size_t>( O ) * H + static_cast<size_t>( O ) * O + 3 * H ) * 2;
+	*scratch = P * ( 4 * Pc + 4 * H + 2 * 4 * hd + 5 * 2 * H + 2 * 2 * I ) + T * ( 2 * 4 * H + 2 * H + 2 * 2 * O ) + ( 1 << 20 );
+}
+} // namespace
+
+size_t NemoChonkVisionTower::arena_bytes( const char* model_dir, int max_tokens ) {
+	NemoChonkVisionConfig c;
+	if ( max_tokens <= 0 || !nemochonk_vision_config( model_dir, &c ) ) return 0;
+	size_t w = 0, s = 0;
+	tower_bytes( c, ( max_tokens * 4 + 63 ) / 64 * 64, &w, &s );
+	return w + s;
+}
+
 bool NemoChonkVisionTower::load( const char* model_dir, pod::MemoryArena& arena, int max_tokens, backend::stream_t stream ) {
 	if ( max_tokens <= 0 || !nemochonk_vision_config( model_dir, &cfg_ ) ) return false;
 	engine::loader::SafeTensorsRepo repo;
@@ -86,9 +105,8 @@ bool NemoChonkVisionTower::load( const char* model_dir, pod::MemoryArena& arena,
 	const int H = c.hidden, I = c.intermediate, O = c.out_hidden, hd = c.head_dim(), Pc = c.patch_cols();
 	max_patches_ = ( max_tokens * 4 + 63 ) / 64 * 64;
 	const size_t P = max_patches_, T = static_cast<size_t>( max_patches_ ) / 4;
-	const size_t weights = static_cast<size_t>( c.depth ) * ( 4 * static_cast<size_t>( H ) * H + 3 * static_cast<size_t>( H ) * I + 2 * H ) * 2 +
-		( static_cast<size_t>( H ) * Pc + 4 * static_cast<size_t>( H ) * H + static_cast<size_t>( O ) * H + static_cast<size_t>( O ) * O + 3 * H ) * 2;
-	const size_t scratch = P * ( 4 * Pc + 4 * H + 2 * 4 * hd + 5 * 2 * H + 2 * 2 * I ) + T * ( 2 * 4 * H + 2 * H + 2 * 2 * O ) + ( 1 << 20 );
+	size_t weights = 0, scratch = 0;
+	tower_bytes( c, max_patches_, &weights, &scratch );
 	if ( !vision_fits( arena, weights + scratch, "the NemoChonk vision tower" ) ) return false;
 
 	auto fp16 = [&]( const std::string& name ) {

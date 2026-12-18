@@ -360,6 +360,8 @@ build/volta_server --config configs/deepseek_v41.json
 * Tensor parallel: every rank holds its slice of every routed expert's intermediate width (a token's ten routes run on every rank at a quarter of the
   bytes), the latent's partial sums go to the all-reduce of the mixer's update (one reduce for both), and the shared expert's down projection sits
   beside the rank's input columns of the latent up projection, so the shared and the routed experts' updates come out of one GEMV.
+* `expert_cache`: below 1 (a fraction, or `auto` for what the arena holds after the dense weights) the other experts of every MoE layer keep
+  their MXFP4 codes in pinned host memory, read in place over PCIe (a static split; for a checkpoint whose experts do not fit the GPUs).
 * `nvfp4_dense`: `gdp` (the Gated DeltaProduct projections), `head` and `latent` (the latent down projection), or `all`, quantize those BF16
   weights to NVFP4 at load (round to nearest): fewer bytes a token at a cost in agreement with the BF16 weights (opt-in; the FP8 attention and
   shared-expert weights stay FP16).

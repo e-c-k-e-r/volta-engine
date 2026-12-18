@@ -204,6 +204,7 @@ NemoChonkPipeline::~NemoChonkPipeline() {
 		graphs_.reset();
 		if ( side_stream_ != nullptr ) backend::stream_destroy( side_stream_ );
 	}
+	if ( host_arena_.base_ptr != nullptr ) engine::core::arena_destroy( host_arena_ );
 }
 
 bool NemoChonkPipeline::check_config( bool log ) { return config_.load( checkpoint_dir_, log ); }
@@ -499,6 +500,7 @@ bool NemoChonkPipeline::load_weights( const char* model_dir, backend::stream_t s
 	// One block's tensors: the mixer's under mpre ("layers.<sublayer>", "mtp_layers.0"), the feed-forward's under fpre (the dense FFN's own
 	// sublayer, the MoE's mixer's). single: the MTP head's block on one residual stream (no wide connections)
 	size_t expert_bytes = 0;
+	std::vector<MoeLayer> moe_layers;
 	auto load_block = [&]( NemoChonkBlock& b, const std::string& mpre, const std::string& fpre, bool single ) {
 		auto at = [&]( const std::string& pre, const char* suffix ) {
 			std::snprintf( nm, sizeof( nm ), "%s.%s", pre.c_str(), suffix );
@@ -594,18 +596,7 @@ bool NemoChonkPipeline::load_weights( const char* model_dir, backend::stream_t s
 		ex.num_experts = c.num_experts;
 		ex.top_k = c.top_k;
 		ex.act = 1;
-		const size_t before = arena_->offset_bytes;
-		const int i0 = rank_ * expert_inter_;
-		for ( int e = 0; e < c.num_experts; ++e ) {
-			std::snprintf( nm, sizeof( nm ), "%s.experts.%d.w1", fpre.c_str(), e );
-			ex.up[e] = repo.load_mxfp4( nm, *arena_, 1, i0, expert_inter_, stream );
-			if ( !ex.up[e].is_valid() ) miss( nm );
-			std::snprintf( nm, sizeof( nm ), "%s.experts.%d.w2", fpre.c_str(), e );
-			ex.down[e] = repo.load_mxfp4( nm, *arena_, 0, i0, expert_inter_, stream );
-			if ( !ex.down[e].is_valid() ) miss( nm );
-		}
-		expert_bytes += arena_->offset_bytes - before;
-		if ( missing == 0 ) engine::modules::MoE::init_device_ptrs( ex, *arena_, stream );
+		moe_layers.push_back( { &ex, fpre } );   // loaded once every dense weight is in (their residency depends on what is left)
 	};
 	for ( auto& b : blocks_ ) {
 		const std::string mpre = "layers." + std::to_string( b.sub );
@@ -630,6 +621,7 @@ bool NemoChonkPipeline::load_weights( const char* model_dir, backend::stream_t s
 		mtp_norm_h_ = dense( "mtp_norm_h.weight" );
 		mtp_norm_ = dense( "mtp_norm.weight" );
 	}
+	if ( missing == 0 && !load_experts( repo, model_dir, moe_layers, stream, &expert_bytes ) ) return false;
 	backend::stream_sync( stream );
 	if ( missing > 0 ) {
 		LOG_ERROR( "[RANK %d] %d tensors missing\n", rank_, missing );
@@ -640,6 +632,62 @@ bool NemoChonkPipeline::load_weights( const char* model_dir, backend::stream_t s
 		LOG_INFO( "[mem] rank %d weights %.2f GiB (routed experts %.2f)\n", rank_, ( arena_->offset_bytes - mem_start ) / 1073741824.0, expert_bytes / 1073741824.0 );
 	}
 	return true;
+}
+
+// The routed experts of every MoE layer, MXFP4 as the checkpoint stores them: every rank holds this rank's slice of every expert's intermediate width
+// (up its output rows, down its input columns), so a route runs on every rank at a quarter of the bytes and the ranks' latent partials meet in
+// the all-reduce. expert_cache sets how many experts of each layer keep their codes in the arena: 1 all (the default), a fraction, or auto (what
+// the arena holds after the dense weights, a 0.25 GiB margin and rank 0's image tower); the others' codes go to pinned host memory, which the
+// kernels read over PCIe (the scales stay in the arena)
+bool NemoChonkPipeline::load_experts( engine::loader::SafeTensorsRepo& repo, const char* model_dir, const std::vector<MoeLayer>& layers, backend::stream_t stream,
+	size_t* bytes ) {
+	const NemoChonkConfig& c = config_;
+	const int E = c.num_experts, L = static_cast<int>( layers.size() );
+	if ( L == 0 ) return true;
+	const size_t codes = static_cast<size_t>( expert_inter_ ) * c.latent;   // up [inter, latent / 2] and down [latent, inter / 2] code bytes
+	const size_t scales = codes / 16;                                      // one E8M0 byte per 32 values of each
+	size_t reserve = 256ull << 20;
+	if ( rank_ == 0 ) reserve += engine::models::NemoChonkVisionTower::arena_bytes( model_dir, runtime::options().max_image_tokens );
+	const size_t left = arena_->total_bytes > arena_->offset_bytes ? arena_->total_bytes - arena_->offset_bytes : 0;
+	const size_t fixed = static_cast<size_t>( L ) * E * ( scales + 1024 ) + static_cast<size_t>( L ) * 4096;   // the scales, alignment, pointer tables
+	const int fit = left > reserve + fixed ? static_cast<int>( std::min<size_t>( E, ( left - reserve - fixed ) / ( static_cast<size_t>( L ) * ( codes + 512 ) ) ) ) : 0;
+	const double f = runtime::options().expert_cache;
+	int resident = f >= 1.0 ? E : f < 0.0 ? fit : std::min( fit, static_cast<int>( f * E ) );
+	if ( resident > fit ) {
+		LOG_ERROR( "[RANK %d] the routed experts need %.1f GiB but the arena has %.1f GiB left; set expert_cache=auto (or a fraction) to keep some in host memory\n",
+			rank_, ( static_cast<double>( L ) * E * ( codes + scales ) + reserve ) / 1073741824.0, left / 1073741824.0 );
+		return false;
+	}
+	experts_resident_ = resident;
+	if ( resident < E ) {
+		const size_t host = static_cast<size_t>( L ) * ( E - resident ) * ( codes + 1024 ) + ( 64ull << 20 );
+		if ( !engine::core::arena_create_pinned( host_arena_, host ) ) {
+			LOG_ERROR( "[RANK %d] pinned host memory for the cold experts (%.1f GiB) failed\n", rank_, host / 1073741824.0 );
+			return false;
+		}
+		LOG_INFO( "[RANK %d] routed experts: %d of %d a layer resident, the codes of the others in %.1f GiB of pinned host memory\n", rank_, resident, E,
+			host / 1073741824.0 );
+	}
+	const int i0 = rank_ * expert_inter_;
+	char nm[256];
+	int missing = 0;
+	const size_t before = arena_->offset_bytes;
+	for ( const MoeLayer& ml : layers ) {
+		pod::MoELayerWeights& ex = *ml.ex;
+		for ( int e = 0; e < E; ++e ) {
+			pod::MemoryArena* code_arena = e < resident ? nullptr : &host_arena_;
+			std::snprintf( nm, sizeof( nm ), "%s.experts.%d.w1", ml.fpre.c_str(), e );
+			ex.up[e] = repo.load_mxfp4( nm, *arena_, 1, i0, expert_inter_, stream, code_arena );
+			if ( !ex.up[e].is_valid() ) { LOG_ERROR( "[RANK %d] MISSING: %s\n", rank_, nm ); ++missing; }
+			std::snprintf( nm, sizeof( nm ), "%s.experts.%d.w2", ml.fpre.c_str(), e );
+			ex.down[e] = repo.load_mxfp4( nm, *arena_, 0, i0, expert_inter_, stream, code_arena );
+			if ( !ex.down[e].is_valid() ) { LOG_ERROR( "[RANK %d] MISSING: %s\n", rank_, nm ); ++missing; }
+		}
+		ex.host_experts = resident < E;
+		if ( missing == 0 ) engine::modules::MoE::init_device_ptrs( ex, *arena_, stream );
+	}
+	*bytes = arena_->offset_bytes - before + host_arena_.offset_bytes;
+	return missing == 0;
 }
 
 void NemoChonkPipeline::set_rows( int m ) {

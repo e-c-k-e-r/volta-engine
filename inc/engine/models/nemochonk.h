@@ -150,6 +150,11 @@ public:
 
 private:
 	void set_rows( int m );
+	struct MoeLayer {
+		pod::MoELayerWeights* ex;
+		std::string fpre;   // the tensors' prefix ("layers.<sublayer>", "mtp_layers.0")
+	};
+	bool load_experts( engine::loader::SafeTensorsRepo& repo, const char* model_dir, const std::vector<MoeLayer>& layers, backend::stream_t stream, size_t* bytes );
 	void forward_body( int m, backend::stream_t stream );
 	// One block over streams [m, ns, H] (the trunk's wide residual, or the MTP head's single stream); tag >= 0 names its trace records
 	void block_forward( const NemoChonkBlock& b, float* streams, int ns, int m, int tag, backend::stream_t stream );
@@ -197,6 +202,8 @@ private:
 	int gdp_heads_ = 0, gdp_ch_ = 0, gdp_v_ = 0;   // GDP heads, conv channels ([q | k | v] widths), value width
 	int q_heads_ = 0;
 	int expert_inter_ = 0;   // this rank's slice of every routed expert's intermediate width
+	int experts_resident_ = 0;   // experts [0, this) of every MoE layer hold their codes in the arena, the others in host_arena_
+	pod::MemoryArena host_arena_{};   // pinned, mapped: the cold experts' codes (expert_cache below 1)
 	int sh_inter_ = 0, ffn_inter_ = 0;
 	int lat_k_ = 0;          // this rank's columns of the latent (the up projection's input share)
 
