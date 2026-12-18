@@ -231,7 +231,7 @@ void dflash2_topk_merge(
 	backend::stream_t stream = nullptr
 );
 
-// FP16 GEMV for decode rows over a narrow weight (out[m, n] = sum_k w[n, k] * x[m, k], m <= 8, k % 1024 == 0): S = 4 warps a column, each a
+// FP16 GEMV for decode rows over a narrow weight (out[m, n] = sum_k w[n, k] * x[m, k], m <= 8, k a multiple of 32 up to 6144): S = 4 warps a column, each a
 // contiguous quarter of k with all of its loads issued at once, their sums added in warp order (a row's sums do not depend on m). Keeps a few
 // thousand warps in flight where dflash_f16_gemv_nt's one warp a column leaves a narrow weight's loads latency-bound; another order of sums
 void dflash_f16_gemv_splitk( const backend::half_t* w, const backend::half_t* x, backend::half_t* out, int m, int n, int k, backend::stream_t stream = nullptr );

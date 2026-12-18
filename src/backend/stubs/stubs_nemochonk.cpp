@@ -42,8 +42,8 @@ ENGINE_STUB void NemoChonk::relu2( backend::half_t*, size_t, float, backend::str
 	__builtin_unreachable();
 }
 
-ENGINE_STUB void NemoChonk::vision_gemm_add( const backend::half_t*, const backend::half_t*, float*, int, int, int, backend::stream_t ) {
-	ENGINE_UNSUPPORTED( "NemoChonk::vision_gemm_add" );
+ENGINE_STUB void NemoChonk::gemm_f32( const backend::half_t*, const backend::half_t*, float*, int, int, int, float, backend::stream_t ) {
+	ENGINE_UNSUPPORTED( "NemoChonk::gemm_f32" );
 }
 
 ENGINE_STUB void NemoChonk::vision_swiglu( const backend::half_t*, const backend::half_t*, backend::half_t*, size_t, float, backend::stream_t ) {

@@ -244,12 +244,12 @@ bool NemoChonkVisionTower::encode( const engine::loader::PreparedImage& img, std
 		gemm16( d_ln_, b.wv, d_v_, m, H, H );
 		Vision::qkv_bias_rope( d_q_, d_k_, d_v_, d_zero_, d_zero_, d_zero_, d_cos_, d_sin_, m, c.heads, hd, stream );
 		Vision::attention( d_q_, d_k_, d_v_, d_attn_, m, c.heads, hd, scale, stream );
-		NemoChonk::vision_gemm_add( d_attn_, b.wo.ptr<const backend::half_t>(), d_hidden_, m, H, H, stream );   // hidden += attn . wo (FP32)
+		NemoChonk::gemm_f32( d_attn_, b.wo.ptr<const backend::half_t>(), d_hidden_, m, H, H, 1.0f, stream );   // hidden += attn . wo (FP32)
 		Vision::rms_norm( d_hidden_, b.ffn_norm.ptr<const backend::half_t>(), d_ln_, m, H, c.eps, stream );
 		gemm16( d_ln_, b.w1, d_gate_, m, I, H );
 		gemm16( d_ln_, b.w3, d_up_, m, I, H );
 		NemoChonk::vision_swiglu( d_gate_, d_up_, d_gate_, static_cast<size_t>( m ) * I, kMlpScale, stream );
-		NemoChonk::vision_gemm_add( d_gate_, b.w2.ptr<const backend::half_t>(), d_hidden_, m, H, I, stream );   // hidden += mlp . w2 (FP32)
+		NemoChonk::gemm_f32( d_gate_, b.w2.ptr<const backend::half_t>(), d_hidden_, m, H, I, 1.0f, stream );   // hidden += mlp . w2 (FP32)
 	}
 	Vision::rms_norm( d_hidden_, pre_mm_norm_w_.ptr<const backend::half_t>(), d_ln_, m, H, c.eps, stream );
 	// the 2 x 2 merge: a cell's four patches channel-major (F.unfold's order), one linear; then the adapter

@@ -52,8 +52,9 @@ struct NemoChonk {
 	// x = relu( c * tanh( x / c ) )^2 over n fp16 values (the input rounded to fp16 first, as a projection's output is)
 	static void relu2( backend::half_t* x, size_t n, float c, backend::stream_t stream = nullptr );
 
-	// The image encoder's residual update: out [m, n] fp32 += a [m, k] . w [n, k]^T (fp16 operands, the products summed in fp32 and added in fp32)
-	static void vision_gemm_add( const backend::half_t* a, const backend::half_t* w, float* out, int m, int n, int k, backend::stream_t stream = nullptr );
+	// out [m, n] fp32 = beta * out + a [m, k] . w [n, k]^T (fp16 operands, summed in fp32): the router's logits of a prefill chunk, the image
+	// encoder's residual updates (beta 1)
+	static void gemm_f32( const backend::half_t* a, const backend::half_t* w, float* out, int m, int n, int k, float beta, backend::stream_t stream = nullptr );
 	// The image encoder's MLP activation: out = silu( gate ) * up * scale over n fp16 values (in FP32, rounded once; out may be gate)
 	static void vision_swiglu( const backend::half_t* gate, const backend::half_t* up, backend::half_t* out, size_t n, float scale,
 		backend::stream_t stream = nullptr );

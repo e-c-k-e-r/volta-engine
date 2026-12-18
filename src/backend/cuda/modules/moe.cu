@@ -284,7 +284,8 @@ void router_select_kernel(
 	int keep_stride,
 	uint32_t* __restrict__ keep_counts,
 	const int* __restrict__ keep_active,
-	int counts_stride
+	int counts_stride,
+	bool bias_on_logits = false
 ) {
 	__shared__ float s_raw[ROUTER_MAX_EXPERTS];
 	__shared__ __align__( 16 ) float c_val[16 * 16];
@@ -297,8 +298,9 @@ void router_select_kernel(
 	const bool valid = expert < num_experts;
 	float select_score = 0.0f;
 	if ( valid ) {
-		const float raw_score = engine::math::sigmoid( router_logit( partials, m, expert, num_experts, k_slices ) );
-		select_score = raw_score;
+		const float logit = router_logit( partials, m, expert, num_experts, k_slices );
+		const float raw_score = engine::math::sigmoid( logit );
+		select_score = bias_on_logits ? logit : raw_score;   // the bias joins the score (GLM, NemoChonk Nano) or the logit (NemoChonk Flash)
 		if ( e_score_bias != nullptr ) {
 			select_score += e_score_bias[expert];
 		}
@@ -965,10 +967,10 @@ void MoERouter::route_topk(
 }
 
 void MoERouter::select_topk( const float* logits, const pod::TensorView& e_score_bias, int* d_topk_indices, half* d_topk_weights, int num_experts, int top_k,
-	float routed_scaling_factor, int rows, cudaStream_t stream ) {
+	float routed_scaling_factor, int rows, bool bias_on_logits, cudaStream_t stream ) {
 	ENGINE_ASSERT( rows >= 1 && top_k <= 16 && num_experts <= ROUTER_MAX_EXPERTS, "MoERouter::select_topk: rows / top_k / num_experts out of range" );
 	router_select_kernel<<<dim3( rows ), dim3( ( num_experts + 31 ) / 32 * 32 ), 0, stream>>>( logits, e_score_bias.ptr<const float>(), nullptr, nullptr, 0, nullptr,
-		d_topk_indices, d_topk_weights, num_experts, top_k, routed_scaling_factor, 1, nullptr, 0, nullptr, nullptr, 0 );
+		d_topk_indices, d_topk_weights, num_experts, top_k, routed_scaling_factor, 1, nullptr, 0, nullptr, nullptr, 0, bias_on_logits );
 }
 
 namespace {

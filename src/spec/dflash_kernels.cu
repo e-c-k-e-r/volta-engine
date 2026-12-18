@@ -192,15 +192,16 @@ void dflash_f16_gemv_skinny_kernel(
 	}
 }
 
-// dflash_f16_gemv_splitk: a block 2 columns x 4 warps; warp w of a column the k quarter w, lane l its 8-value chunks l, l + 32, .. (PER of them,
-// loaded before the first is used); the quarters' sums (warp butterflies) added in order through shared memory
+// dflash_f16_gemv_splitk: a block 2 columns x 4 warps; warp w of a column the k quarter w, lane l its 8-value chunks l, l + 32, .. (PER of them at
+// most, those past the quarter's end skipped, loaded before the first is used); the quarters' sums (warp butterflies) added in order through
+// shared memory
 template <int MR, int PER, typename OutT>
 __global__ __launch_bounds__( 256 )
 void dflash_f16_gemv_splitk_kernel( const half* __restrict__ w, const half* __restrict__ x, OutT* __restrict__ out, int n, int k, int m ) {
 	constexpr int S = 4, CPB = 8 / S;
 	__shared__ float s_p[8][MR];
 	const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, col = blockIdx.x * CPB + warp / S, part = warp % S;
-	const int kq = k / S;
+	const int kq = k / S, chunks = kq / 8;
 	float acc[MR];
 	#pragma unroll
 	for ( int r = 0; r < MR; ++r ) acc[r] = 0.0f;
@@ -208,14 +209,14 @@ void dflash_f16_gemv_splitk_kernel( const half* __restrict__ w, const half* __re
 		const uint4* wc = reinterpret_cast<const uint4*>( w + static_cast<int64_t>( col ) * k + part * kq ) + lane;
 		uint4 wv[PER];
 		#pragma unroll
-		for ( int i = 0; i < PER; ++i ) wv[i] = __ldcs( wc + 32 * i );
+		for ( int i = 0; i < PER; ++i ) wv[i] = lane + 32 * i < chunks ? __ldcs( wc + 32 * i ) : make_uint4( 0u, 0u, 0u, 0u );
 		#pragma unroll
 		for ( int r = 0; r < MR; ++r ) {
 			if ( r >= m ) continue;
 			const uint4* xr = reinterpret_cast<const uint4*>( x + static_cast<int64_t>( r ) * k + part * kq ) + lane;
 			uint4 xv[PER];
 			#pragma unroll
-			for ( int i = 0; i < PER; ++i ) xv[i] = __ldg( xr + 32 * i );
+			for ( int i = 0; i < PER; ++i ) xv[i] = lane + 32 * i < chunks ? __ldg( xr + 32 * i ) : make_uint4( 0u, 0u, 0u, 0u );
 			float a = 0.0f;
 			#pragma unroll
 			for ( int i = 0; i < PER; ++i ) {
@@ -1459,21 +1460,23 @@ void dflash_attn(
 }
 
 bool dflash_f16_gemv_splitk_ok( int m, int k ) {
-	return m >= 1 && m <= 8 && k % 1024 == 0 && k / 1024 <= 4;
+	return m >= 1 && m <= 8 && k % 32 == 0 && k <= 6144;
 }
 
 namespace {
 template <typename OutT>
 void splitk_launch( const half* w, const half* x, OutT* out, int m, int n, int k, cudaStream_t stream ) {
-	ENGINE_ASSERT( dflash_f16_gemv_splitk_ok( m, k ) && n >= 1, "dflash_f16_gemv_splitk: m 1..8, k a multiple of 1024 up to 4096" );
-	const int blocks = ( n + 1 ) / 2, per = k / 1024;   // a quarter of k in chunks of 8 over 32 lanes
+	ENGINE_ASSERT( dflash_f16_gemv_splitk_ok( m, k ) && n >= 1, "dflash_f16_gemv_splitk: m 1..8, k a multiple of 32 up to 6144" );
+	const int blocks = ( n + 1 ) / 2, per = ( k + 1023 ) / 1024;   // a quarter of k in chunks of 8 over 32 lanes
 	auto launch = [&]( auto kern ) { kern<<<blocks, 256, 0, stream>>>( w, x, out, n, k, m ); };
 	if ( m <= 4 ) {
 		switch ( per ) {
 			case 1: launch( dflash_f16_gemv_splitk_kernel<4, 1, OutT> ); break;
 			case 2: launch( dflash_f16_gemv_splitk_kernel<4, 2, OutT> ); break;
 			case 3: launch( dflash_f16_gemv_splitk_kernel<4, 3, OutT> ); break;
-			default: launch( dflash_f16_gemv_splitk_kernel<4, 4, OutT> ); break;
+			case 4: launch( dflash_f16_gemv_splitk_kernel<4, 4, OutT> ); break;
+			case 5: launch( dflash_f16_gemv_splitk_kernel<4, 5, OutT> ); break;
+			default: launch( dflash_f16_gemv_splitk_kernel<4, 6, OutT> ); break;
 		}
 	}
 	else {
@@ -1481,7 +1484,9 @@ void splitk_launch( const half* w, const half* x, OutT* out, int m, int n, int k
 			case 1: launch( dflash_f16_gemv_splitk_kernel<8, 1, OutT> ); break;
 			case 2: launch( dflash_f16_gemv_splitk_kernel<8, 2, OutT> ); break;
 			case 3: launch( dflash_f16_gemv_splitk_kernel<8, 3, OutT> ); break;
-			default: launch( dflash_f16_gemv_splitk_kernel<8, 4, OutT> ); break;
+			case 4: launch( dflash_f16_gemv_splitk_kernel<8, 4, OutT> ); break;
+			case 5: launch( dflash_f16_gemv_splitk_kernel<8, 5, OutT> ); break;
+			default: launch( dflash_f16_gemv_splitk_kernel<8, 6, OutT> ); break;
 		}
 	}
 }

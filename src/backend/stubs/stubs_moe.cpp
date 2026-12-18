@@ -5,7 +5,7 @@
 
 namespace engine::modules {
 
-ENGINE_STUB void MoERouter::select_topk( const float*, const pod::TensorView&, int*, backend::half_t*, int, int, float, int, backend::stream_t ) {
+ENGINE_STUB void MoERouter::select_topk( const float*, const pod::TensorView&, int*, backend::half_t*, int, int, float, int, bool, backend::stream_t ) {
 	ENGINE_UNSUPPORTED( "MoERouter::select_topk" );
 	__builtin_unreachable();
 }

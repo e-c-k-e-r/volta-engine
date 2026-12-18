@@ -87,7 +87,7 @@ struct NemoChonkBlock {
 	// latent MoE: router (transposed) and its bias, the latent down projection and norm, the routed experts' slices, the shared expert's w1
 	// slice, and ffn_out: the shared expert's w2 slice beside this rank's input columns of the latent up projection ([H, shared / tp + latent / tp]),
 	// so the shared expert's update and the routed experts' come out of one GEMV and leave in one all-reduce
-	pod::TensorView router, router_rows, router_bias, lat_norm;   // router: [H, E] (prefill rows), router_rows: [E, H] (decode rows)
+	pod::TensorView router_rows, router_bias, lat_norm;   // router_rows: the router [E, H] FP16
 	pod::LinearWeight down;
 	pod::MoELayerWeights experts;
 	pod::LinearWeight sh_w1, ffn_out;
@@ -239,7 +239,7 @@ private:
 	pod::TensorView q_, k_, v_, att_;   // attention
 	pod::TensorView iq_, iq_in_, ik_, iw_;   // indexer
 	pod::TensorView lat_in_, lat_out_, lat_n_;   // latent MoE
-	float* logits_r_ = nullptr;                   // [R, E] fp32: the router's logits at decode rows
+	float* logits_r_ = nullptr;                   // [R, E] fp32: the router's logits
 	int* topk_idx_ = nullptr;
 	backend::half_t* topk_w_ = nullptr;
 	pod::MoEScratch moe_scratch_{};

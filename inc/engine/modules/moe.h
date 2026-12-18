@@ -118,8 +118,9 @@ struct MoERouter {
 		int counts_stride = 0
 	);
 
-	// route_topk's selection and weights from logits computed elsewhere (FP32 [rows, num_experts]): sigmoid scores, the top_k of the scores plus
-	// e_score_bias, the chosen experts' raw scores over their sum times routed_scaling_factor
+	// route_topk's selection and weights from logits computed elsewhere (FP32 [rows, num_experts]): the top_k of the sigmoid scores plus
+	// e_score_bias (bias_on_logits: of the logits plus e_score_bias), weighted by the chosen experts' sigmoid scores over their sum times
+	// routed_scaling_factor
 	static void select_topk(
 		const float* logits,
 		const pod::TensorView& e_score_bias,   // FP32 [num_experts] (or none)
@@ -129,6 +130,7 @@ struct MoERouter {
 		int top_k,
 		float routed_scaling_factor,
 		int rows,
+		bool bias_on_logits = false,
 		backend::stream_t stream = nullptr
 	);
 

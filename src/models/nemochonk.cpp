@@ -59,22 +59,7 @@ bool host_floats( engine::loader::SafeTensorsRepo& repo, const char* name, std::
 	return true;
 }
 
-// The router [experts, hidden] (BF16 / FP16 / FP32) as the kernels read it: [hidden, experts] FP16
-pod::TensorView load_router_t( engine::loader::SafeTensorsRepo& repo, const char* name, pod::MemoryArena& arena ) {
-	std::vector<float> f;
-	const pod::SafeTensorMeta* m = repo.find( name );
-	if ( m == nullptr || m->ndim != 2 || !host_floats( repo, name, f ) ) return pod::TensorView{};
-	const int E = m->shape[0], H = m->shape[1];
-	std::vector<backend::half_t> t( static_cast<size_t>( E ) * H );
-	for ( int e = 0; e < E; ++e )
-		for ( int d = 0; d < H; ++d ) t[static_cast<size_t>( d ) * E + e] = backend::from_float_half( f[static_cast<size_t>( e ) * H + d] );
-	int shape[2] = { H, E };
-	pod::TensorView tv = engine::core::arena_alloc_tensor( arena, pod::DType::FP16, shape, 2 );
-	if ( tv.data != nullptr ) backend::memcpy_sync( tv.data, t.data(), t.size() * sizeof( backend::half_t ), backend::Copy::H2D );
-	return tv;
-}
-
-// The router [E, H] as stored, in FP16 (the decode rows' split-k logits)
+// The router [experts, hidden] (BF16 / FP16 / FP32) in FP16, as stored
 pod::TensorView load_router_rows( engine::loader::SafeTensorsRepo& repo, const char* name, pod::MemoryArena& arena ) {
 	std::vector<float> f;
 	const pod::SafeTensorMeta* m = repo.find( name );
@@ -180,7 +165,6 @@ bool NemoChonkConfig::load( const std::string& dir, bool log ) {
 	if ( !flag( m, "use_load_balancing_bias", true ) ) return fail( "a router without its bias is not implemented" );
 	if ( !flag( m, "expert_latent_rms_norm", false ) || !flag( m, "shortcut_moe_pos1", false ) ) return fail( "the MoE must be the shortcut latent MoE" );
 	if ( groups != 1 || dense_first != 0 ) return fail( "expert groups are not implemented" );
-	if ( bias_on_logits ) return fail( "the router bias in logit space (Flash) is not implemented yet" );
 	const nlohmann::json* res = obj( p, "residual" );
 	const nlohmann::json* wr = res != nullptr ? obj( *res, "wide_residual" ) : nullptr;
 	const nlohmann::json* ret = wr != nullptr ? obj( *wr, "retention" ) : nullptr;
@@ -335,7 +319,7 @@ bool NemoChonkPipeline::init( int device_id, pod::MemoryArena& arena, engine::co
 	lat_in_ = t16( R, c.latent );
 	lat_out_ = t16( R, c.latent );
 	lat_n_ = t16( R, c.latent );
-	logits_r_ = static_cast<float*>( engine::core::arena_alloc( arena, static_cast<size_t>( 8 ) * c.num_experts * sizeof( float ) ) );
+	logits_r_ = static_cast<float*>( engine::core::arena_alloc( arena, static_cast<size_t>( R ) * c.num_experts * sizeof( float ) ) );
 	topk_idx_ = static_cast<int*>( engine::core::arena_alloc( arena, static_cast<size_t>( R ) * c.top_k * sizeof( int ) ) );
 	topk_w_ = static_cast<backend::half_t*>( engine::core::arena_alloc( arena, static_cast<size_t>( R ) * c.top_k * sizeof( backend::half_t ) ) );
 	moe_scratch_ = pod::MoEScratch{};
@@ -592,8 +576,6 @@ bool NemoChonkPipeline::load_weights( const char* model_dir, backend::stream_t s
 			if ( !single ) wide_read( at( fpre, "shortcut_moe_reader.read_logit" ), b.sc_read );
 			b.sc_norm = dense( at( fpre, "shortcut_moe_pre_norm.weight" ) );
 		}
-		b.router = load_router_t( repo, at( fpre, "gate.weight" ), *arena_ );
-		if ( !b.router.data ) miss( at( fpre, "gate.weight" ) );
 		b.router_rows = load_router_rows( repo, at( fpre, "gate.weight" ), *arena_ );
 		if ( !b.router_rows.data ) miss( at( fpre, "gate.weight" ) );
 		b.router_bias = repo.load( at( fpre, "router_biases" ), *arena_, stream, pod::DType::FP32 );
@@ -875,11 +857,12 @@ void NemoChonkPipeline::moe_routed( const NemoChonkBlock& b, int m, backend::hal
 	const NemoChonkConfig& c = config_;
 	const int H = c.dim;
 	pod::TensorView sc = view2( sc_.data, pod::DType::FP16, m, H );
-	if ( engine::spec::dflash_f16_gemv_splitk_ok( m, H ) ) {   // decode rows: split-k logits, then the selection on one slice
+	// the logits in FP32 (decode rows: the split-k GEMV; a chunk: the tensor-core GEMM), then the selection with the bias on the scores (Nano) or
+	// the logits (Flash)
+	if ( engine::spec::dflash_f16_gemv_splitk_ok( m, H ) )
 		engine::spec::dflash_f16_gemv_splitk_f32( b.router_rows.ptr<const backend::half_t>(), sc_.ptr<const backend::half_t>(), logits_r_, m, c.num_experts, H, stream );
-		engine::modules::MoERouter::select_topk( logits_r_, b.router_bias, topk_idx_, topk_w_, c.num_experts, c.top_k, c.routed_scale, m, stream );
-	}
-	else engine::modules::MoERouter::route_topk( sc, b.router, b.router_bias, topk_idx_, topk_w_, H, c.num_experts, c.top_k, c.routed_scale, stream, m );
+	else NemoChonk::gemm_f32( sc_.ptr<const backend::half_t>(), b.router_rows.ptr<const backend::half_t>(), logits_r_, m, c.num_experts, H, 0.0f, stream );
+	engine::modules::MoERouter::select_topk( logits_r_, b.router_bias, topk_idx_, topk_w_, c.num_experts, c.top_k, c.routed_scale, m, c.bias_on_logits, stream );
 	pod::TensorView lin = view2( lat_in_.data, pod::DType::FP16, m, c.latent );
 	linear( sc, b.down, lin, stream );
 	pod::TensorView lout = view2( lat, pod::DType::FP16, m, c.latent );

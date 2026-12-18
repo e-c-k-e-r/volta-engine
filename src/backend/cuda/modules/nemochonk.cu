@@ -521,8 +521,8 @@ void NemoChonk::relu2( half* x, size_t n, float c, cudaStream_t stream ) {
 	relu2_kernel<<<blocks, 256, 0, stream>>>( x, n, c );
 }
 
-void NemoChonk::vision_gemm_add( const half* a, const half* w, float* out, int m, int n, int k, cudaStream_t stream ) {
-	Gemm::tn( a, k, w, k, out, n, true, m, n, k, 1.0f, stream );
+void NemoChonk::gemm_f32( const half* a, const half* w, float* out, int m, int n, int k, float beta, cudaStream_t stream ) {
+	Gemm::tn( a, k, w, k, out, n, true, m, n, k, beta, stream );
 }
 
 void NemoChonk::vision_swiglu( const half* gate, const half* up, half* out, size_t n, float scale, cudaStream_t stream ) {
