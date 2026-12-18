@@ -14,6 +14,7 @@
 #include "engine/runtime/options.h"
 #include "trellis_context.h"
 #include "exl3_moe_coop.cuh"
+#include "exl3_moe_common.cuh"
 #include "exl3_vl.cuh"
 #include "engine/core/batch.h"
 #include <cuda_fp16.h>
@@ -676,6 +677,14 @@ void router_mma_sigmoid_kernel(
 }
 
 __global__ void router_zero_u32_kernel( unsigned* p ) { p[threadIdx.x] = 0u; }
+
+// The non-gated experts' activation (NemoChonk) on the heavy path: out = relu( c tanh( in / c ) )^2
+__global__ void moe_relu2c_kernel( const half* __restrict__ in, half* __restrict__ out, size_t n, float c ) {
+	const size_t i = static_cast<size_t>( blockIdx.x ) * blockDim.x + threadIdx.x;
+	if ( i >= n ) return;
+	const float t = fmaxf( c * tanhf( __half2float( in[i] ) / c ), 0.0f );
+	out[i] = __float2half_rn( t * t );
+}
 
 // The persistent kernel's route-out mode (prefill chunks): row pos of route_out holds route pos's down projection in its rotated basis. A warp
 // per (row, 128-wide chunk) sums the row's local routes in route order: each chunk through the 128-point Hadamard (the shuffle of
@@ -1595,6 +1604,7 @@ void MoE::forward(
 		p.bits_tab = weights.bits_dev;
 		p.num_local = E;
 		p.act_limit = act_limit;
+		p.act = weights.act;
 		p.g_trellis = reinterpret_cast<const uint16_t* const*>( d_ptrs + 0 * E );
 		p.g_suh = reinterpret_cast<const half* const*>( d_ptrs + 1 * E );
 		p.g_svh = reinterpret_cast<const half* const*>( d_ptrs + 2 * E );
@@ -1627,6 +1637,7 @@ void MoE::forward(
 		CUDA_CHECK( cudaMemsetAsync( p.out, 0, static_cast<size_t>( rows ) * p.H * sizeof( half ), stream ) );
 #if defined(USE_ROCM)
 		ENGINE_ASSERT( weights.ext_ptrs == nullptr, "MoE::forward (ROCm): the extended trellis (tile starts / gains) runs on the CUDA coop kernels only" );
+		ENGINE_ASSERT( weights.act == 0, "MoE::forward (ROCm): non-gated trellis experts run on the CUDA kernels only" );
 		// Prefill chunks: the routes grouped by expert (the planes buffer, unused here, is its workspace); else blocks of MOE_COOP_MAX_ROWS rows
 		// (the scratch holds that many slots)
 		p.grp_ws = scratch.planes;
@@ -1729,7 +1740,7 @@ void MoE::forward(
 				scratch.state_u,
 				scratch.interm_g,
 				scratch.interm_u,
-				0,
+				weights.act == 1 ? MOE_ACT_RELU2_TANH : MOE_ACT_SILU,   // non-gated experts (NemoChonk): up alone, the tanh-clamped squared ReLU
 				K_gate, K_up, K_down,
 				gate_trellis, gate_suh, gate_svh,
 				up_trellis, up_suh, up_svh,
@@ -1777,9 +1788,12 @@ void MoE::forward(
 				const pod::LinearWeight& u = weights.up[h.e];
 				const pod::LinearWeight& d = weights.down[h.e];
 				// an extended trellis's tile starts (w3) and gains (w4) go with its codes
-				LinearTrellis::forward_recon( tx, g.w0, g.w1, g.w2, tg, g.bits, g.mcg, g.mul1, stream, g.volta_tiles, g.w3.ptr<const uint16_t>(), g.w4.ptr<const uint8_t>() );
 				LinearTrellis::forward_recon( tx, u.w0, u.w1, u.w2, tu, u.bits, u.mcg, u.mul1, stream, u.volta_tiles, u.w3.ptr<const uint16_t>(), u.w4.ptr<const uint8_t>() );
-				SwiGLU::forward( tg, tu, ta, stream, act_limit );
+				if ( weights.act == 1 ) moe_relu2c_kernel<<<static_cast<unsigned>( ( static_cast<size_t>( c ) * Iw + 255 ) / 256 ), 256, 0, stream>>>( hb.yu, hb.ya, static_cast<size_t>( c ) * Iw, act_limit );
+				else {
+					LinearTrellis::forward_recon( tx, g.w0, g.w1, g.w2, tg, g.bits, g.mcg, g.mul1, stream, g.volta_tiles, g.w3.ptr<const uint16_t>(), g.w4.ptr<const uint8_t>() );
+					SwiGLU::forward( tg, tu, ta, stream, act_limit );
+				}
 				LinearTrellis::forward_recon( ta, d.w0, d.w1, d.w2, td, d.bits, d.mcg, d.mul1, stream, d.volta_tiles, d.w3.ptr<const uint16_t>(), d.w4.ptr<const uint8_t>() );
 				moe_scatter_add_kernel<<<c, 256, 0, stream>>>( hb.yd, hb.tok + off, hb.w + off, out.ptr<half>(), H );
 			}

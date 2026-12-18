@@ -42,6 +42,7 @@ struct MoeCoopParams {
 	const uint8_t* bits_tab;            // or per expert: [gate | up | down][num_local] widths (null: the three above)
 	int num_local;
 	float act_limit;
+	int act;                            // 0 SwiGLU (gate and up); 1 non-gated (NemoChonk): up alone, relu( c tanh( u / c ) )^2 with c = act_limit
 	const uint16_t* const* g_trellis; const half* const* g_suh; const half* const* g_svh;
 	const uint16_t* const* u_trellis; const half* const* u_suh; const half* const* u_svh;
 	const uint16_t* const* d_trellis; const half* const* d_suh; const half* const* d_svh;

@@ -261,6 +261,7 @@ private:
 	int* topk_idx_ = nullptr;
 	backend::half_t* topk_w_ = nullptr;
 	pod::MoEScratch moe_scratch_{};
+	void* fp4_ws_ = nullptr;   // the MXFP4 experts' scratch
 
 	pod::TensorView hfin_;          // [R, H] fp16: the final normed rows of the last forward (every row while the MTP head is on)
 

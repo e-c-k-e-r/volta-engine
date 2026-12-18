@@ -5,6 +5,7 @@
 #define ACT_SILU 0
 #define ACT_GELU 1
 #define ACT_RELU2_NOGATE 2
+#define ACT_RELU2_TANH 3   // non-gated: relu( c tanh( u / c ) )^2, c = act_limit
 
 __device__ inline void shuffle_had_f4x32( float& h0, float& h1, float& h2, float& h3, const int lane_id ) {
 	#pragma unroll
@@ -274,7 +275,7 @@ inline __device__ void had_hf_r_128_guad_inner(
 	vu.x = __hmul2( vu.x, scales_u.x );
 	vu.y = __hmul2( vu.y, scales_u.y );
 
-	if ( act_function != ACT_RELU2_NOGATE ) {
+	if ( act_function != ACT_RELU2_NOGATE && act_function != ACT_RELU2_TANH ) {
 		vg = ( (half4*) input_ptr_g )[t];
 		vg = had( vg );
 		half4 scales_g = ( (half4*) post_scale_g )[i];
@@ -295,10 +296,16 @@ inline __device__ void had_hf_r_128_guad_inner(
 			vg.x = __hmax2( vu.x, __float2half2_rn( 0.0f ) );
 			vg.y = __hmax2( vu.y, __float2half2_rn( 0.0f ) );
 		} break;
+		case ACT_RELU2_TANH: {   // t = relu( c tanh( u / c ) ) in both, so the product below is t^2
+			const float2 a = __half22float2( vu.x ), b = __half22float2( vu.y );
+			const float c = act_limit, ic = 1.0f / act_limit;
+			vu.x = vg.x = __floats2half2_rn( fmaxf( c * tanhf( a.x * ic ), 0.0f ), fmaxf( c * tanhf( a.y * ic ), 0.0f ) );
+			vu.y = vg.y = __floats2half2_rn( fmaxf( c * tanhf( b.x * ic ), 0.0f ), fmaxf( c * tanhf( b.y * ic ), 0.0f ) );
+		} break;
 		default: break;
 	}
 
-	if ( act_limit != 0.0f ) {
+	if ( act_limit != 0.0f && act_function != ACT_RELU2_TANH ) {
 		vu.x = __hmax2( vu.x, __float2half2_rn( -act_limit ) );
 		vu.y = __hmax2( vu.y, __float2half2_rn( -act_limit ) );
 		vu.x = __hmin2( vu.x, __float2half2_rn( act_limit ) );

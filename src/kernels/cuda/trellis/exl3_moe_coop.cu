@@ -63,6 +63,12 @@ __device__ __forceinline__ float act_gate( float g, float u, float limit ) {
 	return x * u;
 }
 
+// The non-gated activation (NemoChonk): relu( c tanh( u / c ) )^2
+__device__ __forceinline__ float act_relu2c( float u, float c ) {
+	const float t = fmaxf( c * tanhf( u / c ), 0.0f );
+	return t * t;
+}
+
 // 128-element Hadamard across the warp on 4 values per lane
 __device__ __forceinline__ void had128( float& v0, float& v1, float& v2, float& v3, int lane ) {
 	const float s0 = v0 + v1;
@@ -1114,12 +1120,13 @@ void rot_kernel( const MoeCoopParams p ) {
 	const int chunks = p.H / 128;
 	const int slots = p.bsz * p.topk;
 	if ( blockIdx.x == 0 ) build_runs( p, sh_order, sh_local, sh_scan, sh_res );
+	const int pairs = p.act == 1 ? 1 : 2;   // non-gated experts: the up projection's input alone
 	const int item = blockIdx.x * ( THREADS / 32 ) + warp;
-	if ( item >= slots * chunks * 2 ) return;
-	const int s = item / ( chunks * 2 );
-	const int rem = item % ( chunks * 2 );
-	const int c = rem / 2;
-	const bool is_gate = ( rem % 2 ) == 0;
+	if ( item >= slots * chunks * pairs ) return;
+	const int s = item / ( chunks * pairs );
+	const int rem = item % ( chunks * pairs );
+	const int c = rem / pairs;
+	const bool is_gate = pairs == 2 && ( rem % 2 ) == 0;
 	const SlotInfo si = slot_info( p, s );
 	if ( !si.active ) return;
 	const half* suh = ( is_gate ? p.g_suh : p.u_suh )[si.local];
@@ -1173,8 +1180,9 @@ void a_kernel( const MoeCoopParams p ) {
 	for ( int i = blockIdx.x * THREADS + threadIdx.x; i < p.ctr_b_len; i += gridDim.x * THREADS ) p.ctr_b[i] = 0;
 
 	const int item = blockIdx.x;
-	const bool is_gate = ( item % 2 ) == 0;
-	const int rem = item / 2;
+	const int pairs = p.act == 1 ? 1 : 2;   // non-gated experts: up items alone
+	const bool is_gate = pairs == 2 && ( item % 2 ) == 0;
+	const int rem = item / pairs;
 	const int ks = rem % p.ksplit_a;                 // split-k index: partial output rows
 	const int rem2 = rem / p.ksplit_a;
 	const int run_idx = rem2 / ng;
@@ -1182,7 +1190,7 @@ void a_kernel( const MoeCoopParams p ) {
 	int nrows = 0;
 	if ( !read_run( p, run_idx, sh_rows, nrows ) ) return;
 	const int local = slot_info( p, sh_rows[0] ).local;
-	if ( p.heat != nullptr && threadIdx.x == 0 && is_gate && ks == 0 && group == 0 ) atomicAdd( &p.heat[local], static_cast<uint32_t>( nrows ) );
+	if ( p.heat != nullptr && threadIdx.x == 0 && ( is_gate || pairs == 1 ) && ks == 0 && group == 0 ) atomicAdd( &p.heat[local], static_cast<uint32_t>( nrows ) );
 	const int kslices_all = p.H / 16;
 	const int k_begin = kslices_all * ks / p.ksplit_a;
 	const int k_end = kslices_all * ( ks + 1 ) / p.ksplit_a;
@@ -1237,7 +1245,7 @@ void a_kernel( const MoeCoopParams p ) {
 		for ( int j = 0; j < CPB; ++j ) {
 			const int s = sh_rows[r];
 			const int chunk = ( group * CPB + j ) / GPC;
-			if ( !arrive_last( p.ctr_a + static_cast<size_t>( s ) * ( p.I / 128 ) + chunk, GPC * 2 * p.ksplit_a, &sh_flag ) ) continue;
+			if ( !arrive_last( p.ctr_a + static_cast<size_t>( s ) * ( p.I / 128 ) + chunk, GPC * pairs * p.ksplit_a, &sh_flag ) ) continue;
 			if ( warp == 0 ) {
 				const int col = chunk * 128 + lane * 4;
 				const size_t off = static_cast<size_t>( s ) * p.I + col;
@@ -1257,15 +1265,23 @@ void a_kernel( const MoeCoopParams p ) {
 				had128( u0, u1, u2, u3, lane );
 				scale_h4( p.u_svh[local] + col, u0, u1, u2, u3 );
 
-				float g0, g1, g2, g3;
-				load_sum( p.gu_g, g0, g1, g2, g3 );
-				had128( g0, g1, g2, g3, lane );
-				scale_h4( p.g_svh[local] + col, g0, g1, g2, g3 );
-
-				float a0 = act_gate( g0, u0, p.act_limit );
-				float a1 = act_gate( g1, u1, p.act_limit );
-				float a2 = act_gate( g2, u2, p.act_limit );
-				float a3 = act_gate( g3, u3, p.act_limit );
+				float a0, a1, a2, a3;
+				if ( pairs == 1 ) {
+					a0 = act_relu2c( u0, p.act_limit );
+					a1 = act_relu2c( u1, p.act_limit );
+					a2 = act_relu2c( u2, p.act_limit );
+					a3 = act_relu2c( u3, p.act_limit );
+				}
+				else {
+					float g0, g1, g2, g3;
+					load_sum( p.gu_g, g0, g1, g2, g3 );
+					had128( g0, g1, g2, g3, lane );
+					scale_h4( p.g_svh[local] + col, g0, g1, g2, g3 );
+					a0 = act_gate( g0, u0, p.act_limit );
+					a1 = act_gate( g1, u1, p.act_limit );
+					a2 = act_gate( g2, u2, p.act_limit );
+					a3 = act_gate( g3, u3, p.act_limit );
+				}
 
 				scale_h4( p.d_suh[local] + col, a0, a1, a2, a3 );
 				had128( a0, a1, a2, a3, lane );
@@ -1442,8 +1458,9 @@ void exl3_moe_coop_launch( const MoeCoopParams& p_in, int device, cudaStream_t s
 
 	// The split-k factor is sized for the one-row grid and kept for every row count: it sets the order in which a row's partial
 	// sums are added, and a row's result must not depend on how many other rows share the call (speculative verify == plain decode)
-	const int base_a = slots * 2 * ( p.I / tcols );
-	p.ksplit_a = pick_ksplit( p.topk * 2 * ( p.I / tcols ), p.H / 16, MOE_COOP_KSPLIT_MAX, num_sms );
+	const int pairs = p.act == 1 ? 1 : 2;   // non-gated experts: the up projection alone
+	const int base_a = slots * pairs * ( p.I / tcols );
+	p.ksplit_a = pick_ksplit( p.topk * pairs * ( p.I / tcols ), p.H / 16, MOE_COOP_KSPLIT_MAX, num_sms );
 	// 4 bpw experts (Flash-Next, top 10): the base count already exceeds the SM count, but few of the slots are local to a rank, so the
 	// resident blocks sit on long serial k-loops; two k-halves cut a call from ~76 to ~50 us at 1-4 local routes
 	if ( p.bits == 4 ) p.ksplit_a = MAX( p.ksplit_a, MIN( 2, MOE_COOP_KSPLIT_MAX ) );
@@ -1490,7 +1507,7 @@ void exl3_moe_coop_launch( const MoeCoopParams& p_in, int device, cudaStream_t s
 	// The opt-in limit (96 KB on SM70): DeepSeek-V4.1's hidden 5120 with the 4-row int8 stage needs more than 64 KB for stage A
 	ENGINE_ASSERT( smem_a <= 96 * 1024 && smem_b <= 96 * 1024, "exl3_moe_coop: shared memory above the opt-in limit" );
 	if ( p.a_global ) {
-		const int rot_warps = slots * ( p.H / 128 ) * 2;
+		const int rot_warps = slots * ( p.H / 128 ) * pairs;
 		rot_kernel<<<dim3( MAX( 1, CEIL_DIVIDE( rot_warps, THREADS / 32 ) ) ), dim3( THREADS ), 0, stream>>>( p );
 	}
 	using exl3_moe_coop_ns::launch_ab;

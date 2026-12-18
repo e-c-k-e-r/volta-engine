@@ -325,7 +325,7 @@ bool NemoChonkPipeline::init( int device_id, pod::MemoryArena& arena, engine::co
 	topk_idx_ = static_cast<int*>( engine::core::arena_alloc( arena, static_cast<size_t>( R ) * c.top_k * sizeof( int ) ) );
 	topk_w_ = static_cast<backend::half_t*>( engine::core::arena_alloc( arena, static_cast<size_t>( R ) * c.top_k * sizeof( backend::half_t ) ) );
 	moe_scratch_ = pod::MoEScratch{};
-	moe_scratch_.fp4_ws = engine::core::arena_alloc( arena, engine::modules::FP4MoE::scratch_bytes( c.top_k, c.latent, expert_inter_ ) );
+	moe_scratch_.fp4_ws = fp4_ws_ = engine::core::arena_alloc( arena, engine::modules::FP4MoE::scratch_bytes( c.top_k, c.latent, expert_inter_ ) );
 	hfin_ = t16( R, H );
 	if ( mtp_on_ ) {
 		mtp_emb_ = t16( R, H );
@@ -648,8 +648,19 @@ bool NemoChonkPipeline::load_experts( engine::loader::SafeTensorsRepo& repo, con
 	const NemoChonkConfig& c = config_;
 	const int E = c.num_experts, L = static_cast<int>( layers.size() );
 	if ( L == 0 ) return true;
-	const size_t codes = static_cast<size_t>( expert_inter_ ) * c.latent;   // up [inter, latent / 2] and down [latent, inter / 2] code bytes
-	const size_t scales = codes / 16;                                      // one E8M0 byte per 32 values of each
+	// EXL3 experts (volta_quantize: <expert>.w1 / .w2 as trellises) or the release's MXFP4
+	char nm[256];
+	std::snprintf( nm, sizeof( nm ), "%s.experts.0.w1.trellis", layers[0].fpre.c_str() );
+	const pod::SafeTensorMeta* tm = repo.find( nm );
+	const bool trellis = tm != nullptr;   // the residency plan sizes the experts as the first layer stores them
+	size_t codes = static_cast<size_t>( expert_inter_ ) * c.latent;   // MXFP4: up [inter, latent / 2] and down [latent, inter / 2] code bytes
+	size_t scales = codes / 16;                                         // one E8M0 byte per 32 values of each
+	if ( trellis ) {   // a rank's slice of both trellises; the suh / svh vectors beside them
+		std::snprintf( nm, sizeof( nm ), "%s.experts.0.w2.trellis", layers[0].fpre.c_str() );
+		const pod::SafeTensorMeta* dm = repo.find( nm );
+		codes = ( tm->size_bytes + ( dm != nullptr ? dm->size_bytes : tm->size_bytes ) ) / tp_;
+		scales = static_cast<size_t>( 2 ) * ( expert_inter_ + c.latent ) * sizeof( backend::half_t ) * 2;
+	}
 	size_t reserve = 256ull << 20;
 	if ( rank_ == 0 ) reserve += engine::models::NemoChonkVisionTower::arena_bytes( model_dir, runtime::options().max_image_tokens );
 	const size_t left = arena_->total_bytes > arena_->offset_bytes ? arena_->total_bytes - arena_->offset_bytes : 0;
@@ -673,22 +684,33 @@ bool NemoChonkPipeline::load_experts( engine::loader::SafeTensorsRepo& repo, con
 			host / 1073741824.0 );
 	}
 	const int i0 = rank_ * expert_inter_;
-	char nm[256];
 	int missing = 0;
 	const size_t before = arena_->offset_bytes;
+	bool any_trellis = false;
 	for ( const MoeLayer& ml : layers ) {
 		pod::MoELayerWeights& ex = *ml.ex;
+		std::snprintf( nm, sizeof( nm ), "%s.experts.0.w1.trellis", ml.fpre.c_str() );
+		const bool trellis = repo.find( nm ) != nullptr;   // per layer: a checkpoint may hold some layers quantized (volta_quantize --only)
+		any_trellis = any_trellis || trellis;
+		if ( trellis ) ex.type = pod::QuantType::TRELLIS;
 		for ( int e = 0; e < E; ++e ) {
 			pod::MemoryArena* code_arena = e < resident ? nullptr : &host_arena_;
 			std::snprintf( nm, sizeof( nm ), "%s.experts.%d.w1", ml.fpre.c_str(), e );
-			ex.up[e] = repo.load_mxfp4( nm, *arena_, 1, i0, expert_inter_, stream, code_arena );
+			ex.up[e] = trellis ? repo.load_linear_slice( nm, *arena_, 4, 1, rank_, tp_, stream, code_arena ) : repo.load_mxfp4( nm, *arena_, 1, i0, expert_inter_, stream, code_arena );
 			if ( !ex.up[e].is_valid() ) { LOG_ERROR( "[RANK %d] MISSING: %s\n", rank_, nm ); ++missing; }
 			std::snprintf( nm, sizeof( nm ), "%s.experts.%d.w2", ml.fpre.c_str(), e );
-			ex.down[e] = repo.load_mxfp4( nm, *arena_, 0, i0, expert_inter_, stream, code_arena );
+			ex.down[e] = trellis ? repo.load_linear_slice( nm, *arena_, 4, 0, rank_, tp_, stream, code_arena ) : repo.load_mxfp4( nm, *arena_, 0, i0, expert_inter_, stream, code_arena );
 			if ( !ex.down[e].is_valid() ) { LOG_ERROR( "[RANK %d] MISSING: %s\n", rank_, nm ); ++missing; }
+			if ( trellis ) ex.gate[e] = ex.up[e];   // non-gated: the kernels' width and tile checks read the gate, which names the up projection
 		}
 		ex.host_experts = resident < E;
 		if ( missing == 0 ) engine::modules::MoE::init_device_ptrs( ex, *arena_, stream );
+	}
+	if ( any_trellis && missing == 0 ) {   // the trellis kernels' scratch (the MXFP4 one stays for the layers still MXFP4)
+		const NemoChonkConfig& cc = config_;
+		moe_scratch_ = engine::modules::MoE::alloc_scratch( *arena_, E, cc.top_k, cc.latent, expert_inter_, pod::MAX_ROWS, false );
+		moe_scratch_.fp4_ws = fp4_ws_;
+		if ( rank_ == 0 ) LOG_INFO( "[nemochonk] routed experts: EXL3 trellises in some or all layers\n" );
 	}
 	*bytes = arena_->offset_bytes - before + host_arena_.offset_bytes;
 	return missing == 0;

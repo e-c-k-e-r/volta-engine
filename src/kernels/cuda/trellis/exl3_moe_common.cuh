@@ -6,6 +6,7 @@
 #define MOE_ACT_SILU 0
 #define MOE_ACT_GELU 1
 #define MOE_ACT_RELU2_NOGATE 2
+#define MOE_ACT_RELU2_TANH 3   // non-gated: relu( c tanh( u / c ) )^2 with c = act_limit (NemoChonk)
 
 #define MOE_SMS_PER_EXPERT 8
 #define MOE_MAX_SMS_PER_EXPERT 32

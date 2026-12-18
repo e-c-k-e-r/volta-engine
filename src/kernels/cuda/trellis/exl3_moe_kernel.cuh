@@ -296,7 +296,7 @@ void exl3_moe_kernel( EXL3_MOE_KERNEL_ARGS, const MoeExtTables ext_tables ) {
 	locks += group_idx * MAX( hidden_dim, intermediate_dim ) / 128;
 
 	int ticket = group_idx;
-	const bool gated = ( act_function != MOE_ACT_RELU2_NOGATE );
+	const bool gated = ( act_function != MOE_ACT_RELU2_NOGATE && act_function != MOE_ACT_RELU2_TANH );
 
 	auto eval_one_expert = [&]( int expert_idx, int start, int token_count ) {
 		const uint16_t* exp_gate_trellis = gate_trellis[expert_idx];

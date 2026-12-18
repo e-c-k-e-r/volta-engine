@@ -13,7 +13,7 @@ the tests are described in [TESTS.md](TESTS.md). `gate.sh sass` fingerprints eve
 | Dequantize for large M (recon + the FP16 GEMM) | `reconstruct.cu`, `exl3_dq.cuh`, `codebook.cuh` | `test_trellis`, `test_ops_linear`, `test_trellis_layout` |
 | Extended trellis decode (tile start states, tile gains) | `exl3_dq_ext.cuh` | `test_exl3_encode`, `test_moe` (`MOE_SYNTH=1 MOE_EXT=1`) |
 | Hadamard rotation | `hadamard.cu`, `hadamard_inner.cuh` | `test_trellis` |
-| Fused MoE (persistent and cooperative, int8 tile; prefill chunks write each route's down projection to its own row, summed per token by `moe.cu`'s combine kernel) | `exl3_moe_kernel.cuh`, `exl3_moe_launch.cu`, `exl3_moe_coop.cu`, `exl3_moe_common.cuh` | `test_moe`, `test_ops_moe`, `bench_moe_prefill`, `bench_moe_routes` |
+| Fused MoE (persistent and cooperative, int8 tile; prefill chunks write each route's down projection to its own row, summed per token by `moe.cu`'s combine kernel; non-gated experts, NemoChonk: up alone and the tanh-clamped squared ReLU) | `exl3_moe_kernel.cuh`, `exl3_moe_launch.cu`, `exl3_moe_coop.cu`, `exl3_moe_common.cuh` | `test_moe`, `test_ops_moe`, `bench_moe_prefill`, `bench_moe_routes` |
 | Volta tile order copies (every unit above compiled a second time in namespace `exl3_vl` on SM_70 builds) | `exl3_vl.cuh`, `exl3_vl_prelude.cuh`, `exl3_vl_unit.cu.in` | `test_trellis_order`, `bench_trellis_order` |
 | Workspace state | `trellis_context.cu/.h` | used by every kernel above |
 | Quantizer: trellis encoder (Viterbi over a tile's ring, integer and half-integer rates) and the GPU quantization steps (`engine_quant`) | `quant/exl3_encode*.cu`, `quant/exl3_encode_kernel.cuh`, `quant/exl3_quantize.cu` | `test_exl3_encode`, `test_exl3_quantize` |

@@ -374,8 +374,10 @@ build/volta_server --config configs/deepseek_v41.json
 * Images: the checkpoint's Pixtral tower on rank 0 (3.4 GiB with the scratch for `max_image_tokens` 1024; [FEATURES.md](FEATURES.md#multimodal)).
   mistral_common's preprocessing; an image's span is ( `[IMG]` * w + `[IMG_BREAK]` ) * h with the last break `[IMG_END]`. A larger budget than the
   default 1024 tokens is needed for mistral_common's full 1540-pixel sides (3025 tokens).
-* Not implemented: the Flash model (`NemoChonk-Flash-422B-A24B`: its router bias on the logits, and its size needs a conversion), EXL3 and NVFP4
-  conversions.
+* EXL3 experts: `volta_quantize` quantizes the routed experts from the release's MXFP4 (calibration and route dump from `test_ppl --calibrate`,
+  [QUANTIZATION.md](QUANTIZATION.md)); the pipeline loads a layer's experts as trellises where the checkpoint has them (the others MXFP4) and runs them
+  on the trellis MoE kernels' non-gated form.
+* Flash (`NemoChonk-Flash-422B-A24B`): the router's bias on the logits is implemented; its experts do not fit the GPUs unquantized (`expert_cache`).
 * Defaults: `max_seq` 32768, `max_slots` 2.
 
 ```
