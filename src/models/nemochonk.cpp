@@ -477,6 +477,14 @@ bool NemoChonkPipeline::load_weights( const char* model_dir, backend::stream_t s
 		arena_->offset_bytes = mark;
 		return pod::LinearWeight::make_fp16( view2( base, pod::DType::FP16, kt, n ) );
 	};
+	// nvfp4_dense: groups of the BF16 dense weights quantized to NVFP4 at load (round to nearest): gdp (the Gated DeltaProduct projections),
+	// head, latent (the routed experts' latent down projection), or all
+	const std::string& nv_groups = runtime::options().nvfp4_dense;
+	auto nv_on = [&]( const char* g ) { return nv_groups == "all" || ( "," + nv_groups + "," ).find( std::string( "," ) + g + "," ) != std::string::npos; };
+	auto nv_check = [&]( const pod::LinearWeight& w, const std::string& name ) {
+		if ( !w.is_valid() ) miss( name.c_str() );
+		return w;
+	};
 	auto wide_read = [&]( const char* name, NemoChonk::WideRead& rd ) {
 		std::vector<float> f;
 		if ( !host_floats( repo, name, f ) || static_cast<int>( f.size() ) != c.streams ) { miss( name ); return; }
@@ -499,7 +507,8 @@ bool NemoChonkPipeline::load_weights( const char* model_dir, backend::stream_t s
 	if ( runtime::options().embed_host ) embed_table_ = repo.shared_host_bf16( "tok_embeddings.weight", stream );
 	if ( !embed_table_.data ) embed_table_ = repo.load( "tok_embeddings.weight", *arena_, stream, pod::DType::BF16 );
 	if ( !embed_table_.data ) miss( "tok_embeddings.weight" );
-	lm_head_ = check( repo.load_linear_slice_padded( "output", *arena_, 16, rank_, tp, lm_shard_cols_ - lm_shard_real_cols_, stream ), "output" );
+	lm_head_ = nv_on( "head" ) ? nv_check( repo.quantize_nvfp4_slice( "output", *arena_, true, rank_, tp, lm_shard_cols_, stream ), "output" )
+	                           : check( repo.load_linear_slice_padded( "output", *arena_, 16, rank_, tp, lm_shard_cols_ - lm_shard_real_cols_, stream ), "output" );
 	final_norm_ = dense( "norm.weight" );
 	wide_read( "wide_residual_readout.read_logit", final_read_ );
 
@@ -522,16 +531,31 @@ bool NemoChonkPipeline::load_weights( const char* model_dir, backend::stream_t s
 		b.mix_norm = dense( at( mpre, "attention_norm.weight" ) );
 		if ( !b.attn ) {
 			int rows = 0;
-			// [q | k | v | output gate] rows: one GEMV at a decode row, the [q | k | v] and gate row ranges apart at more rows (the same sums)
-			const std::vector<std::string> qkvz = { mpre + ".attention.wq.weight", mpre + ".attention.wk.weight", mpre + ".attention.wv.weight",
-				mpre + ".attention.wo_gate.weight" };
-			if ( void* p = rows_concat( qkvz, H, &rows ) ) {
-				ENGINE_ASSERT( rows == gdp_ch_ + gdp_v_, "NemoChonkPipeline: the GDP projection rows do not match the heads" );
-				b.qkvz = pod::LinearWeight::make_fp16( view2( p, pod::DType::FP16, H, rows ) );
-				b.qkv = pod::LinearWeight::make_fp16( view2( p, pod::DType::FP16, H, gdp_ch_ ) );
-				b.z = pod::LinearWeight::make_fp16( view2( static_cast<backend::half_t*>( p ) + static_cast<size_t>( gdp_ch_ ) * H, pod::DType::FP16, H, gdp_v_ ) );
+			if ( nv_on( "gdp" ) ) {   // [q | k | v] of this rank's heads under one global scale, the output gate and the out projection apart
+				const std::string base[3] = { mpre + ".attention.wq", mpre + ".attention.wk", mpre + ".attention.wv" };
+				const char* names[3] = { base[0].c_str(), base[1].c_str(), base[2].c_str() };
+				int nb[3] = {}, nc[3] = {};
+				for ( int i = 0; i < 3; ++i ) {
+					const pod::SafeTensorMeta* m = repo.find( ( base[i] + ".weight" ).c_str() );
+					nc[i] = m != nullptr ? static_cast<int>( m->shape[0] ) / tp : 0;
+					nb[i] = rank_ * nc[i];
+				}
+				b.qkv = nv_check( repo.quantize_nvfp4_concat( names, nb, nc, 3, 0, H, 0, *arena_, stream ), base[0] );
+				b.z = nv_check( repo.quantize_nvfp4_slice( at( mpre, "attention.wo_gate" ), *arena_, true, rank_, tp, 0, stream ), mpre + ".attention.wo_gate" );
+				b.wo = nv_check( repo.quantize_nvfp4_slice( at( mpre, "attention.wo" ), *arena_, false, rank_, tp, 0, stream ), mpre + ".attention.wo" );
 			}
-			b.wo = load_row( at( mpre, "attention.wo" ) );
+			else {
+				// [q | k | v | output gate] rows: one GEMV at a decode row, the [q | k | v] and gate row ranges apart at more rows (the same sums)
+				const std::vector<std::string> qkvz = { mpre + ".attention.wq.weight", mpre + ".attention.wk.weight", mpre + ".attention.wv.weight",
+					mpre + ".attention.wo_gate.weight" };
+				if ( void* p = rows_concat( qkvz, H, &rows ) ) {
+					ENGINE_ASSERT( rows == gdp_ch_ + gdp_v_, "NemoChonkPipeline: the GDP projection rows do not match the heads" );
+					b.qkvz = pod::LinearWeight::make_fp16( view2( p, pod::DType::FP16, H, rows ) );
+					b.qkv = pod::LinearWeight::make_fp16( view2( p, pod::DType::FP16, H, gdp_ch_ ) );
+					b.z = pod::LinearWeight::make_fp16( view2( static_cast<backend::half_t*>( p ) + static_cast<size_t>( gdp_ch_ ) * H, pod::DType::FP16, H, gdp_v_ ) );
+				}
+				b.wo = load_row( at( mpre, "attention.wo" ) );
+			}
 			const std::vector<std::string> conv = { mpre + ".attention.q_conv1d.weight", mpre + ".attention.k_conv1d.weight", mpre + ".attention.v_conv1d.weight" };
 			if ( void* p = rows_concat( conv, 4, &rows ) ) b.conv_w = view2( p, pod::DType::FP16, rows, 4 );
 			const std::vector<std::string> gates = { mpre + ".attention.w_decay.weight", mpre + ".attention.w_beta.weight" };
@@ -574,7 +598,8 @@ bool NemoChonkPipeline::load_weights( const char* model_dir, backend::stream_t s
 		if ( !b.router_rows.data ) miss( at( fpre, "gate.weight" ) );
 		b.router_bias = repo.load( at( fpre, "router_biases" ), *arena_, stream, pod::DType::FP32 );
 		if ( !b.router_bias.data ) miss( at( fpre, "router_biases" ) );
-		b.down = load_full( at( fpre, "routed_expert_down_proj" ) );
+		b.down = nv_on( "latent" ) ? nv_check( repo.quantize_nvfp4_slice( at( fpre, "routed_expert_down_proj" ), *arena_, true, 0, 1, 0, stream ), fpre + ".routed_expert_down_proj" )
+		                           : load_full( at( fpre, "routed_expert_down_proj" ) );
 		b.lat_norm = dense( at( fpre, "routed_expert_norm.weight" ) );
 		b.sh_w1 = load_col( at( fpre, "shared_experts.w1" ) );
 		b.ffn_out = cols_concat( { fpre + ".shared_experts.w2", fpre + ".routed_expert_up_proj" } );
@@ -758,7 +783,7 @@ void NemoChonkPipeline::gdp_forward( const NemoChonkBlock& b, int m, backend::st
 	pod::TensorView x = view2( xin_.data, pod::DType::FP16, m, H );
 	pod::TensorView qkv = view2( qkv_.data, pod::DType::FP16, m, gdp_ch_ );
 	backend::half_t* zp = qkv_.ptr<backend::half_t>() + static_cast<size_t>( m == 1 ? 1 : m ) * gdp_ch_;
-	if ( m == 1 ) {
+	if ( m == 1 && b.qkvz.is_valid() ) {
 		pod::TensorView qz = view2( qkv_.data, pod::DType::FP16, 1, gdp_ch_ + gdp_v_ );
 		engine::modules::Linear::forward( x, b.qkvz, qz, stream );
 	}
