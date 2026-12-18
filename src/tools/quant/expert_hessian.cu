@@ -37,6 +37,14 @@ __global__ void k_swiglu( float* g, const float* u, size_t n, float limit ) {
 	}
 }
 
+// g <- relu( c tanh( g / c ) )^2, in place (a non-gated expert's activation)
+__global__ void k_relu2c( float* g, size_t n, float c ) {
+	for ( size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x ) {
+		const float a = fmaxf( c * tanhf( g[i] / c ), 0.0f );
+		g[i] = a * a;
+	}
+}
+
 // out (c x n) = a (c x n) times w[r] per row r
 __global__ void k_rows_times( const float* a, const float* w, int c, int n, float* out ) {
 	for ( size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < (size_t) c * n; i += (size_t) gridDim.x * blockDim.x ) out[i] = a[i] * w[i / n];
@@ -237,7 +245,7 @@ bool ExpertHessian::compute( const void* x, int64_t rows, int hidden, const floa
 	g_ = static_cast<float*>( gb );
 	half* wg = static_cast<half*>( w16_ );
 	half* wu = wg + wn;
-	k_to_f16<<<blocks_for( wn ), 256, 0, st>>>( gate, wg, wn );
+	if ( gate ) k_to_f16<<<blocks_for( wn ), 256, 0, st>>>( gate, wg, wn );
 	k_to_f16<<<blocks_for( wn ), 256, 0, st>>>( up, wu, wn );
 	const size_t hh = static_cast<size_t>( inter ) * inter;
 	CUDA_CHECK( cudaMemsetAsync( H, 0, hh * sizeof( float ), st ) );
@@ -254,12 +262,19 @@ bool ExpertHessian::compute( const void* x, int64_t rows, int hidden, const floa
 		const int c = static_cast<int>( rows - r0 < CHUNK ? rows - r0 : CHUNK );
 		const half* xc = static_cast<const half*>( x ) + static_cast<size_t>( r0 ) * hidden;
 		// Row-major G (c x inter) = x (c x hidden) W (hidden x inter): the column-major product W^T-view times x-view
-		EH_BLAS( cublasGemmEx( blas, CUBLAS_OP_N, CUBLAS_OP_N, inter, c, hidden, &one, wg, CUDA_R_16F, inter, xc, CUDA_R_16F, hidden, &zero, G,
-			CUDA_R_32F, inter, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP ) );
-		EH_BLAS( cublasGemmEx( blas, CUBLAS_OP_N, CUBLAS_OP_N, inter, c, hidden, &one, wu, CUDA_R_16F, inter, xc, CUDA_R_16F, hidden, &zero, U,
-			CUDA_R_32F, inter, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP ) );
 		const size_t n = static_cast<size_t>( c ) * inter;
-		k_swiglu<<<blocks_for( n ), 256, 0, st>>>( G, U, n, limit );
+		if ( gate ) {
+			EH_BLAS( cublasGemmEx( blas, CUBLAS_OP_N, CUBLAS_OP_N, inter, c, hidden, &one, wg, CUDA_R_16F, inter, xc, CUDA_R_16F, hidden, &zero, G,
+				CUDA_R_32F, inter, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP ) );
+			EH_BLAS( cublasGemmEx( blas, CUBLAS_OP_N, CUBLAS_OP_N, inter, c, hidden, &one, wu, CUDA_R_16F, inter, xc, CUDA_R_16F, hidden, &zero, U,
+				CUDA_R_32F, inter, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP ) );
+			k_swiglu<<<blocks_for( n ), 256, 0, st>>>( G, U, n, limit );
+		}
+		else {   // non-gated: the up projection's activation alone
+			EH_BLAS( cublasGemmEx( blas, CUBLAS_OP_N, CUBLAS_OP_N, inter, c, hidden, &one, wu, CUDA_R_16F, inter, xc, CUDA_R_16F, hidden, &zero, G,
+				CUDA_R_32F, inter, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP ) );
+			k_relu2c<<<blocks_for( n ), 256, 0, st>>>( G, n, limit );
+		}
 		// H (inter x inter) += A^T A, A = G (c x inter): column-major H = A-view (inter x c) times its transpose
 		EH_BLAS( cublasSgemm( blas, CUBLAS_OP_N, CUBLAS_OP_T, inter, inter, c, &one, G, inter, G, inter, &one, H, inter ) );
 		if ( Haff ) {

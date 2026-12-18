@@ -11,11 +11,14 @@
 namespace engine::tools::quant {
 
 struct Model {
-	std::string type;          // config.json model_type: qwen4_exp, glm5_next, qwen3_5, ...
-	int layers = 0;            // decoder layers
-	int hidden = 0;
+	std::string type;          // config.json model_type: qwen4_exp, glm5_next, qwen3_5, ...; nemochonk from a params.json
+	int layers = 0;            // decoder layers (NemoChonk: sublayers)
+	std::string pattern;       // NemoChonk's hybrid_layer_pattern
+	int hidden = 0;            // the routed experts' input width (NemoChonk: the latent)
 	int experts = 0;
 	float swiglu_limit = 0.0f; // 0: none
+	bool gated = true;         // routed experts with a gate (SwiGLU); false: up alone, then relu( c tanh( u / c ) )^2 with c = relu2_clamp (NemoChonk)
+	float relu2_clamp = 0.0f;
 	int o_groups = 0;          // DeepSeek-V4.1: output groups of wo_a (its slices)
 	bool read( const std::string& template_dir );
 };

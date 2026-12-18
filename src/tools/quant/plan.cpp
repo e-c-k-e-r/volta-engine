@@ -76,6 +76,23 @@ Site layer_site( const std::string& type, const std::string& rest ) {
 bool Model::read( const std::string& dir ) {
 	std::ifstream f( dir + "/config.json" );
 	if ( !f ) {
+		// NemoChonk (Mistral's release): params.json; its routed experts read the latent and are non-gated (the clamped squared ReLU)
+		std::ifstream pf( dir + "/params.json" );
+		if ( pf ) {
+			std::stringstream ps;
+			ps << pf.rdbuf();
+			const auto p = nlohmann::json::parse( ps.str(), nullptr, false );
+			if ( !p.is_discarded() && p.is_object() && p.contains( "hybrid_layer_pattern" ) && p.contains( "moe" ) && p["moe"].is_object() ) {
+				type = "nemochonk";
+				pattern = p.value( "hybrid_layer_pattern", "" );
+				layers = static_cast<int>( pattern.size() );
+				hidden = p["moe"].value( "expert_latent_dim", 0 );
+				experts = p["moe"].value( "num_experts", 0 );
+				gated = false;
+				relu2_clamp = p.value( "squared_relu_tanh_clamp_scale", 0.0f );
+				return hidden > 0 && experts > 0 && relu2_clamp > 0.0f;
+			}
+		}
 		LOG_ERROR( "[volta_quantize] %s has no config.json", dir.c_str() );
 		return false;
 	}
@@ -147,6 +164,27 @@ void deepseek_sources( const Model& m, const std::string& dir, int ranks, PlanTe
 	if ( site >= 0 ) t.hess = site_files( dir, layer, site, per_rank, ranks );
 }
 
+// NemoChonk (nemochonk.cpp's capture, per checkpoint sublayer; an MoE's tensors under its mixer's index): a routed expert's w1 reads the latent
+// (site 1); its w2 the activation of its own rows (route dump: the latent rows, the up projection w1, no gate)
+void nemochonk_sources( const Model& m, const std::string& dir, int ranks, PlanTensor& t ) {
+	(void) m;
+	static const std::regex expert( R"(^layers\.(\d+)\.experts\.(\d+)\.(w1|w2)$)" );
+	std::smatch em;
+	if ( !std::regex_match( t.base, em, expert ) ) return;
+	const int layer = std::stoi( em[1].str() ), e = std::stoi( em[2].str() );
+	t.layer = layer;
+	if ( em[3].str() == "w2" ) {
+		const std::string pre = "layers." + em[1].str() + ".experts";
+		t.down_layer = layer;
+		t.down_expert = e;
+		t.src_layer_prefix = pre;
+		t.src_up = pre + "." + em[2].str() + ".w1";
+		return;
+	}
+	t.gate_up_expert = e;
+	t.hess = site_files( dir, layer, 1, false, ranks );
+}
+
 // The GLM DFly2 drafter (glm5_next_text, AngelSlim's names; glm5_next.cpp's dfly2_hessian_dir capture): per draft layer site 1 the FFN input, which
 // every expert's gate / up projection reads; a down projection takes its activation's Hessian (route dump, the drafter's layers are 0 to 2)
 void glm_dfly2_sources( const Model& m, const std::string& dir, int ranks, PlanTensor& t ) {
@@ -196,6 +234,10 @@ void hessian_sources( const Model& m, const std::string& dir, int ranks, PlanTen
 	if ( dir.empty() ) return;
 	if ( m.type == "deepseek_v41_dfly2" ) {
 		deepseek_dfly2_sources( m, dir, ranks, t );
+		return;
+	}
+	if ( m.type == "nemochonk" ) {
+		nemochonk_sources( m, dir, ranks, t );
 		return;
 	}
 	if ( m.type == "deepseek_v41" ) {

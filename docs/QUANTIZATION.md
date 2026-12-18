@@ -325,9 +325,11 @@ calibration mixed by their token counts; `tests/tools/hess_merge.py --out DIR --
   indexer's `index_qk_proj`), GDN, shared-expert and routed-expert projections and `lm_head`; the router, gates, mixers, PLE, vision tower and MTP block stay as
   the original has them. Experts stacked in the original (`gate_up_proj`, `down_proj`) leave the output once every expert of the layer is quantized, and the
   per-expert trellis tensors are written into that shard.
+  NemoChonk (its `params.json`, no `config.json`): the candidates are the routed experts' `w1` and `w2` (under the MoE's mixer sublayer), read from
+  the MXFP4 the release stores (U8 codes, U8 E8M0 scales in `.weight_scale`); the dense tensors stay BF16.
 * **Hessians.** `--hess` is a capture directory of `test_ppl --calibrate` (`hessian_dir`), mapped to the tensors by the model's sites (above;
   `--ranks` the capture's rank count); the row-parallel inputs' per-rank files form a block diagonal. A routed expert's down projection takes the
-  Hessian of its own activation (the model's SwiGLU, with GLM's limit) over the rows of the route dump (`--route`; `--route-rows` caps the rows per
+  Hessian of its own activation (the model's SwiGLU, with GLM's limit; NemoChonk's non-gated relu( c tanh( u / c ) )^2) over the rows of the route dump (`--route`; `--route-rows` caps the rows per
   layer), computed per layer when its experts are quantized, so no Hessian files are written. `--affinity-eps E` weights the routed experts' Hessians
   by routing as exllamav3 1.6.7's `--moe_affinity_eps` does: a row counts with eps times the expert's mean routing weight plus its routing weight
   where it is routed to the expert, so each expert's gate and up projections get their own input Hessian (from the route dump's rows routed to it) and

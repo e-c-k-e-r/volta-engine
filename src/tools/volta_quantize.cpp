@@ -449,10 +449,13 @@ void worker( Shared& sh, int device, const Exl3QuantOptions& base_opts ) {
 				ok = gate.fit( static_cast<size_t>( hidden ) * inter ) && up.fit( static_cast<size_t>( hidden ) * inter ) &&
 					hsum.fit( static_cast<size_t>( inter ) * inter ) &&
 					timed( t_load, [&] {
-						return src.load( t.src_gate.empty() ? pre + ".gate_proj" : t.src_gate, gate.p, stream ) &&
+						return ( !sh.model->gated || src.load( t.src_gate.empty() ? pre + ".gate_proj" : t.src_gate, gate.p, stream ) ) &&
 							src.load( t.src_up.empty() ? pre + ".up_proj" : t.src_up, up.p, stream );
 					} ) &&
-					timed( t_hess, [&] { return eh.compute( d_x, x_rows, hidden, gate.p, up.p, inter, sh.model->swiglu_limit, hsum.p, stream, rw, ws, a.aff_eps ); } ) &&
+					timed( t_hess, [&] {
+						return eh.compute( d_x, x_rows, hidden, sh.model->gated ? gate.p : nullptr, up.p, inter, sh.model->gated ? sh.model->swiglu_limit : sh.model->relu2_clamp,
+							hsum.p, stream, rw, ws, a.aff_eps );
+					} ) &&
 					timed( t_factor, [&] {
 						return engine::quant::exl3_input_factor( factor, hsum.p, inter, x_rows, a.sigma_reg, hash64( t.base + "#in", a.seed ), stream, !a.scaled );
 					} );
@@ -755,6 +758,15 @@ std::vector<std::string> src_candidates( const q::Model& m, q::SourceWeights& sr
 		out.push_back( "lm_head" );
 		return out;
 	}
+	if ( m.type == "nemochonk" ) {
+		// NemoChonk: the routed experts of every MoE (under its mixer's sublayer, the character before the E); the dense tensors stay BF16
+		for ( int l = 1; l < static_cast<int>( m.pattern.size() ); ++l ) {
+			if ( m.pattern[l] != 'E' ) continue;
+			for ( int e = 0; e < m.experts; ++e )
+				for ( const char* w : { ".w1", ".w2" } ) out.push_back( "layers." + std::to_string( l - 1 ) + ".experts." + std::to_string( e ) + w );
+		}
+		return out;
+	}
 	if ( m.type != "deepseek_v41" ) return out;
 	for ( int l = 0; l < m.layers; ++l ) {
 		const std::string p = "layers." + std::to_string( l ) + ".";
@@ -843,7 +855,7 @@ bool assemble_src( const Args& a, const std::vector<q::PlanTensor>& plan, int& k
 			if ( done_owner.count( name ) ) return name;   // a stacked expert tensor whose experts are all quantized
 			const size_t dot = name.rfind( '.' );
 			const std::string base = name.substr( 0, dot ), suf = name.substr( dot + 1 );
-			return ( suf == "weight" || suf == "scale" || suf == "weight_scale_inv" ) && done_owner.count( base ) ? base : std::string();
+			return ( suf == "weight" || suf == "scale" || suf == "weight_scale_inv" || suf == "weight_scale" ) && done_owner.count( base ) ? base : std::string();
 		};
 		bool any = false;
 		size_t untouched = 0;

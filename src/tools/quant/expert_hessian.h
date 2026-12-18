@@ -50,7 +50,8 @@ public:
 	~ExpertHessian();
 	// H (intermediate x intermediate, fp32, device) = sum over the rows of a a^T; x: rows x hidden FP16 (device), gate / up: hidden x
 	// intermediate fp32 (device, input-major as the quantizer takes weights). With row_w (device, one routing weight per row, 0 where the
-	// expert is not routed; w_sum their sum) the affinity-weighted down Hessian above instead
+	// expert is not routed; w_sum their sum) the affinity-weighted down Hessian above instead. gate null: a non-gated expert, the activation
+	// relu( c tanh( u / c ) )^2 with c = limit (NemoChonk); else SiLU( gate ) * up with the SwiGLU limit
 	bool compute( const void* x, int64_t rows, int hidden, const float* gate, const float* up, int inter, float limit, float* H,
 		backend::stream_t stream, const float* row_w = nullptr, double w_sum = 0.0, float eps = 0.0f );
 	// The affinity-weighted gate / up Hessian (hidden x hidden, device) of one expert: `routed` rows of x (device indices) with their weights

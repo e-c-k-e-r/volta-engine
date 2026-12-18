@@ -12,7 +12,8 @@ namespace engine::tools::quant {
 
 namespace {
 
-// T_E2M1: two e2m1 codes a byte (the even value in the low nibble), stored as I8; T_E8M0: a power of two 2^(b - 127) a byte (block scales)
+// T_E2M1: two e2m1 codes a byte (the even value in the low nibble), stored as I8 (DeepSeek) or U8 (NemoChonk); T_E8M0: a power of two 2^(b - 127)
+// a byte (block scales; NemoChonk stores them as U8)
 enum SrcType { T_BF16, T_F16, T_F32, T_E4M3, T_E2M1, T_E8M0, T_NONE };
 
 SrcType src_type( const std::string& dt ) {
@@ -20,9 +21,15 @@ SrcType src_type( const std::string& dt ) {
 	if ( dt == "F16" ) return T_F16;
 	if ( dt == "F32" ) return T_F32;
 	if ( dt == "F8_E4M3" ) return T_E4M3;
-	if ( dt == "I8" ) return T_E2M1;   // only with E8M0 block scales beside it (shape, load_plain)
+	if ( dt == "I8" || dt == "U8" ) return T_E2M1;   // only with E8M0 block scales beside it (shape, load_plain)
 	if ( dt == "F8_E8M0" ) return T_E8M0;
 	return T_NONE;
+}
+
+// The type of a tensor's block scales: E8M0 beside e2m1 codes (F8_E8M0, or U8 as NemoChonk stores them), else their own dtype
+SrcType scale_type( SrcType codes, const std::string& dt ) {
+	if ( codes == T_E2M1 ) return dt == "F8_E8M0" || dt == "U8" ? T_E8M0 : T_NONE;
+	return src_type( dt );
 }
 
 // bytes of n values
@@ -112,7 +119,8 @@ const StEntry* SourceWeights::scales_of( const std::string& name ) {
 	if ( name.size() < 7 || name.compare( name.size() - 7, 7, ".weight" ) != 0 ) return nullptr;
 	const std::string base = name.substr( 0, name.size() - 7 );
 	if ( const StEntry* s = repo_.find( base + ".weight_scale_inv" ) ) return s;
-	return repo_.find( base + ".scale" );
+	if ( const StEntry* s = repo_.find( base + ".scale" ) ) return s;
+	return repo_.find( base + ".weight_scale" );   // NemoChonk's E8M0 scales (U8)
 }
 
 bool SourceWeights::has( const std::string& base ) {
@@ -143,7 +151,7 @@ bool SourceWeights::shape( const std::string& base, int* out, int* in ) {
 		if ( src_type( e->dtype ) == T_E2M1 ) {
 			// e2m1 codes: two a byte, with E8M0 scales per 32 values ([out, in / 32])
 			const StEntry* s = scales_of( r.name );
-			if ( !s || src_type( s->dtype ) != T_E8M0 || s->shape.size() != 2 || s->shape[0] != e->shape[0] || s->shape[1] * 16 != e->shape[1] ) return false;
+			if ( !s || scale_type( T_E2M1, s->dtype ) != T_E8M0 || s->shape.size() != 2 || s->shape[0] != e->shape[0] || s->shape[1] * 16 != e->shape[1] ) return false;
 			*in *= 2;
 		}
 		return true;
@@ -160,7 +168,7 @@ bool SourceWeights::load_plain( const std::string& name, const StEntry* e, int64
 	auto st = static_cast<cudaStream_t>( stream );
 	const SrcType t = src_type( e->dtype );
 	if ( t == T_NONE || t == T_E8M0 ) {
-		LOG_ERROR( "[volta_quantize] %s: dtype %s is not read (BF16, F16, F32, F8_E4M3, I8 e2m1 with E8M0 scales)", name.c_str(), e->dtype.c_str() );
+		LOG_ERROR( "[volta_quantize] %s: dtype %s is not read (BF16, F16, F32, F8_E4M3, I8 / U8 e2m1 with E8M0 scales)", name.c_str(), e->dtype.c_str() );
 		return false;
 	}
 	const size_t bytes = type_bytes( t, static_cast<size_t>( rows ) * cols );
@@ -171,12 +179,16 @@ bool SourceWeights::load_plain( const std::string& name, const StEntry* e, int64
 	SrcType sct = T_NONE;
 	int s_cols = 0, bo = 1, bi = 1;
 	if ( t == T_E4M3 || t == T_E2M1 ) {
-		const StEntry* s = scales_of( name );   // <base>.weight_scale_inv (F32 / BF16) or <base>.scale (E8M0)
+		const StEntry* s = scales_of( name );   // <base>.weight_scale_inv (F32 / BF16), <base>.scale or <base>.weight_scale (E8M0)
 		if ( !s || s->shape.size() != 2 || e->shape.size() != 2 ) {
 			LOG_ERROR( "[volta_quantize] %s: %s without its block scales", name.c_str(), t == T_E2M1 ? "e2m1" : "FP8" );
 			return false;
 		}
-		sct = src_type( s->dtype );
+		sct = scale_type( t, s->dtype );
+		if ( sct == T_NONE ) {
+			LOG_ERROR( "[volta_quantize] %s: block scales of dtype %s are not read", name.c_str(), s->dtype.c_str() );
+			return false;
+		}
 		// the block shape from the whole tensor (a band of rows starts at a block row: its scales from that block row on)
 		const int s_rows = static_cast<int>( s->shape[0] ), full_rows = static_cast<int>( e->shape[0] );
 		s_cols = static_cast<int>( s->shape[1] );
